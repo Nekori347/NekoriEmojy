@@ -65,7 +65,17 @@ def main():
     from services.single_instance import SingleInstance
     instance = SingleInstance(app)
     if not instance.start():
-        return
+        if instance.activation_result == 'activated':
+            return 0
+        from PySide6.QtWidgets import QMessageBox
+        from services.config import ConfigService
+        from services.i18n import i18n_engine, t
+        i18n_engine.init(ConfigService(defer_create=True))
+        message = ('NekoriEmojy 正在启动，完成后会显示主窗口。'
+                   if instance.activation_result == 'starting' else
+                   '无法唤醒已运行的 NekoriEmojy。请等待启动完成；若仍无响应，请退出原实例后重试。')
+        QMessageBox.information(None, 'NekoriEmojy', t(message))
+        return 0 if instance.activation_result == 'starting' else 1
 
     from services.crash_evidence import begin_session, complete_session, install as install_crash_evidence
     begin_session()
@@ -81,6 +91,13 @@ def main():
 
 def _run_primary(app, instance):
     from services.autostart import AutostartService
+    from services.crash_evidence import breadcrumb, persist_context
+
+    def startup_phase(phase):
+        breadcrumb('startup', phase=phase)
+        persist_context('startup_phase')
+
+    startup_phase('configuration')
 
     try:
         AutostartService().repair_registration()
@@ -90,6 +107,7 @@ def _run_primary(app, instance):
     from services.config import ConfigService
     config_service = ConfigService(defer_create=True)
     from fluent_ui.visual import load_fonts
+    startup_phase('fonts')
     load_fonts()
     
     app_font = app.font()
@@ -137,10 +155,10 @@ def _run_primary(app, instance):
         setTheme(Theme.AUTO)
 
     from fluent_ui.components.library_setup import open_startup_library
+    startup_phase('library_open')
     storage_service = open_startup_library(config_service)
     if storage_service is None:return
     clipboard_service = ClipboardService(config_service)
-    storage_service.cleanup_dead_links()
 
     # 初始化多语言引擎
     i18n_engine.init(config_service)
@@ -149,7 +167,9 @@ def _run_primary(app, instance):
     from fluent_ui.components.tooltip import install_global_tooltips
     install_global_tooltips(app, int(config_service.get('tooltip_delay', 120)))
 
+    startup_phase('main_window')
     window = MainWindow(storage_service, clipboard_service, config_service)
+    startup_phase('tray_setup')
     from fluent_ui.components.runtime_diagnostics import install_runtime_diagnostics
     install_runtime_diagnostics(app, window)
     
@@ -227,12 +247,14 @@ def _run_primary(app, instance):
     if not should_start_hidden(sys.argv, QSystemTrayIcon.isSystemTrayAvailable()):
         window.show()
     instance.set_window(window)
+    QTimer.singleShot(0, storage_service.availability.start_scan)
     from fluent_ui.components.auto_crash_reports import install_auto_crash_reports
     install_auto_crash_reports(app, window)
     from fluent_ui.components.update_center import update_center
     QTimer.singleShot(0, lambda: update_center().check_on_startup(config_service))
     
     
+    startup_phase('event_loop')
     return app.exec()
 
 if __name__ == "__main__":

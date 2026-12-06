@@ -17,7 +17,7 @@ def make_view(current_node="__library__"):
         storage=Mock(images_dir="unused"), sidebar=Mock(),
         show_error=Mock(), show_success=Mock(), refresh_content=Mock(),
         import_paths_to=Mock(), _entries=[], _all_card_widgets=[],
-        _display_mode="mixed", download_threads=[],
+        _display_mode="mixed",
         _start_background_import=Mock(),
     )
     view._drop_index = lambda pos: 0
@@ -88,7 +88,7 @@ def test_import_thread_routes_duplicate_to_each_target(tmp_path):
 
     worker = ImportThread([str(sources[0])], storage, first)
     finished = Mock()
-    worker.finished.connect(finished)
+    worker.result_ready.connect(finished)
     worker.run()
     finished.assert_called_once_with(1, 0, 0)
 
@@ -96,7 +96,7 @@ def test_import_thread_routes_duplicate_to_each_target(tmp_path):
     # while still receiving its own category relation.
     worker = ImportThread([str(sources[1])], storage, second)
     finished = Mock()
-    worker.finished.connect(finished)
+    worker.result_ready.connect(finished)
     worker.run()
     finished.assert_called_once_with(0, 1, 0)
 

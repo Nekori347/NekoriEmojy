@@ -57,8 +57,36 @@ def test_thumbnail_cache_namespace_follows_owner_storage_not_demo_env(surface,mo
     s=surface;loader=s.g.renderer.loader
     entry=next(e for e in s.g._entries if e['kind']=='resource')
     before=loader.key(entry,120)[0]
-    alternate=SimpleNamespace(index=SimpleNamespace(root=s.tmp/'other-library'),representative_frame=s.storage.representative_frame,representative_crop=s.storage.representative_crop)
+    alternate=SimpleNamespace(index=SimpleNamespace(root=s.tmp/'other-library',representative=s.storage.index.representative))
     with monkeypatch.context() as patch:
         patch.setattr(loader,'storage',alternate)
         assert loader.key(entry,120)[0]!=before
     assert loader.key(entry,120)[0]==before
+
+
+def test_thumbnail_identity_and_payload_use_same_catalog_record(surface, monkeypatch):
+    from hashlib import sha256
+    from pathlib import Path
+    import os
+    s=surface
+    loader=s.g.renderer.loader
+    index=s.storage.index
+    path=s.paths[0]
+    resource=index.resource(path)
+    id=resource['id']
+    crop=(.1,.2,.8,.9)
+    with index.connect(search=False) as db:
+        db.execute('UPDATE resources SET metadata_json=? WHERE id=?',
+                   ('{"thumb_frame": 1, "thumb_crop": [0.1,0.2,0.8,0.9]}',id))
+    calls=[]
+    get=index.resource
+    def record(value):
+        calls.append(value)
+        return get(value)
+    monkeypatch.setattr(index,'resource',record)
+    stamp=Path(path).stat()
+    identity=(os.path.normcase(str(index.root)),id,(stamp.st_mtime_ns,stamp.st_size),128,1,crop)
+    digest=sha256(repr(identity).encode()).hexdigest()
+    assert loader.key({'id':id,'path':path},120,include_crop=True) == (
+        'gallery:'+digest,128,1,loader.cache_dir/(digest+'.png'),crop)
+    assert calls==[path]

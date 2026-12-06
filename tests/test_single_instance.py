@@ -1,6 +1,7 @@
 """Real IPC processes, with the production guard before any Library startup."""
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -62,3 +63,48 @@ app.exec()
     owner=subprocess.Popen([sys.executable,'-c',program,str(state)],env=env)
     try:wait(lambda:report().get('ready'))
     finally:state.write_text('quit');owner.wait(timeout=8)
+
+
+def test_busy_owner_reports_unavailable_then_releases_after_termination(tmp_path):
+    env = dict(os.environ, NEKORI_APP_DATA=str(tmp_path / 'app'), QT_QPA_PLATFORM='minimal')
+    ready = tmp_path / 'locked'
+    pidfile = tmp_path / 'owner.pid'
+    owner_code = """
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[2]).write_text(str(os.getpid()))
+from PySide6.QtCore import QCoreApplication
+from services.single_instance import SingleInstance
+app = QCoreApplication([])
+guard = SingleInstance(app)
+assert guard.start()
+Path(sys.argv[1]).touch()
+time.sleep(180)
+"""
+    client_code = """
+from PySide6.QtCore import QCoreApplication
+from services.single_instance import SingleInstance
+app = QCoreApplication([])
+guard = SingleInstance(app)
+assert not guard.start()
+assert guard.activation_result == 'unavailable', guard.activation_result
+"""
+    owner = subprocess.Popen([sys.executable, '-c', owner_code, str(ready), str(pidfile)], env=env)
+    try:
+        deadline = time.monotonic() + 80
+        while not ready.exists() and time.monotonic() < deadline:
+            assert owner.poll() is None
+            time.sleep(.02)
+        assert ready.exists()
+        result = subprocess.run([sys.executable, '-c', client_code], env=env, timeout=80, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode(errors='replace')
+        assert owner.poll() is None
+    finally:
+        if pidfile.exists() and (pid := pidfile.read_text()).isdigit():
+            os.kill(int(pid), signal.SIGTERM)
+        else:
+            owner.kill()
+        owner.wait(timeout=15)
+    result = subprocess.run([sys.executable, '-c', owner_code.replace('time.sleep(180)', ''), str(ready), str(pidfile)],
+                            env=env, timeout=80, capture_output=True)
+    assert result.returncode == 0, result.stderr.decode(errors='replace')

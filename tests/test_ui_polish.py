@@ -175,14 +175,17 @@ def test_keycaps_are_painted_objects_and_wrap_without_losing_text(surface,settin
     c._show_tab(0);assert not isinstance(c._rows['global_hotkey'][0].editor,KeycapLabel)
 
 
-def test_pgup_pgdown_jump_and_editors_keep_the_keys(surface):
+def test_home_end_jump_page_keys_scroll_and_editors_keep_the_keys(surface):
     g=surface.g;bar=g.scroll_area.verticalScrollBar();bar.setRange(0,3000)
+    bar.setPageStep(360)
     g.setFocus();settle(surface.app)
-    QTest.keyClick(g,Qt.Key_PageDown);assert bar.value()==bar.maximum()
+    QTest.keyClick(g,Qt.Key_PageDown);assert bar.value()==360
     QTest.keyClick(g,Qt.Key_PageUp);assert bar.value()==0
+    QTest.keyClick(g,Qt.Key_End);assert bar.value()==bar.maximum()
+    QTest.keyClick(g,Qt.Key_Home);assert bar.value()==0
     g.search_box.setFocus();settle(surface.app)
-    assert not g._view_shortcuts[Qt.Key_PageDown].isEnabled()
-    QTest.keyClick(g.search_box,Qt.Key_PageDown);assert bar.value()==0
+    assert not g._view_shortcuts[Qt.Key_End].isEnabled()
+    QTest.keyClick(g.search_box,Qt.Key_End);assert bar.value()==0
 
 
 def test_back_top_has_translucent_rest_surface_and_no_sticky_hover(surface):

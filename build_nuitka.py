@@ -67,6 +67,12 @@ def build_launcher_stub(release_dir):
 
 
 def main():
+    # A distributable build must contain the approved, fixed SQLite runtime.
+    import sqlite3
+    if sqlite3.sqlite_version_info < (3, 53, 4):
+        raise RuntimeError("SQLite 3.53.4 or newer is required for the Windows release.")
+    with sqlite3.connect(":memory:") as db:
+        sqlite_source_id = db.execute("SELECT sqlite_source_id()").fetchone()[0]
     # Fail early instead of discovering the updater build dependency after Nuitka.
     subprocess.run([sys.executable, "-m", "PyInstaller", "--version"], check=True)
     print("====================================")
@@ -100,6 +106,7 @@ def main():
         "--include-package-data=pypinyin",
         "--output-dir=dist",
         "--output-filename=NekoriEmojy.exe",
+        "--file-reference-choice=runtime",
         "--assume-yes-for-downloads",
         "--include-package=qfluentwidgets",
         # services/fluent_ui 均通过入口和页面的显式导入自动跟踪，
@@ -239,6 +246,8 @@ def main():
         compiler_files=[p.relative_to(Path(release_dir)).as_posix() for p in Path(bin_dir).rglob('*') if p.is_file()]
         info={"source_commit":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),"flavor":"standalone",
               "version":json.loads(Path("version.json").read_text("utf-8"))["version"],
+              "python":sys.version.split()[0], "sqlite":sqlite3.sqlite_version, "sqlite_source_id":sqlite_source_id,
+              "source_tree":subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip(),
               "application_cpu_target":"x64 SSE2", "compiler":"MSVC", "compiler_flags":env["CCFLAGS"],
               "cpu_validation":"Dependency baselines are separate; non-AVX2 hardware not certified."}
         (Path(release_dir)/"BUILD_INFO.json").write_text(__import__('json').dumps(info,indent=2),encoding="utf-8")

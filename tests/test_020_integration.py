@@ -217,20 +217,27 @@ def test_queued_insertion_keeps_stable_anchor_and_request_order(context,tmp_path
 
 @pytest.mark.parametrize('fmt,extension',[('GIF','gif'),('WEBP','webp'),('PNG','png')])
 def test_duplicate_candidates_play_actual_gif_webp_and_apng(app,tmp_path,fmt,extension):
-    from fluent_ui.components.duplicate_dialog import DuplicateDialog
+    from fluent_ui.components.duplicate_dialog import DuplicateBatchDialog
+    from services.resource_import import DuplicateCandidate, ImportTarget
+    from services.storage import StorageService
+    from services.config import ConfigService
     from PySide6.QtWidgets import QWidget
     from PySide6.QtTest import QTest
     source=tmp_path/('animated.'+extension)
     Image.new('RGBA',(32,32),'red').save(source,format=fmt,save_all=True,
         append_images=[Image.new('RGBA',(32,32),'blue')],duration=100,loop=0)
     owner=QWidget();owner.show();choices=[]
-    dialog=DuplicateDialog(owner,str(source),str(source),choices.append);dialog.show()
+    storage=StorageService(tmp_path/'library',config=ConfigService(tmp_path/'app'))
+    candidate=DuplicateCandidate(str(source),str(source),ImportTarget())
+    dialog=DuplicateBatchDialog(owner,[candidate],storage,choices.append);dialog.show()
     try:
         before=[p.pixmap().toImage().pixelColor(0,0) for p in dialog.previews]
         wait(app,lambda:all(p.pixmap().toImage().pixelColor(0,0)!=color for p,color in zip(dialog.previews,before)))
-        dialog.select('keep');assert choices==['keep']
+        dialog.keep.click();dialog.import_button.click();assert choices==[['keep']]
         assert all(not p.timer.isActive() and p.image is None for p in dialog.previews)
-    finally:dialog.close();owner.close();dialog.deleteLater();settle(app)
+    finally:
+        if dialog.isVisible():dialog.abort()
+        owner.close();dialog.deleteLater();settle(app)
 
 
 def test_native_collection_queue_skip_is_local_and_keep_both_remains_independent(context,tmp_path,app):

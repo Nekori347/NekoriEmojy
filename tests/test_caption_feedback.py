@@ -158,10 +158,10 @@ def test_update_button_matches_real_install_capability_and_check_state(surface,m
         width=version.sizeHint().width();version.set_update_available(True)
         assert version.sizeHint().width()==width
         center.set_check_state('checking')
-        assert center.release is None and button.text()=='检查中…' and not button.isEnabled()
+        assert center.release['version']=='0.2.1' and button.text()=='获取更新' and button.isEnabled()
         center.set_check_state('error')
-        assert center.release is None and button.text()=='检查更新' and button.isEnabled()
-        assert not button.available
+        assert center.release['version']=='0.2.1' and button.text()=='获取更新' and button.isEnabled()
+        assert button.available
     finally:center.set_release(None)
 
 

@@ -1,6 +1,8 @@
+from fluent_ui.components import browse_focus
 from services.i18n import t
 import os
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QLabel, QApplication
 from PySide6.QtCore import Qt, QTimer, QEvent, QPoint, Signal
 from PySide6.QtGui import QCursor, QGuiApplication
@@ -15,8 +17,8 @@ from services.send_target import SendTargetService, SendResult
 user32 = ctypes.windll.user32
 
 class QuickPanel(QWidget):
-    resources_imported = Signal()
     send_finished = Signal(object)
+    search_finished = Signal(object, object)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape and self.config.get('esc_hide_quick', False):
@@ -28,6 +30,9 @@ class QuickPanel(QWidget):
     def __init__(self, storage_service, clipboard_service, config_service, parent=None, *, send_target_service=None, representative_source=None):
         super().__init__(parent)
         self.storage = storage_service
+        self._search_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='QuickPanel search')
+        self._search_future = None
+        self.search_finished.connect(self._finish_search, Qt.QueuedConnection)
         backfill = getattr(self.storage, 'animation_backfill', None)
         if backfill is not None:
             backfill.changed.connect(self._animation_changed)
@@ -71,12 +76,9 @@ class QuickPanel(QWidget):
                                           overlay_parent=self.scroll_area.viewport())
         self.bg_widget.feedback_host = self.feedback_host
         self.drop_feedback = DropFeedback(self.bg_widget)
-        self._drop_payload = None
-        self.import_thread = self.download_thread = None
         for surface in (self, self.bg_widget, self.scroll_area.viewport()):
             surface.setAcceptDrops(True)
             surface.installEventFilter(self)
-        QApplication.instance().aboutToQuit.connect(self.shutdown)
         from services.ocr_service import ocr_service
         self._ocr_search_timer=QTimer(self)
         self._ocr_search_timer.setSingleShot(True);self._ocr_search_timer.setInterval(600)
@@ -109,6 +111,7 @@ class QuickPanel(QWidget):
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self._perform_search)
+        QApplication.instance().aboutToQuit.connect(self.shutdown)
         
         self.update_theme()
         self.storage.availability.changed.connect(self._availability_changed)
@@ -123,6 +126,9 @@ class QuickPanel(QWidget):
         build_quick(self)
 
     def _on_scroll(self, value):
+        backfill = getattr(self.storage, 'animation_backfill', None)
+        if backfill is not None:
+            backfill.yield_to_foreground()
         self._lazy_load_timer.start(32)
         
 
@@ -208,6 +214,7 @@ class QuickPanel(QWidget):
             self._ocr_search_timer.start()
 
     def _on_search_text_changed(self, text):
+        self.grid_container.setEnabled(False)
         self.search_timer.start(150)
 
     def _update_i18n_texts(self, lang):
@@ -218,17 +225,57 @@ class QuickPanel(QWidget):
         if hasattr(self, 'empty_label'):
             self.empty_label.setText(t("没有找到匹配的表情") if keyword else t("暂无最近使用的表情"))
 
+    def resume_library_reads(self):
+        if getattr(self,'_deferred_library_read',False):
+            self._deferred_library_read=False
+            self.search_timer.start(0)
+
     def _perform_search(self, force=False):
+        if getattr(self.storage,'_library_switching',False):
+            self._deferred_library_read=True
+            return
         from services.i18n import t
         keyword = self.search_box.text().strip()
         limit = self.config.get("recent_limit", 30)
         query_key = (keyword, limit, self.storage.index.search_revision)
         
         if not force and query_key == self._cached_query and self._cached_results is not None:
+            self.grid_container.setEnabled(True)
             return
         
-        records = (self.storage.search_records(keyword, limit=30) if keyword
-                   else self.storage.recent_records(limit))
+        if self._search_executor is None:
+            return
+        if self._search_future is not None:
+            self._search_future.cancel()
+        future = (self._search_executor.submit(self.storage.search_records, keyword, limit=30) if keyword
+                  else self._search_executor.submit(self.storage.recent_records, limit))
+        self._search_future = future
+        self.grid_container.setEnabled(False)
+        future.add_done_callback(lambda completed: self.search_finished.emit(query_key, completed))
+
+    def _finish_search(self, query_key, future):
+        if self._search_executor is None or future is not self._search_future:
+            return
+        self._search_future = None
+        if getattr(self.storage,'_library_switching',False):
+            self._deferred_library_read=True
+            return
+        keyword, limit, revision = query_key
+        if keyword != self.search_box.text().strip() or limit != self.config.get('recent_limit', 30):
+            self._perform_search(force=True)
+            return
+        if revision != self.storage.index.search_revision:
+            self._perform_search(force=True)
+            return
+        try:
+            records = future.result()
+        except Exception as error:
+            self._cached_query = None
+            self.empty_label.setText(str(error))
+            self.empty_label.show()
+            self.grid_layout.addWidget(self.empty_label, 0, 0)
+            return
+        self.grid_container.setEnabled(True)
         results = tuple(self.storage.index.absolute_path(record) for record in records)
         self._cached_query = query_key
         self._cached_results = results
@@ -371,8 +418,8 @@ class QuickPanel(QWidget):
         from services.clipboard import ClipboardService
         from fluent_ui.components.drop_contract import INTO, RESOURCE_MIME, TAG_MIME, NODE_MIME
         mime = event.mimeData()
-        self._drop_payload = (None, None) if any(mime.hasFormat(k) for k in (RESOURCE_MIME, TAG_MIME, NODE_MIME)) else ClipboardService.importable_payload(mime, self.storage.SUPPORTED_FORMATS)
-        if self._drop_payload[0]:
+        internal = any(mime.hasFormat(fmt) for fmt in (RESOURCE_MIME, TAG_MIME, NODE_MIME))
+        if not internal and ClipboardService.advertises_import(mime):
             self._activation_guard = True
             self._activation_guard_timer.stop()
             self.preview_controller.cancel()
@@ -382,30 +429,6 @@ class QuickPanel(QWidget):
             self.drop_feedback.clear()
             self.feedback_host.hint(t('无法导入此内容'), event.position().toPoint() + self.mapToGlobal(QPoint()))
             event.ignore()
-
-    def _start_external_import(self, paths, *, temporary=False):
-        from fluent_ui.views.gallery_view import ImportThread
-        from services.library_index import ROOT
-        self.import_thread = ImportThread(paths, self.storage, ROOT, delete_after=temporary, parent=self)
-        self.import_thread.progress.connect(lambda current,total: self.feedback_host.update_task(current,total))
-        self.import_thread.finished.connect(self._external_import_finished)
-        self.import_thread.start()
-
-    def _external_import_finished(self, saved, skipped, failed):
-        self._cached_query = self._cached_results = None
-        self.resources_imported.emit()
-        self._perform_search(force=True)
-        self.feedback_host.finish(t('导入完成'), t('新增 {saved} 项，重复 {skipped} 项，失败 {failed} 项').format(
-            saved=saved,skipped=skipped,failed=failed),
-            outcome=('partial' if saved or skipped else 'error') if failed else 'success')
-        self._activation_guard_timer.start(180)
-
-    def _external_download_finished(self, success, path, error, url):
-        if success:
-            self._start_external_import([path], temporary=True)
-        else:
-            self.feedback_host.finish(t('下载失败'), error, outcome='error')
-            self._activation_guard_timer.start(180)
 
     def _import_external_payload(self, payload):
         kind, data = payload
@@ -427,9 +450,13 @@ class QuickPanel(QWidget):
             self._perform_search(force=True);self._activation_guard_timer.start(180)
 
     def shutdown(self):
-        for worker in (self.import_thread, self.download_thread):
-            if worker and worker.isRunning():
-                worker.wait()
+        executor, self._search_executor = self._search_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        self.search_timer.stop()
+        self._ocr_search_timer.stop()
+        self._activation_guard_timer.stop()
+        self.preview_controller.shutdown()
 
     def eventFilter(self, obj, event):
         if obj in (self, getattr(self,'bg_widget',None), getattr(self,'scroll_area',None).viewport() if hasattr(self,'scroll_area') else None):
@@ -444,7 +471,14 @@ class QuickPanel(QWidget):
                 self._track_external_drop(event)
                 self.drop_feedback.clear()
                 if event.isAccepted():
-                    self._import_external_payload(self._drop_payload)
+                    from services.clipboard import ClipboardService
+                    payload = ClipboardService.importable_payload(event.mimeData(), self.storage.SUPPORTED_FORMATS)
+                    if payload[0]:
+                        self._import_external_payload(payload)
+                    else:
+                        self.feedback_host.hint(t('无法导入此内容'), self.mapToGlobal(QPoint()))
+                        self._activation_guard_timer.start(180)
+                        event.ignore()
                 return True
         if obj == self.scroll_area.viewport() and event.type() == event.Type.Wheel:
             if QApplication.keyboardModifiers() & Qt.ControlModifier:
@@ -482,7 +516,10 @@ class QuickPanel(QWidget):
             from fluent_ui.components.send_feedback import show_send_feedback
             primary=getattr(self,'feedback_owner',None)
             show_send_feedback(primary if primary is not None else local,result,self.last_send_outcome)
-            self.hide_panel()
+            if not self.config.get(browse_focus.KEY, False):
+                self.hide_panel()
+            else:
+                self._end_activation_guard()
         else:
             self._activation_guard_timer.start(180)
             from fluent_ui.components.send_feedback import show_send_feedback
@@ -545,6 +582,7 @@ class QuickPanel(QWidget):
             y = cursor_pos.y() - self.height() - 10
             
         self.move(x, y)
+        browsing = browse_focus.prepare(self, keyboard=search_text is not None)
         # show() 到 Windows 完成激活之间可能产生一次伪失焦事件，暂时忽略它。
         self._activation_guard = True
         self._activation_guard_timer.start(180)
@@ -554,9 +592,16 @@ class QuickPanel(QWidget):
         QTimer.singleShot(0, lambda: self._trigger_responsive_layout(force=True))
         
         # 恢复强制系统级前台和聚焦
-        user32.SetForegroundWindow(int(self.winId()))
-        self.activateWindow()
-        self.search_box.setFocus()
+        if not browsing:
+            user32.SetForegroundWindow(int(self.winId()))
+            self.activateWindow()
+            self.search_box.setFocus()
+
+    def nativeEvent(self, kind, message):
+        activation = browse_focus.mouse_activation(self, message)
+        if activation is not None:
+            return activation
+        return super().nativeEvent(kind, message)
 
     def hide_panel(self, auto=False):
         self.preview_controller.cancel()
@@ -580,6 +625,8 @@ class QuickPanel(QWidget):
 
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange:
-            if not self.isActiveWindow() and not self._activation_guard:
+            if self.config.get(browse_focus.KEY, False):
+                browse_focus.resume_after_edit(self)
+            elif not self.isActiveWindow() and not self._activation_guard:
                 self.hide_panel(auto=True)
         super().changeEvent(event)

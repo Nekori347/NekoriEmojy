@@ -1,9 +1,13 @@
 """Task-owned temp failures and missing business signals in real Qt queues."""
 import time
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
+from PySide6.QtCore import QByteArray, QMimeData
 from PySide6.QtTest import QTest
+from shiboken6 import isValid
+from services.clipboard import ClipboardService
 from services.resource_import import ImportTarget
 from test_wpa_import_diagnostics import rig,web,execute,events
 from test_phase2_interaction import surface
@@ -16,6 +20,90 @@ def settle(s,ids):
         if s.g.imports.worker is None and all(s.g.imports.requests[i].state not in {'running','waiting','finalizing'} for i in ids):break
     assert s.g.imports.worker is None
     return [s.g.imports.requests[i] for i in ids]
+
+
+def test_ole_queue_joins_and_destroys_each_worker_before_next(rig, monkeypatch):
+    from fluent_ui.views.gallery_view import ImportThread
+
+    queue = rig.g.imports
+    initialize = ImportThread.__init__
+    workers = []
+    previous_valid = []
+    completions = []
+
+    def observe(worker, *args, **kwargs):
+        if workers:
+            previous_valid.append(isValid(workers[-1]))
+        initialize(worker, *args, **kwargs)
+        workers.append(worker)
+
+    monkeypatch.setattr(ImportThread, '__init__', observe)
+    queue.files_finished.connect(
+        lambda request: completions.append((request.id, queue.worker.isRunning()))
+    )
+    ids = []
+    sources = []
+    for color in ('red', 'green', 'blue', 'yellow'):
+        with BytesIO() as buffer:
+            Image.new('RGB', (37, 29), color).save(buffer, 'PNG')
+            mime = QMimeData()
+            mime.setData('application/x-qt-windows-mime;value="FileContents";index=0',
+                         QByteArray(buffer.getvalue()))
+        kind, source = ClipboardService.importable_payload(mime, rig.storage.SUPPORTED_FORMATS)
+        assert kind == 'image_bytes'
+        del mime
+        sources.append(source)
+        ids.append(rig.g._import_clipboard_payload(rig.parent, kind, source))
+
+    requests = settle(rig, ids)
+    assert completions == [(rid, False) for rid in ids]
+    assert [(r.source_kind, r.state, r.saved) for r in requests] == [('ole_image', 'completed', 1)] * 4
+    assert all(not source.data for source in sources)
+    assert previous_valid == [False] * 3 and not isValid(workers[-1])
+
+
+def test_native_tail_keeps_gui_responsive_and_holds_next(rig,monkeypatch):
+    import threading
+    from PySide6.QtCore import QTimer,Qt
+    from fluent_ui.views.gallery_view import ImportThread
+    queue=rig.g.imports;start=ImportThread.start
+    entered=threading.Event();release=threading.Event()
+    workers=[];next_after_destroy=[];ticks=[]
+    def wrapped(worker,*args):
+        if not workers:
+            def delay_native_return():
+                entered.set();release.wait(4)
+            # Production queued handler has already been connected. The GUI
+            # receives finished while this direct callback holds the OS thread.
+            worker.finished.connect(delay_native_return,Qt.DirectConnection)
+        else:
+            next_after_destroy.append(not isValid(workers[-1]))
+        workers.append(worker);return start(worker,*args)
+    monkeypatch.setattr(ImportThread,'start',wrapped)
+    ids=[]
+    for color in ('red','green'):
+        path=rig.tmp/(color+'-native-tail.png')
+        Image.new('RGB',(43,31),color).save(path)
+        ids.append(queue.submit([str(path)],ImportTarget(rig.parent),rig.g))
+    try:
+        until=time.monotonic()+3
+        while not entered.is_set() and time.monotonic()<until:QTest.qWait(5)
+        assert entered.is_set()
+        QTimer.singleShot(0,lambda:ticks.append(True))
+        QTest.qWait(80)
+        assert ticks and len(workers)==1 and isValid(workers[0])
+        assert not workers[0].wait(0) and queue.worker is workers[0]
+        assert queue.requests[ids[1]].state=='waiting'
+    finally:
+        release.set()
+    assert all(r.state=='completed' for r in settle(rig,ids))
+    assert next_after_destroy==[True] and not isValid(workers[-1])
+
+
+def test_import_worker_exposes_the_native_finished_signal():
+    from fluent_ui.views.gallery_view import ImportThread
+
+    assert ImportThread.staticMetaObject.indexOfSignal('finished(int,int,int)') == -1
 
 
 def test_cleanup_permission_partial_then_next_exact_once(rig,web):
@@ -60,8 +148,8 @@ def test_native_finish_without_business_result_releases_queue(rig,monkeypatch):
     assert second.saved==1 and second.state=='completed'
     assert results.count(a)==results.count(b)==1
     assert any(e.get('error')=='worker_ended' for e in events(s))
-    # Late callbacks cannot consume a new task or emit a second completion.
-    q._business_finished(calls[0],99,99,99);q._thread_finished(calls[0])
+    # A callback without the active native sender cannot emit a second result.
+    q._thread_finished()
     assert results.count(a)==1 and q.worker is None
 
 

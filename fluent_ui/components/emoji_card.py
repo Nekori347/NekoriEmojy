@@ -2,20 +2,9 @@ import os
 
 from PySide6.QtWidgets import QLabel, QApplication, QMenu
 from PySide6.QtGui import QCursor, QDrag, QPixmap, QImageReader, QPixmapCache
-from PySide6.QtCore import (
-    Qt, Signal, QPoint, QSize, QTimer, QEasingCurve,
-    QPropertyAnimation, QObject, QRunnable, QThreadPool
-)
-from PySide6.QtWidgets import QGraphicsOpacityEffect
+from PySide6.QtCore import Qt, Signal, QPoint, QSize, QObject, QRunnable, QThreadPool
 from fluent_ui.components.controls import TransparentToolButton
 from fluent_ui.icons import Icon as FluentIcon
-
-try:
-    from shiboken6 import isValid as _is_qt_object_valid
-except ImportError:
-    def _is_qt_object_valid(obj):
-        return True
-
 
 from fluent_ui import visual
 
@@ -35,6 +24,7 @@ class _ThumbnailLoadTask(QRunnable):
         self.frame = int(frame or 0)
         self.crop = crop
         self.cache_file = cache_file
+        self.used_disk_cache = False
         self._cancelled = False
         self.signals = _ThumbnailLoadSignals()
 
@@ -47,6 +37,7 @@ class _ThumbnailLoadTask(QRunnable):
             if self.cache_file and os.path.isfile(self.cache_file):
                 cached = QImageReader(self.cache_file).read()
                 if not cached.isNull():
+                    self.used_disk_cache = True
                     self._emit_finished(self.image_path, cached, self.request_id, self.target_size)
                     return
             if self.frame or self.crop:
@@ -166,54 +157,6 @@ class ThumbnailCache:
         return (f"{cls.library_identity() if library_id is None else library_id}|{image_path}"
                 f"|{target_size}x{target_size}|{int(frame or 0)}" + (f"|crop={tuple(crop)}" if crop else ""))
 
-    def get_thumbnail(self, image_path, target_size, frame=0, crop=None, library_id=None):
-        cache_key = self.cache_key(image_path, target_size, frame, crop, library_id)
-
-        pixmap = QPixmap()
-        if QPixmapCache.find(cache_key, pixmap):
-            return pixmap
-
-        try:
-            if frame or crop:
-                # Same reason as the async path: the shared decoder is the only
-                # one that can actually reach a GIF frame here.
-                from services.image_frames import frame_at
-                image = frame_at(image_path, int(frame))
-                from services.image_frames import crop_image
-                image = crop_image(image,crop)
-                if image is None or image.isNull():
-                    return None
-                pixmap = QPixmap.fromImage(image)
-                if pixmap.width() > target_size or pixmap.height() > target_size:
-                    pixmap = pixmap.scaled(target_size, target_size,
-                                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                QPixmapCache.insert(cache_key, pixmap)
-                return pixmap
-
-            reader = QImageReader(image_path)
-            orig_size = reader.size()
-
-            if orig_size.isValid():
-                # 计算保持宽高比的缩放尺寸
-                orig_size.scale(target_size, target_size, Qt.KeepAspectRatio)
-                # 让图片直接解码为目标大小，大幅降低内存峰值和 CPU 开销
-                reader.setScaledSize(orig_size)
-
-            img = reader.read()
-            if img and not img.isNull():
-                pixmap = QPixmap.fromImage(img)
-
-                # 确保最终尺寸不超过 target_size，并应用平滑缩放以保证画质
-                if pixmap.width() > target_size or pixmap.height() > target_size:
-                    pixmap = pixmap.scaled(target_size, target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-
-                QPixmapCache.insert(cache_key, pixmap)
-                return pixmap
-        except Exception as e:
-            print(f"[Error] ThumbnailCache failed to load image: {image_path}, error: {e}")
-
-        return None
-
 _thumbnail_pool = QThreadPool()
 # 缩略图解码通常受磁盘和图片解码器限制；降低并发可减少快速滚动时
 # 同时存在的 QImage 峰值，避免线程池积压造成内存突增。
@@ -258,10 +201,6 @@ class EmojiCard(QLabel):
         self._load_task = None
 
         # 入场动画资源。动画结束后会移除 opacity effect，避免长期增加绘制开销。
-        self._appear_timer = None
-        self._opacity_effect = None
-        self._appear_animation = None
-        self._animation_generation = 0
 
         self.is_selectable = False
         self.is_selected = False
@@ -327,14 +266,9 @@ class EmojiCard(QLabel):
             p.drawLine(q.topLeft(),q.bottomRight());p.drawLine(q.topRight(),q.bottomLeft())
             p.setFont(visual.font('data'));p.drawText(image,Qt.AlignBottom|Qt.AlignHCenter,'MISSING')
         config=visual.theme.config
-        if self._animated and self.property('state')!='missing' and (config is None or config.get('show_animation_badges',True)):
-            size=visual.animation_badge_size()
-            badge=QRectF(4,self.height()-size.height()-4,size.width(),size.height())
-            p.save()
-            if self._hovered:
-                p.setOpacity(p.opacity() * 0.15)
-            visual.paint_animation_badge(p,badge)
-            p.restore()
+        if self._animated and self.property('state')!='missing':
+            get = config.get if config is not None else lambda _key, default: default
+            visual.paint_thumbnail_animation_badge(p, QRectF(self.rect()), get, self._hovered)
         if self.is_selected or self._hovered:
             p.setBrush(Qt.NoBrush);p.setPen(QPen(QColor(c['accent']),2 if self._hovered else 1.5))
             selection=r.adjusted(1,1,-1,-1)
@@ -362,94 +296,6 @@ class EmojiCard(QLabel):
             self.update_size(self.current_size, load_image=True)
         return True
 
-    def _stop_appear_animation(self):
-        """停止入场动画并恢复正常绘制状态。"""
-        self._animation_generation += 1
-
-        timer = self._appear_timer
-        self._appear_timer = None
-        if timer is not None:
-            try:
-                if _is_qt_object_valid(timer):
-                    timer.stop()
-                    timer.deleteLater()
-            except RuntimeError:
-                pass
-
-        animation = self._appear_animation
-        self._appear_animation = None
-        if animation is not None:
-            try:
-                if _is_qt_object_valid(animation):
-                    animation.stop()
-                    animation.deleteLater()
-            except RuntimeError:
-                pass
-
-        effect = self._opacity_effect
-        self._opacity_effect = None
-        if effect is not None:
-            try:
-                if _is_qt_object_valid(effect) and self.graphicsEffect() is effect:
-                    self.setGraphicsEffect(None)
-            except RuntimeError:
-                pass
-
-    def _start_appear_animation(self, generation):
-        if generation != self._animation_generation or not self.isVisible():
-            return
-
-        self._appear_timer = None
-        effect = QGraphicsOpacityEffect(self)
-        effect.setOpacity(0.0)
-        self._opacity_effect = effect
-        self.setGraphicsEffect(effect)
-
-        animation = QPropertyAnimation(effect, b"opacity", self)
-        animation.setDuration(180)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.OutCubic)
-        self._appear_animation = animation
-
-        def finish():
-            if self._appear_animation is not animation:
-                return
-
-            self._appear_animation = None
-            self._opacity_effect = None
-            try:
-                if _is_qt_object_valid(effect):
-                    effect.setOpacity(1.0)
-                    if self.graphicsEffect() is effect:
-                        self.setGraphicsEffect(None)
-                if _is_qt_object_valid(animation):
-                    animation.deleteLater()
-            except RuntimeError:
-                pass
-
-        animation.finished.connect(finish)
-        visual.start_animation(animation, 180)
-
-    def animate_appear(self, delay=0):
-        """以轻微淡入显示卡片；delay 用于批次内错峰，避免同时闪现。"""
-        self._stop_appear_animation()
-        if not visual.animations_enabled():
-            return
-        generation = self._animation_generation
-
-        if delay <= 0:
-            self._start_appear_animation(generation)
-            return
-
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.timeout.connect(
-            lambda: self._start_appear_animation(generation)
-        )
-        self._appear_timer = timer
-        timer.start(delay)
-
     def _cancel_thumbnail_task(self):
         task = self._load_task
         self._load_task = None
@@ -458,7 +304,6 @@ class EmojiCard(QLabel):
 
     def clear_resources(self):
         """释放图片引用，但保留卡片控件和占位外观。"""
-        self._stop_appear_animation()
         self._cancel_thumbnail_task()
         self._load_request_id += 1
         self._is_loading = False
@@ -571,7 +416,6 @@ class EmojiCard(QLabel):
 
     def closeEvent(self, event):
         """卡片销毁前取消异步任务并释放仍由 QLabel 持有的缩略图。"""
-        self._stop_appear_animation()
         self._cancel_thumbnail_task()
         self._load_request_id += 1
         self.clear()

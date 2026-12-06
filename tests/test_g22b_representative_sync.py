@@ -98,6 +98,7 @@ def test_hidden_panel_updates_parameters_without_loading_search_or_rebuild(surfa
     s=surface;path=animation(s);panel=QuickPanel(s.storage,s.clipboard,s.config,representative_source=s.g)
     try:
         panel.search_box.setText('representative');panel.search_timer.stop();panel._perform_search()
+        wait_until(lambda: bool(panel._all_card_widgets))
         card=next(c for c in panel._all_card_widgets if c.image_path==path);old_id=id(card)
         search=Mock(wraps=s.storage.search_records);monkeypatch.setattr(s.storage,'search_records',search)
         load=Mock(wraps=card._load_thumbnail_async);monkeypatch.setattr(card,'_load_thumbnail_async',load)
@@ -177,12 +178,14 @@ def test_hidden_search_retires_unlaid_cards_and_uses_result_records(surface, mon
             panel.search_box.setText('alpha')
             panel.search_timer.stop()
             panel._perform_search()
+            wait_until(lambda: panel._search_future is None)
         assert list(panel._cached_results) == expected
         cards = list(panel._all_card_widgets)
         assert cards and all(not card._is_loading for card in cards)
         panel.search_box.setText('no-match-opaque-test')
         panel.search_timer.stop()
         panel._perform_search()
+        wait_until(lambda: panel._search_future is None)
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         assert not panel._cached_results and all(not isValid(card) for card in cards)
     finally:

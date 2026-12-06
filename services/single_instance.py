@@ -3,7 +3,7 @@ import hashlib
 import os
 import sys
 
-from PySide6.QtCore import QObject, QSharedMemory
+from PySide6.QtCore import QDeadlineTimer, QObject, QSharedMemory
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 
@@ -23,6 +23,7 @@ class SingleInstance(QObject):
         self.server = QLocalServer(self)
         self.callback = None
         self.pending = False
+        self.activation_result = None
         self.clients = set()
         self.server.newConnection.connect(self._connected)
 
@@ -30,7 +31,7 @@ class SingleInstance(QObject):
         if not self.lock.create(1):
             if self.lock.error() != QSharedMemory.AlreadyExists:
                 raise RuntimeError(self.lock.errorString())
-            self._notify()
+            self.activation_result = self._notify()
             return False
         # Only the holder of the existing lock may remove an orphan endpoint.
         QLocalServer.removeServer(self.key)
@@ -39,22 +40,34 @@ class SingleInstance(QObject):
             raise RuntimeError(self.server.errorString())
         return True
 
+    @staticmethod
+    def _reply(client):
+        deadline = QDeadlineTimer(1500)
+        while not client.canReadLine():
+            if deadline.hasExpired() or not client.waitForReadyRead(deadline.remainingTime()):
+                break
+        return bytes(client.readLine()).strip() if client.canReadLine() else b''
+
     def _notify(self):
         client = QLocalSocket()
         client.connectToServer(self.key)
         if not client.waitForConnected(1500):
-            print('[WARNING] Existing instance is not ready for activation.')
-            return
-        if client.waitForReadyRead(1500):
-            pid = bytes(client.readLine()).strip()
-            if sys.platform == 'win32' and pid.isdigit():
-                import ctypes
-                # A user-launched foreground process can grant the owner one
-                # activation attempt. No topmost flag or focus retry loop.
-                ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+            return 'unavailable'
+        pid = self._reply(client)
+        if sys.platform == 'win32' and pid.isdigit():
+            import ctypes
+            # Let the owner attempt foreground activation before acknowledging it.
+            ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
         client.write(b'activate\n')
-        client.waitForBytesWritten(1500)
+        if client.bytesToWrite():
+            client.waitForBytesWritten(1500)
+        reply = self._reply(client)
         client.disconnectFromServer()
+        if reply == b'activated':
+            return 'activated'
+        if reply == b'starting':
+            return 'starting'
+        return 'unavailable'
 
     def _connected(self):
         while self.server.hasPendingConnections():
@@ -70,8 +83,10 @@ class SingleInstance(QObject):
             if bytes(client.readLine()).strip() == b'activate':
                 if self.callback:
                     self.callback()
+                    client.write(b'activated\n')
                 else:
                     self.pending = True
+                    client.write(b'starting\n')
 
     def _disconnected(self, client):
         self.clients.discard(client)

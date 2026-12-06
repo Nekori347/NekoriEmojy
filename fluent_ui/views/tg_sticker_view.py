@@ -2057,28 +2057,6 @@ class TGStickerInterface(QWidget):
             ), current=done, total=total
         )
 
-    def _onImportFinished(self, imported: int, dup: int, failed: int, cat_name: str):
-        self._set_busy(False)
-        failed += self._import_thread.skipped_count
-
-        self.log(
-            t("✅ 导入完成！成功入库 {imported} 张表情到 [{category}]，重复合并 {duplicated} 张，失败 {failed} 张。").format(
-                imported=imported, category=cat_name, duplicated=dup, failed=failed
-            )
-        )
-
-        self.tooltip.finish(
-            t("导入完成"),
-            t("成功 {imported} 张，重复 {duplicated} 张，失败 {failed} 张").format(
-                imported=imported, duplicated=dup, failed=failed
-            ), outcome=("partial" if imported or dup else "error") if failed else "success",
-        )
-
-        main_win = self.window()
-        refresh_library = getattr(main_win, "refresh_library", None)
-        if callable(refresh_library):
-            refresh_library()
-
     def _onImportFailed(self, error_msg: str):
         self._set_busy(False)
         self.log(t("❌ 导入过程中出现错误: {error}").format(error=error_msg))

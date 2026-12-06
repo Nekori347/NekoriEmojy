@@ -31,6 +31,9 @@ class ConfigService:
             "show_new_resource_markers": True,
             "auto_category_icons": False,
             "show_animation_badges": True,
+            "animation_badge_opacity": 100,
+            "animation_badge_position": "bottom_left",
+            "gallery_search_scope": "here",
             "clipboard_import_enabled": True,
             "clipboard_import_hotkey": "ctrl+alt+v",
             "auto_check_updates": True,
@@ -42,6 +45,7 @@ class ConfigService:
             "win10_acrylic_confirmed": False,
             "accent_color": "#FFF500",
             "language": "zh",
+            "nonactivating_browse": False,
             "always_on_top": True,   # 默认置顶
             "hide_main_after_paste": False, # 点击发送后自动隐藏主面板
             "preview_delay": 500,    # 悬停预览延迟 (ms)

@@ -62,6 +62,7 @@ class SettingRow(QWidget):
         self.hint_label.setFont(visual.font('secondary'))
         self.hint_label.setVisible(bool(hint))
         text_column.addWidget(self.hint_label)
+        self.text_column = text_column
         layout.addLayout(text_column, stretch=1)
 
         self.controls = QHBoxLayout()
@@ -328,12 +329,15 @@ class ModeRow(SettingRow):
 
 
 class SpatialRow(SettingRow):
-    def __init__(self, title, hint, key, value, parent=None):
+    def __init__(self, title, hint, key, value, parent=None, *, corners=False):
         super().__init__(title, hint, parent)
         self.key, self._value = key, value
         from fluent_ui.presentation.dock_picker import DockPositionPicker
-        host=DockPositionPicker(self);self.buttons=host.buttons
-        for name,label in [('top','顶部'),('left','左侧'),('right','右侧'),('bottom','底部')]:
+        host=DockPositionPicker(self,corners=corners);self.buttons=host.buttons
+        labels = [('top','顶部'),('left','左侧'),('right','右侧'),('bottom','底部')]
+        if corners:
+            labels = [('top_left','左上角'),('top_right','右上角'),('bottom_left','左下角'),('bottom_right','右下角')]
+        for name,label in labels:
             button=self.buttons[name]
             bind_text(button, label, 'setToolTip')
             bind_text(button, label, 'setAccessibleName')
@@ -345,6 +349,8 @@ class SpatialRow(SettingRow):
         return self._value
 
     def set_value(self, value):
+        if value not in self.buttons:
+            value = 'bottom_left' if 'bottom_left' in self.buttons else 'bottom'
         self._value = value
         for name, button in self.buttons.items():
             button.setChecked(name == value)
@@ -352,6 +358,49 @@ class SpatialRow(SettingRow):
     def _choose(self, value):
         self.set_value(value)
         self.changed.emit()
+
+
+class AnimationBadgeExample(QWidget):
+    def __init__(self, get, parent):
+        super().__init__(parent)
+        self.get = get
+        self.hovered = False
+        self.setFixedSize(116, 72)
+        visual.theme.changed.connect(self.update)
+
+    def enterEvent(self, event):
+        self.hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPainter, QColor, QPainterPath
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        bounds = QRectF(self.rect())
+        path = QPainterPath()
+        path.addRoundedRect(bounds, 8, 8)
+        painter.setClipPath(path)
+        painter.fillRect(bounds, QColor('#a9c8d7'))
+        painter.setBrush(QColor('#e9bd87'))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QRectF(80, 9, 18, 18))
+        hills = QPainterPath()
+        hills.moveTo(0, 57)
+        hills.lineTo(30, 29)
+        hills.lineTo(58, 56)
+        hills.lineTo(86, 33)
+        hills.lineTo(116, 57)
+        hills.lineTo(116, 72)
+        hills.lineTo(0, 72)
+        painter.fillPath(hills, QColor('#416766'))
+        visual.paint_thumbnail_animation_badge(painter, bounds, self.get, self.hovered)
 
 
 class HotkeyEditor(QLineEdit):

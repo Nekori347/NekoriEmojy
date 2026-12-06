@@ -76,6 +76,7 @@ class StorageService:
         self._sync_index_event = threading.Event()
         self._sync_index_event.set()
         self._sync_index_building = False
+        self._deleted_during_sync_build = set()
         self.import_listeners = []
         self.import_context = threading.local()
         self.importer = ResourceImporter(self)
@@ -132,7 +133,7 @@ class StorageService:
                 self.add_images_to_category(paths, name)
         self.save_metadata(metadata)
         self.save_category_icons(icons)
-        self.index.refresh_status()
+        self.availability.refresh()
         with self.index.connect() as db:
             db.execute("INSERT INTO library_meta VALUES ('internal_adopted','1')")
 
@@ -332,9 +333,8 @@ class StorageService:
     def entries_of(self, node_id):
         """Mixed direct content: resources and child nodes in the user's manual order."""
         node_id = node_id or ROOT
-        counts = self.node_counts()
         result = []
-        for position, entry in enumerate(self.index.entries(node_id)):
+        for entry in self.index.entries(node_id):
             record = entry["record"]
             if entry["kind"] == "resource":
                 result.append({
@@ -344,12 +344,10 @@ class StorageService:
                     "resource": record,
                 })
             else:
-                node_id_value = record["id"]
-                stats = counts.get(node_id_value, {"resources": 0, "children": 0})
                 result.append({
-                    "kind": "node", "id": node_id_value, "position": entry["position"],
+                    "kind": "node", "id": record["id"], "position": entry["position"],
                     "name": record["name"], "icon": record["icon"],
-                    "children": stats["children"], "total": stats["resources"],
+                    "children": entry["child_count"], "total": entry["resource_count"],
                     "node": record,
                 })
         return result
@@ -854,22 +852,61 @@ class StorageService:
             backfill.changed.emit({resource_id: None})
 
     def forget_resource(self, resource_id):
-        resource = self.index.resource(resource_id)
-        if not resource:
-            return False
-        self._remove_feature_record(resource['filename'])
-        removed = self.index.forget_resource(resource_id)
-        self._hashes_cache = self._load_hashes()
-        self._sync_key_index = None
-        return removed
+        with self.lock:
+            resource = self.index.resource(resource_id)
+            if not resource:
+                return False
+            self._forget_resource(resource)
+            self._prune_deleted_cache_entries({resource['filename']})
+            return True
+
+    def _forget_resource(self, resource):
+        filename = resource['filename']
+        with self._sync_index_lock:
+            replacements = []
+            with self.index.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                parents = {row[0] for row in db.execute('SELECT parent_id FROM content WHERE resource_id=?',
+                                                        (resource['id'],))}
+                keys = db.execute('SELECT md5,sync_key FROM image_features WHERE image_path=?', (filename,)).fetchone()
+                if not self.index.forget_resource(resource['id'], connection=db):
+                    raise KeyError(resource['id'])
+                db.execute('DELETE FROM image_features WHERE image_path=?', (filename,))
+                if keys:
+                    for field, cache, key in zip(('md5', 'sync_key'), (self._hashes_cache, self._sync_key_index), keys):
+                        if cache is not None and key and cache.get(key) == filename:
+                            replacements.append((cache, key, self._feature_replacement(db, field, key)))
+            for cache, key, replacement in replacements:
+                if replacement is None:
+                    cache.pop(key, None)
+                else:
+                    cache[key] = replacement
+            if self._sync_index_building:
+                self._deleted_during_sync_build.add(filename)
+        return parents
+
+    def _feature_replacement(self, db, field, key):
+        rows = db.execute(f'SELECT image_path FROM image_features WHERE {field}=?', (key,))
+        return next((name for name, in rows if (Path(self.images_dir) / name).is_file()), None)
+
+    def _prune_deleted_cache_entries(self, filenames):
+        # Normal keys were updated transactionally. Sweep transient aliases once
+        # per batch, including entries whose feature row was never persisted.
+        for key in [key for key, name in self._hashes_cache.items() if name in filenames]:
+            self._hashes_cache.pop(key)
+        with self._sync_index_lock:
+            if self._sync_key_index is not None:
+                for key in [key for key, name in self._sync_key_index.items() if name in filenames]:
+                    self._sync_key_index.pop(key)
 
     def delete_images_batch(self, filepaths, progress_callback=None, cancel_check=None, *, expected_ids=None):
         from services.recycle_bin import recycle_file
+        from services.resource_availability import resource_file_present
         paths = list(dict.fromkeys(filepaths))
         expected_ids = set(expected_ids) if expected_ids is not None else None
         result = dict(requested=len(paths), deleted=0, missing_cleaned=0, failed=0,
-                      cancelled=0, unprocessed=0, failure_details={})
-        confirmed_deleted=0
+                      cancelled=0, unprocessed=0, failure_details={}, removed_paths=[], affected_parents=set())
+        removed_names=set()
         for i, path in enumerate(paths):
             if cancel_check and cancel_check():
                 result['cancelled'] = result['unprocessed'] = len(paths) - i
@@ -882,23 +919,33 @@ class StorageService:
                     if expected_ids is not None and resource['id'] not in expected_ids:
                         raise ValueError('Resource identity changed after deletion confirmation')
                     absolute = self.index.absolute_path(resource)
-                    existed=False
-                    if self.availability.exists(resource['id'], revalidate=True):
+                    existed=resource_file_present(absolute)
+                    if existed:
                         recycle_file(absolute, self.library_root)
-                        existed=True
-                        # Retain a Missing record if DB removal fails after recycling.
-                        result['deleted'] += 1
-                    else:
-                        result['missing_cleaned'] += 1
-                    removed=self.forget_resource(resource['id'])
-                    if existed and removed:confirmed_deleted+=1
+                        if resource_file_present(absolute):
+                            raise OSError('The original file is still present after recycling')
+                    try:
+                        parents=self._forget_resource(resource)
+                    except Exception:
+                        # Recycling can succeed before a catalog write fails.
+                        # Revalidate the surviving record as missing in that case.
+                        try:self.availability.exists(resource['id'], revalidate=True)
+                        except (OSError, sqlite3.Error):pass
+                        raise
+                    removed_names.add(resource['filename'])
+                    result['removed_paths'].append(absolute)
+                    result['affected_parents'].update(parents)
+                    result['deleted' if existed else 'missing_cleaned'] += 1
             except Exception as exc:
                 result['failed'] += 1
                 result['failure_details'][path] = str(exc)
             if progress_callback:
                 progress_callback(i + 1, len(paths))
+        if removed_names:
+            with self.lock:
+                self._prune_deleted_cache_entries(removed_names)
         from services.send_sound import completed_sound
-        completed_sound(self.config,'delete',confirmed_deleted>0 and not result['failed'] and not result['cancelled'])
+        completed_sound(self.config,'delete',result['deleted']>0 and not result['failed'] and not result['cancelled'])
         return result
 
     def delete_image(self, filepath):
@@ -1025,7 +1072,7 @@ class StorageService:
 
                 if records_to_update:
                     try:
-                        with self.index.connect() as conn:
+                        with self._sync_index_lock, self.index.connect() as conn:
                             cursor = conn.cursor()
                             cursor.executemany("""
                                 INSERT INTO image_features (image_path, sync_key, file_size, mtime_ns)
@@ -1034,7 +1081,7 @@ class StorageService:
                                     sync_key = excluded.sync_key,
                                     file_size = excluded.file_size,
                                     mtime_ns = excluded.mtime_ns
-                            """, records_to_update)
+                            """, (row for row in records_to_update if row[0] not in self._deleted_during_sync_build))
                             conn.commit()
                     except Exception as e:
                         print(f"[WARNING] 批量回填 sync_key 到 DB 失败: {e}")
@@ -1043,35 +1090,24 @@ class StorageService:
             print(f"[ERROR] 构建 sync_key 索引失败: {e}")
         finally:
             with self._sync_index_lock:
+                if self._deleted_during_sync_build:
+                    removed_keys = [key for key, name in local_index.items() if name in self._deleted_during_sync_build]
+                    for key in removed_keys:
+                        del local_index[key]
+                    try:
+                        with self.index.connect() as db:
+                            for key in removed_keys:
+                                replacement = self._feature_replacement(db, 'sync_key', key)
+                                if replacement is not None:
+                                    local_index[key] = replacement
+                    except (sqlite3.Error, OSError):
+                        pass  # A later import can backfill a missed alternate file.
+                    self._deleted_during_sync_build.clear()
                 self._sync_key_index = local_index
                 self._sync_index_building = False
                 self._sync_index_event.set()
 
         return self._sync_key_index
-
-    @_storage_locked
-    def _atomic_save_json(self, target_file, data, indent=4):
-        """原子写入 JSON，防止文件写入损坏"""
-        temp_file = f"{target_file}.{uuid.uuid4()}.tmp"
-        try:
-            with open(temp_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=indent, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            for attempt in range(5):
-                try:
-                    os.replace(temp_file, target_file)
-                    break
-                except OSError as exc:
-                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
-                        raise
-                    time.sleep(0.05 * (2 ** attempt))
-        finally:
-            if os.path.exists(temp_file):
-                try:
-                    os.remove(temp_file)
-                except Exception:
-                    pass
 
     def _calculate_pixel_hash(self, img):
         """计算图片纯像素数据的 MD5 哈希值，用于精准去重"""

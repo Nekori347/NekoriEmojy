@@ -69,10 +69,18 @@ def test_real_mutation_paths_preserve_view_and_recycled_identity(tmp_path, monke
         paths.append(storage.save_file(str(path))[0])
     storage.move_resources_to(paths,node)
     g=GalleryInterface(storage,ClipboardService(config),config)
-    g.resize(1000,740); g.show(); g.set_node(node); QTest.qWait(100)
+    g.resize(1000,740); g.show(); g.set_node(node)
     bar=g.scroll_area.verticalScrollBar()
     try:
+        # Category loading is asynchronous. Scroll only after THIS category is
+        # interactive and has a real range; otherwise Qt clamps 1100 to 0.
+        until=time.monotonic()+8
+        while (g._location_future is not None or not g.scroll_area.isEnabled()
+               or len(g._entries)!=len(paths) or bar.maximum()<1100) and time.monotonic()<until:
+            QTest.qWait(10)
+        assert g.scroll_area.isEnabled() and len(g._entries)==len(paths) and bar.maximum()>=1100
         bar.setValue(1100); app.processEvents()
+        assert bar.value()==1100
         anchor=g.renderer.anchor()
         untouched=g._entries[100]
         calls=[]

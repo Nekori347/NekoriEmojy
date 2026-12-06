@@ -97,6 +97,8 @@ def test_roundtrip_settings_services_and_representative_signal(case, monkeypatch
     w.gallery_interface.set_node(b)
     active.add_recent_image(b_path)
     w.quick_panel._perform_search()
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda: bool(w.quick_panel._all_card_widgets))
     card=w.quick_panel._all_card_widgets[0]
     active.set_resource_metadata(b_path,{'thumb_frame':1,'thumb_crop':[.1,.2,.7,.8]})
     w.gallery_interface._reload_resource_thumbnail(b_path)
@@ -198,7 +200,7 @@ def test_retirement_failure_keeps_commit_and_continues_cleanup(case,monkeypatch,
     assert 'retirement test' in caplog.text
 
 
-def test_switch_cancels_running_animation_probe(case, monkeypatch):
+def test_switch_drains_running_animation_probe(case, monkeypatch):
     from pathlib import Path
     from threading import Event
     from PIL import Image
@@ -223,14 +225,20 @@ def test_switch_cancels_running_animation_probe(case, monkeypatch):
     backfill=old.animation_backfill
     backfill.timer.stop()
     backfill._next()
+    from PySide6.QtCore import QTimer
+    during=[]
+    def allow_completion():
+        during.append(w.storage is old and not backfill.cancelled.is_set())
+        release.set()
     try:
         assert entered.wait(5)
+        QTimer.singleShot(0,allow_completion)
         assert save_to(w,new)
-        assert backfill.cancelled.is_set() and not release.is_set()
+        assert during==[True] and backfill.cancelled.is_set()
     finally:
         release.set()
         _thumbnail_pool.waitForDone(8000)
-    assert old.index.animation_attribute(old.resource_of(path)) is None
+    assert old.index.animation_attribute(old.resource_of(path)) is True
     assert w.storage.library_root==new.library_root
 
 
@@ -344,6 +352,8 @@ def test_roundtrip_keeps_each_library_scroll_anchor(case):
             assert save_to(window, target)
         gallery = window.gallery_interface
         gallery.set_node(ROOT, force=True)
+        from test_phase2_interaction import wait_until
+        assert wait_until(lambda: gallery._location_future is None and gallery.scroll_area.isEnabled())
         QTest.qWait(70)
         bar = gallery.scroll_area.verticalScrollBar()
         assert bar.maximum() > 200

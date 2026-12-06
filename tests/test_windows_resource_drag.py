@@ -95,7 +95,10 @@ def test_recycle_completion_defers_confirmation_and_uses_stable_batch(management
     assert all(Path(p).read_bytes() == body for p, body in contents.items())
     monkeypatch.setattr(dialogs, 'confirm', lambda *a, **kw: True)
     view._recycle_drag_completed(snapshot)
-    QTest.qWait(50)
+    for _ in range(500):
+        QTest.qWait(10)
+        if view._delete_worker is None and all(storage.index.resource_by_id(key) is None for key in snapshot[1]):
+            break
     assert all(storage.index.resource_by_id(key) is None for key in snapshot[1])
     assert not any(Path(p).exists() for p in paths[:2])
     assert Path(paths[4]).read_bytes() == contents[paths[4]]
@@ -151,6 +154,10 @@ def test_existing_real_confirmation_buttons_for_recycled_batch(management, accep
     QTest.qWait(250)
     assert observed and QApplication.activeModalWidget() is None
     if accept:
+        for _ in range(500):
+            if view._delete_worker is None:
+                break
+            QTest.qWait(10)
         assert all(storage.index.resource_by_id(key) is None for key in snapshot[1])
         assert not any(Path(path).exists() for path in paths[:2])
     else:

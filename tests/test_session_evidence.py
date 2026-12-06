@@ -256,7 +256,15 @@ sys.stdin.readline();assert c.complete_session()
     try:
         assert first.stdout.readline().strip()=='READY'
         identity=state(tmp_path)['current']['id']
-        child(tmp_path,"import main;main._run_primary=lambda *a:(_ for _ in ()).throw(AssertionError('must not run'));assert main.main() is None")
+        child(tmp_path, r"""
+import main
+from PySide6.QtWidgets import QMessageBox
+seen = []
+QMessageBox.information = lambda parent, title, message: seen.append((title, message))
+main._run_primary = lambda *a: (_ for _ in ()).throw(AssertionError('must not run'))
+assert main.main() == 1
+assert seen and seen[0][0] == 'NekoriEmojy'
+""")
         assert state(tmp_path)['current']['id']==identity
         assert state(tmp_path)['current']['state']=='running'
     finally:

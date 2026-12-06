@@ -198,3 +198,89 @@ def test_legacy_database_adoption_failure_keeps_original_data(setup_case,monkeyp
     assert tree_bytes(root)==before and (root/'images').is_dir()
     storage=commit_library(s.config,root,'connect')
     assert storage.index.path.exists()
+
+
+def test_slow_open_keeps_qt_processing_and_returns_gui_owned_events(setup_case, monkeypatch):
+    from contextlib import contextmanager
+    from threading import Event
+    from PySide6.QtCore import QTimer
+    from fluent_ui.components.library_setup import open_startup_library
+    from services import library_setup
+    path = setup_case.root / 'existing'
+    commit_library(setup_case.config, path, 'create')
+    entered, responsive = Event(), Event()
+    original = library_setup.prepare_library
+
+    @contextmanager
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert responsive.wait(4)
+        with original(*args, **kwargs) as storage:
+            yield storage
+
+    monkeypatch.setattr(library_setup, 'prepare_library', delayed)
+    timer = QTimer()
+    timer.timeout.connect(lambda: responsive.set() if entered.is_set() else None)
+    timer.start(10)
+    try:
+        result = open_startup_library(ConfigService(defer_create=True))
+        assert responsive.is_set() and result.index.root == path
+        for events in (result.availability, result._recent_events, result._unseen_events):
+            assert events.thread() == setup_case.app.thread()
+    finally:
+        timer.stop()
+
+
+def test_plain_catalog_recognition_does_not_allocate_a_snapshot(setup_case, monkeypatch):
+    from services import library_setup
+    s=setup_case
+    path=s.root/'plain-catalog'
+    index=LibraryIndex(path)
+    assert not Path(str(index.path)+'-wal').exists()
+    snapshot=Mock(side_effect=AssertionError('plain immutable catalog has no WAL to copy'))
+    monkeypatch.setattr(library_setup.tempfile, 'TemporaryDirectory', snapshot)
+    assert identify_library(path)=='catalog'
+    snapshot.assert_not_called()
+
+
+def test_confirm_keeps_processing_events_and_owns_one_commit(setup_case, monkeypatch):
+    from threading import Event, get_ident
+    from PySide6.QtCore import QTimer
+    from fluent_ui.components import library_setup
+    s=setup_case
+    path=s.root/'slow-confirm'
+    d=LibrarySetupDialog(s.config,path)
+    d.show()
+    gui=get_ident()
+    running, release=Event(),Event()
+    commits=[]
+    def slow_commit(*args):
+        commits.append(get_ident())
+        running.set()
+        assert release.wait(3)
+        return commit_library(*args)
+
+    monkeypatch.setattr(library_setup, 'commit_library', slow_commit)
+    observed=[]
+    def while_running():
+        if not running.is_set():
+            return
+        timer.stop()
+        observed.append(d.start_button.isEnabled())
+        d.begin()   # second confirmation must not start another transaction
+        observed.append(d.close())  # cannot dismiss an already confirmed transaction
+        release.set()
+
+    timer=QTimer()
+    timer.timeout.connect(while_running)
+    timer.start(10)
+    try:
+        d.begin()
+        assert commits and len(commits)==1 and commits[0]!=gui
+        assert observed==[False,False]
+        assert d.result()==QDialog.DialogCode.Accepted
+        assert d.storage.availability.thread()==s.app.thread()
+        assert ConfigService(defer_create=True).get('library_path')==str(path.resolve())
+    finally:
+        release.set()
+        timer.stop()

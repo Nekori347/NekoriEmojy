@@ -179,7 +179,7 @@ class VirtualGallery:
                 card.clear_resources()
                 card.image_path = entry['path']
                 card._gallery_thumbnail_key = None
-            card._animated = self.gallery.storage.index.animation_attribute(entry.get('resource') or {}) is True
+            card._animated = self.loader.animation_for(entry)
             card.entry_id = entry['id']
             state = 'missing' if entry.get('status') == 'missing' else 'normal'
             if card.property('state') != state:

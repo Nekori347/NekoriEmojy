@@ -521,3 +521,24 @@ def paint_animation_badge(painter, rect):
     painter.setPen(QColor(255, 255, 255, 235))
     painter.drawText(rect, Qt.AlignCenter, 'ANIM')
     painter.restore()
+
+
+def paint_thumbnail_animation_badge(painter, bounds, get, hovered=False):
+    """Place and blend the same badge in cards and in the settings example."""
+    from PySide6.QtCore import QRectF
+    if not get('show_animation_badges', True):
+        return
+    position = get('animation_badge_position', 'bottom_left')
+    try:
+        opacity = max(0, min(100, int(get('animation_badge_opacity', 100)))) / 100
+    except (ValueError, TypeError, OverflowError):
+        opacity = 1
+    if not opacity:
+        return
+    size = animation_badge_size()
+    x = bounds.right() - size.width() - 4 if position in ('top_right','bottom_right') else bounds.left()+4
+    y = bounds.top()+4 if position in ('top_left','top_right') else bounds.bottom()-size.height()-4
+    painter.save()
+    painter.setOpacity(painter.opacity() * opacity * (.15 if hovered else 1))
+    paint_animation_badge(painter, QRectF(x, y, size.width(), size.height()))
+    painter.restore()

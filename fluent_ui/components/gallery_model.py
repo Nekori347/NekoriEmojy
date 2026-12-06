@@ -1,5 +1,6 @@
 """Lightweight ordered entries; no QWidget, thumbnail or view ownership."""
 from difflib import SequenceMatcher
+from services.library_index import ROOT
 
 
 def entry_id(entry):
@@ -16,6 +17,7 @@ class GalleryEntryModel:
         self.direct = {}
         self.snapshots = {}
         self.projected = {}
+        self.animation = {}
 
     def bind_projection(self, entries):
         """Index occurrences only when the logical projection changes."""
@@ -37,6 +39,25 @@ class GalleryEntryModel:
             self.direct[parent] = self.storage.entries_of(parent)
         return self.direct[parent]
 
+    def read_location(self, location, scope, expanded, cached):
+        """Build plain-category inputs off the GUI thread; only read the captured cache."""
+        direct = {}
+        def read(parent):
+            if parent in direct:
+                return
+            rows = cached.get(parent)
+            direct[parent] = rows if rows is not None else self.storage.entries_of(parent)
+            for row in direct[parent]:
+                if row['kind'] == 'node' and row['id'] in expanded:
+                    read(row['id'])
+        read(scope)
+        if location not in direct:
+            direct[location] = self.storage.entries_of(location)
+        counts = self.storage.subtree_resource_counts()
+        tags = self.storage.tag_usage(node_id=scope)
+        global_tags = tags if scope == ROOT else self.storage.tag_usage()
+        return direct, counts, (tags, global_tags)
+
     def remember_view(self, signature, entries, position):
         self.snapshots.pop(signature, None)
         self.snapshots[signature] = (list(entries), position)
@@ -50,6 +71,7 @@ class GalleryEntryModel:
 
     def invalidate(self):
         self.direct.clear()
+        self.animation.clear()
         self.invalidate_projections()
 
     def sync(self, parents=None, paths=(), *, nodes=None, counts=None):
@@ -60,6 +82,8 @@ class GalleryEntryModel:
         """
         self.invalidate_projections()
         changed = {record['id']: record for record in self.storage.index.resource_records(paths)} if paths else {}
+        for identity in self.animation.keys() & changed.keys():
+            self.animation[identity] = self.storage.index.animation_attribute(changed[identity])
         counts = self.storage.node_counts() if counts is None else counts
         nodes = self.storage.index.nodes() if nodes is None else nodes
         node_records = {node['id']: node for node in nodes}

@@ -83,7 +83,7 @@ class TagModel:
         return None
 
     # -- projection ----------------------------------------------------
-    def project(self, node_id=None, resource_ids=None, tag_texts=None):
+    def project(self, node_id=None, resource_ids=None, tag_texts=None, *, usage=None):
         """The ordered tags the effective location uses, plus idle tags.
 
         `tag_texts` is tag text already in hand (a search result set carries
@@ -92,14 +92,16 @@ class TagModel:
         every location -- that is what makes a freshly created tag usable
         instead of vanishing the moment it is created.
         """
-        if tag_texts is not None:
+        if usage is not None:
+            counts = usage[0]
+        elif tag_texts is not None:
             counts = self.storage.count_tags(tag_texts)
         else:
             counts = self.storage.tag_usage(node_id=node_id, resource_ids=resource_ids)
         self._register(counts)
         idle = {name for name in self._order if name not in counts}
         if idle:
-            library = self.storage.tag_usage()
+            library = usage[1] if usage is not None else self.storage.tag_usage()
             idle = {name for name in idle if not library.get(name)}
         items = [TagItem(name, counts.get(name, 0)) for name in self._order
                  if name in counts or name in idle]

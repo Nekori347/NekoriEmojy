@@ -34,7 +34,7 @@ def test_batch_defers_duplicates_keeps_normal_work_and_real_memberships(tmp_path
         assert len(storage.index.content(node))==2
         return ['keep','reuse','skip']
     worker.duplicate_batch_resolver=choose
-    worker.finished.connect(lambda *r:results.append(r))
+    worker.result_ready.connect(lambda *r:results.append(r))
     worker.run();app.processEvents()
     assert len(batches)==1 and len(batches[0])==3
     assert results==[(3,1,1)] and worker.kept_count==1 and worker.cancelled_count==1
@@ -122,7 +122,8 @@ def test_task_identity_survives_decision_refresh_and_completion(tmp_path,monkeyp
     rid=queue.submit([source],ImportTarget(),owner)
     for _ in range(500):
         QTest.qWait(10)
-        if queue.requests[rid].state in {'completed','recognizing'}:break
+        if queue.worker is None and (states[-1]=='success' or (
+                automatic and queue.requests[rid].state=='recognizing')):break
     if automatic:
         assert states[-1]=='running' and 'success' not in states
         queue.ocr.jobs[rid]['state']='completed';queue._ocr_changed()
@@ -138,7 +139,7 @@ def test_ordinary_batch_has_no_decision_step(tmp_path):
     storage=StorageService(tmp_path/'library',config=ConfigService(tmp_path/'app'))
     worker=ImportThread([image(tmp_path/'one.png','red'),image(tmp_path/'two.png','blue')],storage,None)
     worker.duplicate_batch_resolver=lambda _:pytest.fail('ordinary import requested a decision')
-    result=[];worker.finished.connect(lambda *values:result.append(values))
+    result=[];worker.result_ready.connect(lambda *values:result.append(values))
     worker.run();app.processEvents()
     assert result==[(2,0,0)] and len(storage.index.resources())==2
 

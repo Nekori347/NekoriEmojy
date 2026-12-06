@@ -191,16 +191,19 @@ def test_quick_browser_download_and_bitmap_import_use_same_root_pipeline(surface
     try:
         browser=QMimeData();browser.setHtml(f'<img src="http://127.0.0.1:{server.server_port}/image.png">')
         drop(q.scroll_area.viewport(),QPoint(12,12),browser)
-        deadline=time.monotonic()+5
-        while q.feedback_host.task_active and time.monotonic()<deadline:QTest.qWait(10)
-        assert not q.feedback_host.task_active and len(s.storage.index.content(ROOT))==before+1
+        from test_phase2_interaction import wait_until
+        assert wait_until(lambda: len(s.storage.index.content(ROOT)) == before + 1 and q.imports.worker is None)
         image=QImage(25,22,QImage.Format_RGB32);image.fill(Qt.cyan)
         bitmap=QMimeData();bitmap.setImageData(image)
         drop(q.scroll_area.viewport(),QPoint(12,12),bitmap)
-        assert len(s.storage.index.content(ROOT))==before+2
+        assert wait_until(lambda: len(s.storage.index.content(ROOT)) == before + 2 and q.imports.worker is None)
         bad=QMimeData();bad.setText('plain unsupported text')
-        event=QDragEnterEvent(QPoint(12,12),Qt.CopyAction,bad,Qt.LeftButton,Qt.NoModifier)
-        QApplication.sendEvent(q.scroll_area.viewport(),event)
-        assert not event.isAccepted() and q.feedback_host.hint_label.text()=='无法导入此内容'
+        widget=q.scroll_area.viewport()
+        enter=QDragEnterEvent(QPoint(12,12),Qt.CopyAction,bad,Qt.LeftButton,Qt.NoModifier)
+        QApplication.sendEvent(widget,enter)
+        assert enter.isAccepted()
+        finish=QDropEvent(QPointF(12,12),Qt.CopyAction,bad,Qt.LeftButton,Qt.NoModifier)
+        QApplication.sendEvent(widget,finish)
+        assert not finish.isAccepted() and len(s.storage.index.content(ROOT)) == before + 2
     finally:
         q.shutdown();q.hide();q.deleteLater();server.shutdown();server.server_close();worker.join();settle(s.app)

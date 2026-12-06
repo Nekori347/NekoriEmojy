@@ -65,7 +65,7 @@ def test_fast_cross_leave_resize_and_invalid_node_targets_cancel_dwell(gallery):
     nested=storage.create_node('Grandchild',children[0])
     # The existing left-tree resolver is the actual authority, not a tab rule.
     view.sidebar.refresh_list(parent)
-    view._rebuild_category_tabs()
+    view._rebuild_category_tabs(storage.node(parent)["name"])
     mime=node_mime([children[2]])
     enter(view,mime,1);QTest.qWait(120);move(view,mime,2);QTest.qWait(120)
     QApplication.sendEvent(view.category_tabs,QDragLeaveEvent());QTest.qWait(760)
