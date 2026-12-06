@@ -50,7 +50,7 @@ def active_tasks():
             except RuntimeError:  # Already-deleted Qt wrapper
                 pass
     tasks.extend(th for th in threading.enumerate()
-                 if th.name in ("startup-maintenance", "SyncKeyMigrationThread") and th.is_alive())
+                 if th.name == "startup-maintenance" and th.is_alive())
     return tasks
 
 
@@ -76,12 +76,15 @@ class UpdateNotes(QTextBrowser):
 class UpdateDialog(dialogs.NekoriDialog):
     release_changed=Signal(object)
     check_state_changed=Signal(str)
-    def __init__(self, parent=None, service=None):
+    def __init__(self, parent=None, service=None, *, center=None):
         super().__init__(parent,t('软件更新'))
         # Status/download work is non-modal from the FIRST show. Changing a
         # visible modal dialog's property leaves Qt's modal stack registered.
         self.setWindowModality(Qt.NonModal)
         self.service = service or UpdateService()
+        self._center = center
+        if center is not None:
+            center.check_finished.connect(self._shared_check_finished)
         self.worker = None
         self.release = None
         self.prepared = None
@@ -138,7 +141,7 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.show()
         self.raise_()
         self.activateWindow()
-        if self.worker is not None:
+        if self.worker is not None or self._checking:
             return
         try:
             self.prepared = self.service.ready()
@@ -202,7 +205,7 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.action_button.setEnabled(self.release is not None or self.prepared is not None)
 
     def check(self):
-        if self.worker is not None:
+        if self.worker is not None or self._checking or self.prepared or self.installing:
             return
         if not getattr(self.service,'channel_available',True):
             self.status.setText(t('当前为开发版，暂未提供公开更新。'));self.notes.clear()
@@ -211,14 +214,34 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.release = None
         self._checking=True;self.check_state_changed.emit('checking')
         self.status.setText(t("正在检查更新…"))
-        self._run(lambda progress: self.service.check(), self._checked)
+        if self._center is None:
+            self._run(lambda progress: self.service.check(), self._checked)
+        else:
+            self.check_button.setEnabled(False)
+            self.action_button.setEnabled(False)
+            self._center.request_check(self.service)
 
-    def _checked(self, release):
+    def _shared_check_finished(self, status, release, error):
+        if self.worker is not None or self.installing or self.prepared:
+            return
+        if status in ('error', 'cancelled'):
+            if self._checking:
+                if status == 'cancelled':
+                    self._checking = False
+                    self._restore_error('', cancelled=True)
+                else:
+                    self._error(error)
+            return
+        if self._checking or self.isVisible():
+            self.check_button.setEnabled(True)
+            self._checked(release, status)
+
+    def _checked(self, release, status=None):
         self._checking=False
         self.release=release
         self.release_changed.emit(release)
         if not release:
-            unpublished=getattr(self.service,'last_check_status','')=='unpublished'
+            unpublished = (status or getattr(self.service, 'last_check_status', '')) == 'unpublished'
             self.status.setText(t('目前没有可用的发布版本。') if unpublished else t('暂未发现可用更新'))
             if unpublished:self.check_state_changed.emit('unpublished')
             self.notes.clear()
@@ -234,7 +257,7 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.action_button.setEnabled(True)
         if release.get('manual_only') or not (self.service.root / MANIFEST).is_file():
             self.action_button.setText(t('获取更新'))
-        self.check_button.hide();self.page_button.show();self._fit_content()
+        self.check_button.show();self.page_button.show();self._fit_content()
 
     def _fit_content(self):
         self.layout().activate()
@@ -254,8 +277,9 @@ class UpdateDialog(dialogs.NekoriDialog):
 
     def _prepared(self, item):
         self.prepared = item
-        self.status.setText("v" + item["version"] + " · " + t("更新已准备好，点击重启后安装"))
-        self.action_button.setText(t("重启并更新"))
+        self.status.setText(t("更新已下载，重启软件后安装"))
+        self.check_button.hide()
+        self.action_button.setText(t("重启软件"))
         self.action_button.setEnabled(True)
 
     def action(self):
@@ -266,7 +290,7 @@ class UpdateDialog(dialogs.NekoriDialog):
                 if isinstance(widget, UpdateDialog) and widget.installing:
                     widget.raise_()
                     return
-            if not dialogs.confirm(self, t("重启并更新"), t("现在退出软件并安装更新？用户数据将保留。")):
+            if not dialogs.confirm(self, t("重启软件"), t("NekoriEmojy 将关闭、安装更新，然后自动重新启动。")):
                 return
             if not self._confirm_pending_settings():
                 return

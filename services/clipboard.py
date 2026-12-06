@@ -74,11 +74,15 @@ class ClipboardService(QObject):
             if converted and os.path.isfile(converted):final_path=converted
         return final_path,QImage(final_path)
 
-    def prepare_image_async(self,path,completed):
+    def prepare_image_async(self,path,completed, *, availability=None):
         config=self._get_config_service()
         convert=config.get('convert_static_to_gif',True) if config else True
         identity=uuid.uuid4().hex
-        task=_PrepareImage(identity,lambda:self.prepare_image(path,convert))
+        def prepare():
+            if availability is not None and not availability.exists(path, revalidate=True):
+                return None
+            return self.prepare_image(path, convert)
+        task = _PrepareImage(identity, prepare)
         task.signals.finished.connect(self._prepared,Qt.QueuedConnection)
         self._preparations[identity]=(task,completed)
         self._prepare_pool.start(task)

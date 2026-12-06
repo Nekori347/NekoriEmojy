@@ -114,7 +114,9 @@ def test_cancel_while_worker_and_next_task(rig,web,monkeypatch):
     deadline=time.monotonic()+12
     while rig.g.imports.worker and time.monotonic()<deadline:QTest.qWait(10)
     assert rig.g.imports.requests[rid].state=='cancelled'
-    assert events(rig)[-1]['cancelled']==1
+    tail=events(rig)[-3:]
+    assert [e['stage'] for e in tail]==['finalize','thread_end','result_commit']
+    assert tail[0]['cancelled']==1 and len({e['task'] for e in tail})==1
     monkeypatch.setattr(DownloadThread,'run',original)
     path=rig.tmp/'follow.png';Image.new('RGB',(39,31),'purple').save(path)
     assert execute(rig,[str(path)]).saved==1

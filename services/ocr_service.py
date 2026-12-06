@@ -66,12 +66,15 @@ class OcrService(QObject):
     def busy(self):return self._busy or bool(self._queue)
 
     def _save_summary(self):
-        self.storage.index.set_meta('ocr_task_summary',json.dumps(self.summary,ensure_ascii=False))
-        # Keep active/interrupted work and a small recent history, not an unbounded task log.
-        jobs=list(self.jobs.values())
-        recent={j['id'] for j in jobs[-20:]}
-        self.storage.index.set_meta('ocr_task_jobs',json.dumps(
-            [j for j in jobs if j['state'] in {'running','interrupted','waiting_source'} or j['id'] in recent],ensure_ascii=False))
+        jobs = list(self.jobs.values())
+        recent = {job['id'] for job in jobs[-20:]}
+        retained = [job for job in jobs if job['id'] in recent or job['state'] in
+                    {'running', 'interrupted', 'waiting_source'}]
+        with self.storage.index.connect(search=False) as db:
+            db.executemany("INSERT INTO library_meta(key,value) VALUES (?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           [('ocr_task_summary', json.dumps(self.summary, ensure_ascii=False)),
+                            ('ocr_task_jobs', json.dumps(retained, ensure_ascii=False))])
 
     def _items(self,job_id,rid=None):
         with self.storage.index.connect(search=False) as db:

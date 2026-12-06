@@ -54,6 +54,7 @@ class ClipboardImportCommand(QObject):
             self.tray.showMessage('NekoriEmojy', message)
 
     def trigger(self):
+        if getattr(self.window, "_library_switching", False):return
         request = self.gallery.imports.requests.get(self.request_id)
         if request and request.state not in {'completed', 'failed', 'cancelled'}:
             self.feedback(t('剪贴板导入仍在进行，请先完成当前任务。'))

@@ -132,7 +132,11 @@ class HoverPreviewController(QObject):
             card.destroyed.connect(lambda _obj=None, card=card:
                                    self._on_card_destroyed(card, self.hover_generation))
             card._preview_destroy_connected = True
-        self.hover_timer.start(min(self.delay,70) if warm else self.delay)
+        delay = min(self.delay,70) if warm else self.delay
+        backfill = getattr(getattr(self.owner, 'storage', None), 'animation_backfill', None)
+        if backfill is not None:
+            backfill.yield_to_foreground(delay + 250)
+        self.hover_timer.start(delay)
 
     def leave(self, card):
         # A 的延迟 leave 不能清理后来进入的 B。
@@ -253,6 +257,10 @@ class HoverPreviewController(QObject):
         if not self._owner_is_visible() or not self.is_thumbnail_under_cursor(card):
             self.cancel()
             return
+
+        backfill = getattr(getattr(self.owner, 'storage', None), 'animation_backfill', None)
+        if backfill is not None:
+            backfill.yield_to_foreground()
 
         try:
             category_str, keyword_str = self.owner.get_preview_metadata(path)

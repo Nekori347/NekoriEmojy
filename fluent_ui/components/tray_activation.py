@@ -16,14 +16,6 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 
-class TrayGesture(str, Enum):
-    """The tray gestures a user can rebind."""
-
-    LEFT_CLICK = 'left_click'
-    LEFT_DOUBLE_CLICK = 'left_double_click'
-    MIDDLE_CLICK = 'middle_click'
-
-
 class TrayAction(str, Enum):
     """What a gesture does. Shared by every gesture; the trigger is not behaviour."""
 

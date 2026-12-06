@@ -99,7 +99,10 @@ class NoticeCover(QFrame):
         self.key=key
         caption=job.get('caption')
         text=(t(caption) if hasattr(caption,'source') else caption) or job['title']+(' · '+job['content'].replace('\n',' ') if job['content'] else '')
-        trailing=28+(24 if job['details'] else 0)+(82 if job['resume'] else 0)
+        self.action.setText(job['action_text'] or t('继续'))
+        action_width=max(76,self.action.fontMetrics().horizontalAdvance(self.action.text())+18)
+        self.action.setFixedWidth(action_width)
+        trailing=28+(24 if job['details'] else 0)+(action_width+6 if job['resume'] else 0)
         area=self.view.notice_area
         width=min(max(1,area.width()-24),self.label.fontMetrics().horizontalAdvance(text)+16+22+trailing)
         self.setGeometry(area.center().x()-width//2,area.y(),width,area.height())
@@ -109,13 +112,13 @@ class NoticeCover(QFrame):
         self.front.setStyleSheet(f'QFrame#CaptionNoticeCover {{background:rgba({r},{g},{b},214);border:1px solid {c["border_soft"]};border-radius:5px;}} QLabel {{background:transparent;border:none;}}')
         glyph,tone=appearance(job);self.icon.setPixmap(glyph.icon(color=tone).pixmap(16,16))
         self.label.setText(text);self.label.setToolTip(text);self.label.setStyleSheet('color:'+tone)
-        self.action.setVisible(bool(job['resume']));self.action.setText(job['action_text'] or t('继续'))
-        self.action.move(self.width()-112,(self.height()-20)//2)
+        self.action.setVisible(bool(job['resume']))
+        self.action.move(self.width()-action_width-36,(self.height()-20)//2)
         width=max(1,self.width()-trailing-38)
         x=8
         self.icon.setGeometry(x,(self.height()-16)//2,16,16);self.label.setGeometry(x+22,0,width,self.height())
         self.close.move(self.width()-30,(self.height()-20)//2)
-        self.detail.move(self.width()-(138 if job['resume'] else 54),(self.height()-20)//2);self.detail.setVisible(bool(job['details']))
+        self.detail.move(self.width()-(action_width+62 if job['resume'] else 54),(self.height()-20)//2);self.detail.setVisible(bool(job['details']))
         self.setVisible(self.view.window.isVisible());self.raise_()
         self.view.deadline.set_presented(self.isVisible())
 
@@ -298,15 +301,17 @@ class CaptionFeedback(QObject):
 
     def ordered(self):
         jobs=self.host.named_tasks
-        priority=lambda key:0 if jobs[key]['state']=='running' else 1 if jobs[key]['state']=='waiting' else 2 if jobs[key]['state'] in RETAINED else 3
+        def priority(key):
+            job=jobs[key]
+            if job['state'] in ACTIVE:
+                return 2 if job['kind']=='animation_backfill' else int(job['state']=='waiting')
+            return 3 if job['state'] in RETAINED else 4
         return sorted(jobs,key=priority)
 
     def choose_primary(self):
         jobs=self.host.named_tasks;current=jobs.get(self.primary,{})
-        if current.get('state')=='running':return
-        running=next((k for k,j in jobs.items() if j['state']=='running'),None)
-        if running:self.primary=running
-        elif current.get('state')!='waiting':self.primary=next((k for k,j in jobs.items() if j['state']=='waiting'),None)
+        if current.get('state')=='running' and current.get('kind')!='animation_backfill':return
+        self.primary=next((key for key in self.ordered() if jobs[key]['state'] in ACTIVE),None)
 
     def refresh(self,*_):
         self.choose_primary()

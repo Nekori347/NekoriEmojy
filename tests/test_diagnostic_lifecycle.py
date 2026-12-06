@@ -73,21 +73,35 @@ assert not (p.parent/'exceptions.log.1').exists()
     assert result.returncode==0,result.stderr
 
 
-def test_window_observer_bounded_sessions_and_qt_dispatch(tmp_path):
+def test_ordinary_window_move_and_destroy_with_queued_environment_sampling(tmp_path):
+    result=child(tmp_path,'''import gc,weakref
+from PySide6.QtCore import QCoreApplication,QEvent,QPoint
+from PySide6.QtWidgets import QWidget
+from fluent_ui.components.runtime_diagnostics import DiagnosticApplication,install_runtime_diagnostics
+app=DiagnosticApplication([]);main=QWidget();observer=install_runtime_diagnostics(app,main)
+class QuickTemporaryWindow(QWidget):pass
+tool=QuickTemporaryWindow();tool.show();app.processEvents()
+tool.move(70,80);app.processEvents()
+assert tool.pos() == QPoint(70,80)
+reference=weakref.ref(tool)
+tool.setProperty('nativeMaterial','opaque')
+assert tool in observer.pending_environment
+tool.deleteLater();QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+del tool;app.processEvents();gc.collect()
+assert reference() is None and not observer.pending_environment
+observer.shutdown()
+''')
+    assert result.returncode==0,result.stderr
+
+
+def test_window_observer_keeps_environment_and_lifecycle_evidence(tmp_path):
     result=child(tmp_path,'''import json
-from PySide6.QtCore import QEvent,QCoreApplication,QTimer
 from PySide6.QtWidgets import QWidget
 from PySide6.QtTest import QTest
 from fluent_ui.components.runtime_diagnostics import DiagnosticApplication,install_runtime_diagnostics
 from services import crash_evidence as c
 c.install();app=DiagnosticApplication([]);w=QWidget();o=install_runtime_diagnostics(app,w)
 w.setProperty('nativeMaterial','opaque');w.show();QTest.qWait(40)
-for i in range(8):
- o.native_message(w,0x231);o.native_message(w,0x216)
- QCoreApplication.sendEvent(w,QEvent(QEvent.Move))
- o.native_message(w,0x232);app.processEvents()
-assert o.normal_saved==3 and o.drag_totals['sessions']==8
-assert o.drag_totals['max_dispatch_ms']>=0
 assert o.maintenance_timer.interval()==86400000
 w.hide();app.processEvents()
 context=c.context_snapshot();assert len(context['recent'])<=64
@@ -95,7 +109,7 @@ assert context['environment']['windows']['main']['material']=='opaque'
 assert context['environment']['pyside6']!='unknown'
 o.shutdown()
 log=(c.app_data_dir()/'diagnostics/exceptions.log').read_text()
-assert log.count('window_move context=')==3
+assert 'environment context=' in log and 'window_move context=' not in log
 assert 'window_hide' in log and 'shutdown' in log
 ''')
     assert result.returncode==0,result.stderr

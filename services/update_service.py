@@ -46,11 +46,12 @@ class Cancelled(Exception):
 
 
 class UpdateService:
-    def __init__(self, root=None, *, repository=None, asset_name=None):
+    def __init__(self, root=None, *, repository=None, asset_name=None, channel='stable'):
         self.root = Path(root or install_root()).resolve()
         self.cancel = threading.Event()
         self.attempt = None
         self.helper = None
+        self.channel = channel
         self.channel_available = repository is None or bool(repository)
         self.releases_url = f'https://github.com/{repository}/releases' if repository else RELEASES_URL if repository is None else ''
         self.api_url = f'https://api.github.com/repos/{repository}/releases/latest' if repository else API_URL if repository is None else ''

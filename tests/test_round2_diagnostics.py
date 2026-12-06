@@ -65,11 +65,12 @@ def test_import_boundaries_flush_only_worker_creation_and_keep_source_private(su
         if worker is not None:
             ownership.append(worker.parent() is queue and worker.thread()==s.app.thread() and QThread.currentThread()==s.app.thread())
     queue.changed.connect(observe)
-    original=queue._thread_finished
-    def thread_finished(worker):
-        finished.append(not worker.isRunning() and QThread.currentThread()==s.app.thread())
-        original(worker)
-    monkeypatch.setattr(queue,'_thread_finished',thread_finished)
+    original=queue._finished
+    def finalize(worker,*args):
+        # At business finalization, the native worker must already be retired.
+        finished.append(worker.wait(0) and QThread.currentThread()==s.app.thread())
+        original(worker,*args)
+    monkeypatch.setattr(queue,'_finished',finalize)
     logger=logging.getLogger('nekori.crash_evidence');logger.setLevel(logging.INFO)
     monkeypatch.setattr(logger,'handlers',[handler]);monkeypatch.setattr(logger,'propagate',False)
     monkeypatch.setattr(c,'_installed',True);monkeypatch.setattr(c,'_handler',handler)

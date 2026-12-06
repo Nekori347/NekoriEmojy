@@ -474,7 +474,7 @@ class SettingsWindow(NekoriOwnedWindow):
         self.center.refresh_theme()
 
     def closeEvent(self, event):
-        if not self.center.confirm_close():
+        if getattr(self.owner, "_library_switching", False) or not self.center.confirm_close():
             event.ignore()
             return
         super().closeEvent(event)

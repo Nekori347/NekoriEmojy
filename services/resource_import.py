@@ -44,6 +44,58 @@ class DuplicateCandidate:
     target: ImportTarget
     before: tuple | None = None
     checkpoint: tuple | None = None
+    already_placed: bool = False
+
+
+class DeferredDuplicates:
+    """Keep insertion anchors in each parent's mixed stream while scanning a batch."""
+
+    def __init__(self):
+        self.candidates = []
+        self.unanchored = {}
+        self.placed = {}
+
+    def append(self, candidate, resource_id):
+        parent = candidate.target.parent_node
+        candidate.already_placed = ('resource', resource_id) in self.placed.get(parent, ())
+        self.candidates.append(candidate)
+        self.unanchored.setdefault(parent, []).append(candidate)
+
+    def accept(self, parent, entry):
+        self.placed.setdefault(parent, set()).add(entry)
+        for candidate in self.unanchored.pop(parent, ()):
+            candidate.before = entry
+
+    def destinations(self, index, decisions):
+        """Use the next surviving entry when an anchor will itself be moved."""
+        moving = {}
+        plans = []
+        for candidate, decision in zip(self.candidates, decisions):
+            parent = candidate.target.parent_node
+            eligible = decision == 'reuse' and not candidate.already_placed
+            if eligible:
+                record = index.resource(candidate.existing)
+                if record:
+                    entries = moving.setdefault(parent, set())
+                    entry = ('resource', record['id'])
+                    eligible = entry not in entries
+                    entries.add(entry)
+            plans.append((candidate, decision, eligible))
+        anchors = {}
+        for parent, entries in moving.items():
+            next_entry = None
+            anchors[parent] = {}
+            for entry in reversed(index.content(parent)):
+                key = (entry['kind'], entry['id'])
+                if key in entries:
+                    anchors[parent][key] = next_entry
+                else:
+                    next_entry = key
+        for candidate, decision, eligible in plans:
+            parent = candidate.target.parent_node
+            before = anchors.get(parent, {}).get(candidate.before, candidate.before)
+            position = index.insertion_slot(parent, before, candidate.target.insert_position if before else None)
+            yield candidate, decision, eligible, ImportTarget(parent, position)
 
 
 class ImportDeferred(Exception):
@@ -54,18 +106,16 @@ class ResourceImporter:
     def __init__(self, storage):
         self.storage = storage
 
-    def _accept(self, saved, duplicate, source_name, target, library_added_seq=None):
+    def _accept(self, saved, duplicate, source_name, target, library_added_seq=None, *, reposition_duplicate=False):
         if not saved:
             raise RuntimeError("Resource could not be saved")
         import_stage(self.storage.import_context,'store')
         index = self.storage.index
         checkpoint = getattr(self.storage.import_context, 'checkpoint', None)
-        if checkpoint:
-            index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
-                           checkpoint=checkpoint, duplicate=duplicate,
-                           kept=getattr(self.storage.import_context,'duplicate_choice','')=='keep' and not duplicate)
-            return saved, duplicate
-        index.register(saved, source_name, library_added_seq=library_added_seq, target=target)
+        index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
+                       checkpoint=checkpoint, duplicate=duplicate,
+                       kept=getattr(self.storage.import_context,'duplicate_choice','')=='keep' and not duplicate,
+                       reposition_duplicate=reposition_duplicate)
         return saved, duplicate
 
     def file(self, source, target=ImportTarget(), strict=False, *, library_added_seq=None):
@@ -133,11 +183,13 @@ class ResourceImporter:
         pending=getattr(self.storage.import_context,'deferred_duplicates',None)
         if pending is None:return
         before=None
-        if target.insert_position is not None:
-            entries=self.storage.index.content(target.parent_node)
-            if 0<=target.insert_position<len(entries):
-                entry=entries[target.insert_position];before=(entry['kind'],entry['id'])
-        pending.append(DuplicateCandidate(saved,source,target,before,getattr(self.storage.import_context,'checkpoint',None)))
+        entries=self.storage.index.content(target.parent_node)
+        position=max(0,target.insert_position or 0)
+        if position<len(entries):
+            entry=entries[position];before=(entry['kind'],entry['id'])
+        record = self.storage.index.resource(saved)
+        pending.append(DuplicateCandidate(saved,source,target,before,getattr(self.storage.import_context,'checkpoint',None)),
+                       record['id'] if record else None)
         raise ImportDeferred()
 
     def _notify(self,saved,duplicate=False,target=ImportTarget(),*,animated=None):
@@ -151,6 +203,11 @@ class ResourceImporter:
         except (OSError, ValueError, sqlite3.Error):
             pass  # Keep the saved resource; the same backfill can retry it.
         self.storage.ensure_category_icon(target.parent_node,saved)
+        pending = getattr(self.storage.import_context, 'deferred_duplicates', None)
+        if pending is not None:
+            record = self.storage.index.resource(saved)
+            if record:
+                pending.accept(target.parent_node, ('resource', record['id']))
         committed=getattr(self.storage.import_context,'committed',None)
         if committed:committed([saved],{ROOT,target.parent_node})
         accepted=getattr(self.storage.import_context,'accepted',None)
@@ -192,6 +249,9 @@ class ResourceImporter:
                         position=destination.insert_position)
                     if siblings and destination.insert_position is not None:
                         self.storage.index.move_node(node, destination.parent_node, destination.insert_position)
+                    pending = getattr(self.storage.import_context, 'deferred_duplicates', None)
+                    if pending is not None:
+                        pending.accept(destination.parent_node, ('node', node))
                     committed=getattr(self.storage.import_context,'committed',None)
                     if committed:committed([],{destination.parent_node,node})
                     for offset,child in enumerate(sorted(path.iterdir(), key=lambda p: p.name.casefold())):

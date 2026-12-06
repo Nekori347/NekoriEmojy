@@ -23,14 +23,17 @@ NOT_EMPTY = '此目录已有其他文件。请选择空目录，或连接已有�
 @contextmanager
 def read_database(path):
     # A source WAL is copied so SQLite cannot create/update source SHM files.
+    wal = Path(str(path)+'-wal')
+    if not wal.exists():
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+            yield db
+        return
     with tempfile.TemporaryDirectory(prefix='nekori-library-check-') as temporary:
-        wal=Path(str(path)+'-wal');source=path
-        if wal.exists():
-            source=Path(temporary)/path.name;shutil.copyfile(path,source)
-            shutil.copyfile(wal,Path(str(source)+'-wal'))
-            uri=source.as_uri()+'?mode=ro'
-        else:uri=path.as_uri()+'?mode=ro&immutable=1'
-        with closing(sqlite3.connect(uri,uri=True)) as db:yield db
+        copy = Path(temporary)/path.name
+        shutil.copyfile(path,copy)
+        shutil.copyfile(wal,Path(str(copy)+'-wal'))
+        with closing(sqlite3.connect(copy.as_uri()+'?mode=ro',uri=True)) as db:
+            yield db
 
 
 def identify_library(directory):

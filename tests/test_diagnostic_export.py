@@ -13,12 +13,12 @@ from PySide6.QtWidgets import QApplication
 def test_private_logs_only_and_atomic_cancel_failure(tmp_path,monkeypatch):
     app=tmp_path/'app';logs=app/'diagnostics';logs.mkdir(parents=True)
     monkeypatch.setenv('NEKORI_APP_DATA',str(app))
-    private='''File "C:\\Users\\PRIVATE_PERSON\\Pictures\\1677134746\\private_image.png"
+    private='''File "C:\\Users\\PRIVATE_PERSON\\Pictures\\1234567890\\private_image.png"
 File "F:\\project\\services\\worker.py", line 9 in run
 Authorization: Bearer PRIVATE_BEARER
 Cookie: session=PRIVATE_COOKIE; extra=PRIVATE_EXTRA
 token="PRIVATE_TOKEN"
-QQ 1677134746
+QQ 1234567890
 https://example.invalid/private?token=PRIVATE_URL
 '''
     (logs/'exceptions.log').write_text(private,encoding='utf-8')
@@ -30,7 +30,7 @@ https://example.invalid/private?token=PRIVATE_URL
     with zipfile.ZipFile(target) as archive:
         assert len(archive.namelist())==3
         text='\n'.join(archive.read(n).decode() for n in archive.namelist())
-        assert all(secret not in text for secret in ('PRIVATE_','1677134746','example.invalid'))
+        assert all(secret not in text for secret in ('PRIVATE_','1234567890','example.invalid'))
         assert 'worker.py' in text and 'native stack' in text
         assert json.loads(archive.read('environment.json'))['logs']==2
     original=target.read_bytes()

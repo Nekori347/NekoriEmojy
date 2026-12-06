@@ -47,3 +47,40 @@ def test_tree_context_creation_appends_and_explicit_position_remains(management)
     assert [e['id'] for e in reopened.entries_of(parent)]==[positioned]+original_child+[child]
     assert [e['id'] for e in reopened.entries_of(ROOT)]==original_root+[root]
     assert dialogs_seen==['Appended root','Appended child']
+
+
+def test_direct_gallery_projection_preserves_order_and_counts_without_full_scan(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from services.config import ConfigService
+    from services.resource_import import ImportTarget
+    from services.storage import StorageService
+
+    storage = StorageService(tmp_path / 'library', ConfigService(tmp_path / 'app'))
+    parent = storage.create_node('Parent')
+    child = storage.create_node('Child', parent)
+    empty = storage.create_node('Empty', parent)
+    storage.create_node('Grandchild', child)
+    for name, target in [('own.png', parent), ('nested.png', child)]:
+        path = storage.index.root / 'images' / name
+        storage.index.register(path, target=ImportTarget(target, 0))
+    own_id = storage.index.resource('own.png')['id']
+
+    queries = []
+    connect = storage.index.connect
+
+    @contextmanager
+    def trace(**kwargs):
+        with connect(**kwargs) as db:
+            db.set_trace_callback(queries.append)
+            yield db
+
+    monkeypatch.setattr(storage.index, 'connect', trace)
+    entries = storage.entries_of(parent)
+
+    assert [entry['id'] for entry in entries] == [own_id, child, empty]
+    assert [entry['position'] for entry in entries] == [0, 1, 2]
+    assert [(entry['children'], entry['total']) for entry in entries[1:]] == [(1, 1), (0, 0)]
+    selects = [query for query in queries if query.startswith('SELECT')]
+    assert len(selects) == 2
+    assert all('c.parent_id=' in query for query in selects)

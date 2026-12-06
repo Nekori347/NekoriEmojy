@@ -191,7 +191,7 @@ def test_async_preparation_does_not_steal_changed_user_context(app,changed):
         revision=0
         publish=Mock(return_value=True)
         def delivery_revision(self):return self.revision
-        def prepare_image_async(self,path,callback):self.callback=callback
+        def prepare_image_async(self,path,callback, *, availability):self.callback=callback
         def publish_prepared(self,data):return self.publish(data)
     clip=Clipboard();storage=Mock();storage.config=None;results=[]
     service.send('a.gif',clip,storage,results.append)

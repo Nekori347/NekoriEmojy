@@ -174,7 +174,7 @@ def generate_pending_reports(cancel=None):
     """One startup worker at a time; filesystem/ZIP work never runs in the UI callback."""
     from services import crash_evidence as sessions
     if not _report_lock.acquire(blocking=False):return dict(ready=[],retry=False,busy=True)
-    result=dict(ready=[],retry=False,busy=False)
+    result=dict(ready=[],notifications=[],retry=False,busy=False)
     try:
         value=sessions.session_snapshot()
         if not value or value.get('unavailable'):return result
@@ -194,6 +194,8 @@ def generate_pending_reports(cancel=None):
                 if cancel and cancel():break
                 if sessions.update_candidate(identity,report_state='ready'):
                     result['ready'].append(identity)
+                    if candidate.get('assessment') == 'fatal_error_recorded' and candidate.get('notification_state') != 'dismissed':
+                        result['notifications'].append(candidate)
             except Exception:
                 # No resource text or raw error strings are persisted here.
                 sessions.update_candidate(identity,report_state='failed')

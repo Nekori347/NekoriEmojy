@@ -14,6 +14,7 @@ class GalleryThumbnails(QObject):
         self.cache_dir = Path(config.base_dir)/'cache'/'thumbnails'
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.revisions = {}
+        self.animation = parent.entry_model.animation
         self.wanted = {}
         self.running = {}
         self.serial = 0
@@ -23,21 +24,29 @@ class GalleryThumbnails(QObject):
         self.animation_backfill = AnimationBackfill(self.storage, self, start=not getattr(parent, '_defer_background', False))
         self.storage.animation_backfill = self.animation_backfill
         self.animation_backfill.changed.connect(self.animation_changed)
+        self.animation_backfill.progress.connect(self.animation_progress)
+
+    def animation_progress(self, done, total):
+        from services.i18n import t
+        host = self.parent().feedback_host
+        if total and done < total:
+            host.upsert_task('animation_backfill', t('动画标记识别'), current=done, total=total,
+                             kind='animation_backfill')
+        elif 'animation_backfill' in host.named_tasks:
+            host.remove_task('animation_backfill')
+
+    def animation_for(self, entry):
+        if entry['id'] in self.animation:
+            return self.animation[entry['id']] is True
+        return self.storage.index.animation_attribute(entry.get('resource') or {}) is True
 
     def animation_changed(self, changed):
-        from services.animation_attributes import apply_animation
         gallery = self.parent()
-        # Cached categories and collapsed projections share resource identity,
-        # but may carry distinct dicts. Update them without invalidating layouts.
-        groups = [gallery._entries, *gallery.entry_model.direct.values()]
-        groups.extend(snapshot[0] for snapshot in gallery.entry_model.snapshots.values() if snapshot[0] is not None)
-        for entries in groups:
-            for entry in entries:
-                if entry['kind'] == 'resource' and entry['id'] in changed:
-                    apply_animation(entry['resource'], changed[entry['id']])
+        # Snapshot records may be stale; resolve the intrinsic flag by ID on bind.
+        self.animation.update(changed)
         for card in gallery.renderer.active.values():
             if card.content_entry['kind'] == 'resource' and card.entry_id in changed:
-                card._animated = changed[card.entry_id]
+                card._animated = changed[card.entry_id] is True
                 card.update()
 
     def invalidate(self, paths):
@@ -54,7 +63,7 @@ class GalleryThumbnails(QObject):
             if not request[4]:
                 del self.wanted[key]
 
-    def key(self, entry, size):
+    def key(self, entry, size, *, include_crop=False):
         path = entry['path']
         if path not in self.revisions:
             try:
@@ -62,14 +71,14 @@ class GalleryThumbnails(QObject):
                 self.revisions[path] = (stat.st_mtime_ns, stat.st_size)
             except OSError:
                 self.revisions[path] = (0, 0)
-        frame = self.storage.representative_frame(entry.get('resource') or path)
+        frame, crop = self.storage.index.representative(entry.get('resource') or path)
         tier = next((n for n in (128, 192, 256, 384) if n >= size-16), 384)
         identity = (os.path.normcase(str(self.storage.index.root)), entry['id'], self.revisions[path], tier, frame)
-        crop = self.storage.representative_crop(entry.get('resource') or path)
         if crop is not None:
             identity += (tuple(crop),)
         digest = hashlib.sha256(repr(identity).encode()).hexdigest()
-        return 'gallery:'+digest, tier, frame, self.cache_dir/(digest+'.png')
+        key = 'gallery:'+digest, tier, frame, self.cache_dir/(digest+'.png')
+        return (*key, crop) if include_crop else key
 
     def request(self, cards, *, append=False):
         """Viewport replaces queued requests; incremental batches can append."""
@@ -78,10 +87,9 @@ class GalleryThumbnails(QObject):
             entry = card.content_entry
             if entry['kind'] != 'resource':
                 continue
-            card._animated = self.storage.index.animation_attribute(entry.get('resource') or {}) is True
-            key, tier, frame, disk = self.key(entry, card.current_size)
+            card._animated = self.animation_for(entry)
+            key, tier, frame, disk, crop = self.key(entry, card.current_size, include_crop=True)
             card.frame = frame
-            crop = self.storage.representative_crop(entry.get('resource') or entry['path'])
             card.crop = crop
             if getattr(card, '_gallery_thumbnail_key', None) == key and card._is_loaded:
                 continue
@@ -115,15 +123,16 @@ class GalleryThumbnails(QObject):
             task = _ThumbnailLoadTask(path, tier, self.serial, frame, cache_file=str(disk), crop=crop)
             task.signals.finished.connect(self.completed)
             self.running[self.serial] = (key, task)
-            if disk.exists():
-                self.disk_hits += 1
-            else:
-                self.decodes += 1
             _thumbnail_pool.start(task, 1)
 
     @Slot(str, object, int, int)
     def completed(self, path, image, serial, size):
         key, task = self.running.pop(serial)
+        # The decoder already checked the file; never probe the disk again on Qt for counters.
+        if task.used_disk_cache:
+            self.disk_hits += 1
+        else:
+            self.decodes += 1
         request = self.wanted.pop(key, None)
         if image is not None and not image.isNull():
             pixmap = QPixmap.fromImage(image)

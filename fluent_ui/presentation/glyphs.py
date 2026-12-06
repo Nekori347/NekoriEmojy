@@ -23,7 +23,7 @@ class BrandLockup(QWidget):
         font.setPixelSize(12);p.setFont(font)
         p.drawText(QRectF(0,21,width,13),Qt.AlignRight|Qt.AlignVCenter,'Emojy')
         from fluent_ui.components.update_center import update_center
-        font=visual.font('data_small');font.setPixelSize(8);p.setFont(font);p.setPen(QColor(visual.colors()['warning'] if update_center().release else visual.colors()['muted']))
+        font=visual.font('data_small');font.setPixelSize(8);p.setFont(font);p.setPen(QColor(visual.colors()['success'] if update_center().release else visual.colors()['muted']))
         p.drawText(QRectF(0,24,max(1,width-26),10),Qt.AlignLeft|Qt.AlignVCenter,self.version)
 
 

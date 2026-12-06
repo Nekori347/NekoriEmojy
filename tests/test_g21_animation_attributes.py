@@ -117,7 +117,7 @@ def test_backfill_updates_inactive_cached_category_and_does_not_relayout(surface
     from unittest.mock import patch
     with patch.object(g.renderer,'relayout',side_effect=AssertionError('metadata only')):
         g.renderer.loader.animation_changed(results[0])
-    assert idx.animation_attribute(record) is True
+    assert g.renderer.loader.animation_for({'id':rid, 'resource':record}) is True
     g.set_node(s.parent)
     from PySide6.QtTest import QTest
     from time import monotonic

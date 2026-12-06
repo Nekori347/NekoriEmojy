@@ -2,7 +2,7 @@
 from collections import deque
 from dataclasses import dataclass,field
 import threading,uuid
-from PySide6.QtCore import QObject,Signal,QTimer,QThread,QEvent,SIGNAL,Qt
+from PySide6.QtCore import QObject,Signal,Slot,QTimer,QThread,QEvent,QEventLoop,Qt
 from PySide6.QtWidgets import QApplication
 from services.resource_import import ImportTarget
 from services.ocr_service import ocr_service
@@ -47,6 +47,9 @@ class ImportQueue(QObject):
         super().__init__(parent);self.storage=storage;self.requests={};self.waiting=deque();self.worker=None
         self.current=None;self._closing=False;self._decisions={};self._dialogs={}
         self._pending_batches={}
+        self._quit_deferred=False
+        self._settle_timer=QTimer(self);self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._settle_worker)
         self._committed_paths=set();self._committed_parents=set()
         # Merge commits already queued for this GUI turn. No fixed wait or
         # per-file full refresh: the consumer patches the existing projection.
@@ -102,6 +105,7 @@ class ImportQueue(QObject):
         if not request or request.state not in {'interrupted','waiting_source'}:return
         from services.task_recovery import ImportCheckpoint
         ImportCheckpoint(self.storage,rid).forget()
+        request.sources.clear()
         request.state='cancelled';self.changed.emit(rid)
 
     @staticmethod
@@ -114,6 +118,8 @@ class ImportQueue(QObject):
         return next(iter(kinds)) if len(kinds)==1 else 'mixed' if kinds else 'unknown'
 
     def submit(self,sources,target,owner,*,delete_after=False,operation=None,kind='import',background=False,source_kind=None):
+        if getattr(self.storage, '_library_switching', False):
+            raise RuntimeError('正在加载…')
         if target.insert_position is None:target=ImportTarget(target.parent_node,0)
         request=ImportRequest(list(sources),target,owner,delete_after);request.total=len(request.sources)
         request.operation=operation
@@ -168,16 +174,19 @@ class ImportQueue(QObject):
             worker.job_id=request.id;worker.duplicate_resolver=lambda old,new:self._ask_duplicate(request,old,new)
             worker.duplicate_batch_resolver=lambda candidates:self._ask_batch(request,candidates)
             worker.operation=request.operation
+            worker.finish_storage = self._finish_storage
             if header and not header.get('unsupported') and not header.get('delete_after'):
                 recovery.resuming=bool(request.phase)
                 worker.recovery=recovery
             worker.progress.connect(lambda done,total,r=request:self._progress(r,done,total))
             worker.stage.connect(lambda message,r=request:self._stage(r,message))
             worker.committed.connect(self._committed)
-            worker.finished.connect(lambda a,b,c,w=worker:self._business_finished(w,a,b,c))
-            # The business signal shadows QThread.finished in Python. Connect the
-            # native zero-argument signal explicitly; only it releases the queue.
-            QObject.connect(worker,SIGNAL('finished()'),lambda w=worker:self._thread_finished(w),Qt.QueuedConnection)
+            worker.finished.connect(self._thread_finished, Qt.QueuedConnection)
+            worker.destroyed.connect(self._worker_destroyed)
+            app=self.parent()
+            if not hasattr(app, '_active_import_queues'):
+                app._active_import_queues=set()
+            app._active_import_queues.add(self)
             self.changed.emit(request.id);worker.start(QThread.LowPriority);return
 
     def _progress(self,request,done,total):
@@ -197,26 +206,27 @@ class ImportQueue(QObject):
         self._committed_paths=set();self._committed_parents=set()
         self.resources_committed.emit(paths,parents)
 
-    def _business_finished(self,worker,saved,duplicates,failed):
-        if self.worker is worker and not hasattr(worker,'_queue_result'):
-            worker._queue_result=(saved,duplicates,failed)
+    @Slot()
+    def _thread_finished(self):
+        if self.sender() is self.worker and self.worker is not None:
+            self._settle_worker()
 
-    def _thread_finished(self,worker):
-        if self.worker is not worker:return
+    @Slot()
+    def _settle_worker(self):
+        worker=self.worker
+        if worker is None:return
+        # finished may precede native thread-local cleanup. Keep ownership;
+        # check completion without suspending the GUI or starting the successor.
+        if not worker.wait(0):
+            self._settle_timer.start(20)
+            return
         request=self.requests[self.current]
         from services.crash_evidence import record_import
         record_import(request.id,'thread_end',source=request.source_kind)
-        counts=getattr(worker,'_queue_result',None)
-        if counts is None and worker.result_emitted:counts=worker.outcome
-        if counts is None:
-            from services.crash_evidence import record_import
+        saved,duplicates,failed=worker.outcome
+        if not worker.result_emitted:
             record_import(request.id,'finalize','worker_ended')
-            saved,duplicates,failed=worker.outcome
-            counts=(saved,duplicates,failed+int(not worker.cancel_event.is_set()))
-        saved,duplicates,failed=counts
-        request.saved=saved;request.duplicates=duplicates;request.failed=failed
-        request.paths=list(dict.fromkeys(worker.result_paths));request.skipped=worker.cancelled_count
-        # Identity guard also rejects late/duplicate callbacks from an old worker.
+            failed+=int(not worker.cancel_event.is_set())
         record_import(request.id,'result_commit',saved=saved,duplicates=duplicates,failed=failed)
         try:self._finished(worker,request,saved,duplicates,failed)
         except Exception:
@@ -225,8 +235,37 @@ class ImportQueue(QObject):
             request.state='interrupted'
             request.phase='发现未完成任务，请确认后继续'
         finally:
-            self.worker=None;self.current=None;worker.deleteLater()
-            self.changed.emit(request.id);QTimer.singleShot(0,self._next)
+            if request.state not in {'waiting_source', 'interrupted'}:
+                request.sources.clear()
+            worker.deleteLater()
+
+    @Slot()
+    def _worker_destroyed(self):
+        request_id=self.current
+        self.worker=None;self.current=None
+        self.parent()._active_import_queues.discard(self)
+        # Start the next worker after the old QObject destructor returns.
+        def advance():
+            self.changed.emit(request_id)
+            if self._quit_deferred:
+                self.parent().quit()
+            else:
+                self._next()
+        QTimer.singleShot(0,self,advance)
+
+    def _finish_storage(self, worker):
+        """Run on the import thread, while its library is still owned by this queue."""
+        if worker.recovery_waiting or (self._closing and worker.cancel_event.is_set()):
+            return None
+        job = None
+        saved, duplicates, failed = worker.outcome
+        completed = not worker.cancel_event.is_set() and (not failed or saved or duplicates)
+        if completed and worker.result_paths and self.storage.config.get('ocr_auto', False) and self.ocr.available:
+            ids = self.storage.index.resource_ids(dict.fromkeys(worker.result_paths))
+            job = self.ocr.enqueue([rid for rid in ids if rid], automatic=True, job_id=worker.job_id, origin='import')
+        from services.task_recovery import ImportCheckpoint
+        ImportCheckpoint(self.storage, worker.job_id).forget()
+        return job
 
     def _finished(self,worker,request,saved,duplicates,failed):
         self._flush_committed()
@@ -244,14 +283,14 @@ class ImportQueue(QObject):
         if terminal=='completed' and worker.new_resource_count>0 and failed==0:
             from services.send_sound import completed_sound
             completed_sound(self.storage.config,'import')
-        if request.paths and self.ocr.available and self.storage.config.get('ocr_auto',False) and terminal=='completed':
-            request.state='recognizing'
-            ids=[r['id'] for path in request.paths if (r:=self.storage.index.resource(path))]
-            self.ocr.enqueue(ids,automatic=True,job_id=request.id,origin='import')
+        if worker.finalize_error:
+            request.errors.append(worker.finalize_error)
+            request.phase = worker.finalize_error
+            request.state = 'interrupted'
+        elif worker.ocr_job:
+            request.state = 'recognizing'
+            self._ocr_changed()
         if request.state=='completed':request.done=request.total
-        if terminal in {'completed','failed','cancelled'}:
-            from services.task_recovery import ImportCheckpoint
-            ImportCheckpoint(self.storage,request.id).forget()
 
     def _ocr_changed(self):
         for rid,request in tuple(self.requests.items()):
@@ -269,9 +308,7 @@ class ImportQueue(QObject):
         if not request:return
         request.state='cancelled'
         if self.current!=rid:
-            from services.resource_import import ImportBytes
-            for source in request.sources:
-                if isinstance(source,ImportBytes):source.data=b'';source.fallback_url=''
+            request.sources.clear()
         if self.current==rid and self.worker:self.worker.cancel()
         from services.task_recovery import ImportCheckpoint
         ImportCheckpoint(self.storage,rid).forget()
@@ -279,7 +316,7 @@ class ImportQueue(QObject):
         for key,(job,event,choice) in list(self._decisions.items()):
             if job==rid:
                 choice[0]='skip';event.set()
-                if key in self._dialogs:self._dialogs[key].reject()
+                if key in self._dialogs:self._dialogs[key].abort()
                 self._pending_batches.pop(key,None)
         self.changed.emit(rid)
 
@@ -300,6 +337,7 @@ class ImportQueue(QObject):
             if item:item[2][0]=choice;item[1].set()
             self._dialogs.pop(key,None)
         dialog=DuplicateDialog(request.owner.window(),old,new,decide)
+        dialog.finished.connect(dialog.deleteLater)
         self._dialogs[key]=dialog;dialog.show()
 
     def _ask_batch(self,request,candidates):
@@ -322,10 +360,11 @@ class ImportQueue(QObject):
         def decide(choices):
             item=self._decisions.get(key)
             if item:item[2][0]=choices;item[1].set()
-            if request.state!='cancelled':request.state='running';self.changed.emit(request.id)
+            if not self._closing and request.state!='cancelled':request.state='running';self.changed.emit(request.id)
             self._dialogs.pop(key,None)
         def show():
             dialog=DuplicateBatchDialog(request.owner.window(),candidates,self.storage,decide)
+            dialog.finished.connect(dialog.deleteLater)
             self._dialogs[key]=dialog;dialog.show()
         owner=request.owner.window()
         if request.background and not (owner.isVisible() and not owner.isMinimized() and owner.isActiveWindow()):
@@ -340,13 +379,37 @@ class ImportQueue(QObject):
                     if key in self._decisions and request.state=='decision':show()
         return False
 
-    def shutdown(self):
+    def _request_stop(self):
         self._closing=True
         self._pending_batches.clear()
-        if self.worker:self.worker.cancel()
+        # run() may have committed and returned while Windows is still unwinding
+        # the native thread. Do not relabel an already completed import interrupted.
+        if self.worker is not None and not self.worker.isFinished():
+            self.worker.cancel()
         for _,event,choice in tuple(self._decisions.values()):choice[0]='skip';event.set()
-        for dialog in tuple(self._dialogs.values()):dialog.reject()
-        if self.worker:self.worker.wait()
+        for dialog in tuple(self._dialogs.values()):dialog.abort()
+
+    def defer_quit(self):
+        if self.worker is None:return False
+        if not self._quit_deferred:
+            self._quit_deferred=True
+            self._request_stop()
+        return True
+
+    def shutdown(self):
+        self._request_stop()
+        worker=self.worker
+        if worker is None or worker.wait(0):return
+        # Normal app Quit is deferred above before teardown begins. Explicit
+        # synchronous teardown callers may delete this queue on return. Keep
+        # it alive until true thread exit without blocking paint/timer events.
+        loop=QEventLoop()
+        poll=QTimer();poll.setInterval(20)
+        def check():
+            if self.worker is not worker or worker.wait(0):loop.quit()
+        poll.timeout.connect(check);poll.start()
+        try:loop.exec(QEventLoop.ExcludeUserInputEvents)
+        finally:poll.stop()
 
 
 def import_queue(storage):

@@ -6,7 +6,7 @@ from enum import Enum
 from dataclasses import dataclass
 from collections import deque
 import uuid, time, logging, sqlite3
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal, Qt
 
 
 class SendResult(str, Enum):
@@ -143,11 +143,13 @@ class _SendRequest:
     clipboard_ticket: object = None
     preparation_ticket: object = None
     observed_hwnd: int | None = None
+    copied: bool = False
     prepared_async: bool = False
     activation_attempted: bool = False
 
 
 class SendTargetService(QObject):
+    history_drained = Signal()
     SHELL_CLASSES = frozenset(('Progman', 'WorkerW', 'Shell_TrayWnd',
         'Shell_SecondaryTrayWnd', 'CabinetWClass', 'ExploreWClass', 'Windows.UI.Core.CoreWindow'))
 
@@ -159,6 +161,10 @@ class SendTargetService(QObject):
         self.last_external_hwnd = None
         self._target_pid = None
         self.last_outcome = None
+        from concurrent.futures import ThreadPoolExecutor
+        self._history = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Recent sends')
+        self._history_tail = None
+        self._quit_waiting = False
         self._queue=deque();self._active=None;self._closed=False
         from services.drag_activity import drag_activity
         self._drag_activity=drag_activity()
@@ -166,7 +172,9 @@ class SendTargetService(QObject):
         self.destroyed.connect(self.cancel_requests)
         from PySide6.QtCore import QCoreApplication
         application=QCoreApplication.instance()
-        if application is not None:application.aboutToQuit.connect(self.cancel_requests)
+        if application is not None:
+            application.aboutToQuit.connect(self.cancel_requests)
+            self.history_drained.connect(application.quit, Qt.QueuedConnection)
 
     def valid(self, hwnd, expected_pid=None):
         if not hwnd or not self.api.is_window(hwnd):return False
@@ -184,16 +192,17 @@ class SendTargetService(QObject):
 
     def send(self,path,clipboard,storage,completed,recent_limit=30):
         # Freeze the intended external window before file conversion can yield.
+        if self._closed:
+            completed(SendResult.COPY_FAILED)
+            return None
         observed=None
         try:observed=self.api.foreground();self.remember(observed)
         except (OSError,RuntimeError):pass
         request=_SendRequest(uuid.uuid4().hex,path,clipboard,storage,completed,recent_limit,
             self.last_external_hwnd,self._target_pid,time.perf_counter())
         request.observed_hwnd=observed
-        from services.backup_activity import activity_for
-        library_root=getattr(storage,'library_root',None)
-        if isinstance(library_root,(str,os.PathLike)) and library_root:
-            request.backup_pressure=activity_for(library_root)
+        if isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
+            request.backup_pressure = storage.index.backup_activity
             request.backup_pressure.operation(request.identity,'正在发送表情',True)
         self._queue.append(request)
         if self._active is None:self._start_next()
@@ -204,16 +213,16 @@ class SendTargetService(QObject):
         if self._drag_activity.operation is not None:return
         request=self._active=self._queue.popleft()
         try:
-            if not request.storage.availability.exists(request.path,revalidate=True):
-                self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
             prepare=getattr(type(request.clipboard),'prepare_image_async',None)
             if callable(prepare):
                 request.prepared_async=True
                 getter=getattr(type(request.clipboard),'delivery_revision',None)
                 if callable(getter):request.preparation_ticket=request.clipboard.delivery_revision()
                 request.clipboard.prepare_image_async(request.path,
-                    lambda data,error:self._prepared(request,data,error))
+                    lambda data,error:self._prepared(request,data,error), availability=request.storage.availability)
             else:
+                if not request.storage.availability.exists(request.path,revalidate=True):
+                    self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
                 if not request.clipboard.copy_image_to_clipboard(request.path):
                     self._finish(request,SendResult.COPY_FAILED,'clipboard_failed');return
                 self._copied(request)
@@ -229,6 +238,8 @@ class SendTargetService(QObject):
                 same=request.clipboard.delivery_matches(request.preparation_ticket) if callable(matches) else request.clipboard.delivery_revision()==request.preparation_ticket
                 if not same:
                     self._finish(request,SendResult.COPIED_ONLY,'clipboard_changed');return
+            if data is None and not error:
+                self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
             if error or not request.clipboard.publish_prepared(data):
                 self._finish(request,SendResult.COPY_FAILED,'clipboard_failed',error);return
             self._copied(request)
@@ -238,11 +249,7 @@ class SendTargetService(QObject):
     def _copied(self,request):
         getter=getattr(type(request.clipboard),'delivery_revision',None)
         if callable(getter):request.clipboard_ticket=request.clipboard.delivery_revision()
-        try:request.storage.add_recent_image(request.path,request.recent_limit)
-        except (OSError,RuntimeError,sqlite3.Error):
-            # History metadata must not strand an already prepared send or
-            # prevent all subsequent requests from starting.
-            logging.getLogger('nekori.send').warning('request=%s recent_update_failed',request.identity)
+        request.copied = True
         try:
             if not self.valid(request.hwnd,request.pid):
                 if self.last_external_hwnd==request.hwnd:self.last_external_hwnd=self._target_pid=None
@@ -263,7 +270,8 @@ class SendTargetService(QObject):
             reason='modifiers_held' if held else 'activation_timeout'
             if not held and not request.activation_attempted:
                 request.activation_attempted=True
-                self.api.acquire_foreground(request.hwnd)
+                if self.api.foreground() != request.hwnd:
+                    self.api.acquire_foreground(request.hwnd)
             focus=getattr(type(self.api),'keyboard_ready',None)
             ready=bool(focus(self.api,request.hwnd)) if callable(focus) else True
             if not held and self.api.foreground()==request.hwnd and ready:
@@ -289,9 +297,27 @@ class SendTargetService(QObject):
         except (OSError,RuntimeError,ValueError) as error:
             self._finish(request,SendResult.COPIED_ONLY,'input_failed',str(error))
 
+    @property
+    def busy(self):
+        return bool(self._active or self._queue or
+                    (self._history_tail is not None and not self._history_tail.done()))
+
+    def _record_copy(self, request):
+        if not request.copied:
+            return
+        request.copied = False
+        storage, path, limit = request.storage, request.path, request.recent_limit
+        def persist():
+            try:
+                storage.add_recent_image(path, limit)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                logging.getLogger('nekori.send').exception('Recent send could not be saved')
+        self._history_tail = self._history.submit(persist)
+
     def _finish(self,request,result,reason,details=''):
         if request.done:return
         request.done=True
+        self._record_copy(request)
         pressure=getattr(request,'backup_pressure',None)
         if pressure is not None:pressure.operation(request.identity,'正在发送表情',False)
         outcome=SendOutcome(request.identity,result,reason,request.hwnd,request.pid,
@@ -310,10 +336,25 @@ class SendTargetService(QObject):
             if self._active is request:self._active=None
             if self._queue and not self._closed:QTimer.singleShot(0,self,self._start_next)
 
+    def defer_quit(self):
+        """Accept Quit after previously copied items have been recorded, without blocking Qt."""
+        self.cancel_requests()
+        tail = self._history_tail
+        if tail is None or tail.done():
+            return False
+        if not self._quit_waiting:
+            self._quit_waiting = True
+            tail.add_done_callback(lambda _: self.history_drained.emit())
+        return True
+
     def cancel_requests(self,*_):
+        if self._closed:
+            return
         self._closed=True
         for request in ([self._active] if self._active else [])+list(self._queue):
+            self._record_copy(request)
             request.done=True
             pressure=getattr(request,'backup_pressure',None)
             if pressure is not None:pressure.operation(request.identity,'正在发送表情',False)
         self._queue.clear();self._active=None
+        self._history.shutdown(wait=False, cancel_futures=False)

@@ -1,13 +1,14 @@
-"""User-initiated update state shared by Settings, About and the wordmark."""
+"""Update state and scheduling shared by Settings, About and the wordmark."""
 import json
+import math
 import time
 from PySide6.QtCore import QObject,Signal,Qt,QPoint,QEvent,QTimer
 from PySide6.QtWidgets import QApplication,QLabel,QWidget
-from services.update_service import UpdateService,install_root
+from services.update_service import UpdateService,current_version,install_root
 from fluent_ui.components.controls import TransparentToolButton,PushButton
 from fluent_ui.icons import Icon
 from services.i18n import t
-from services.update_protocol import MANIFEST
+from services.update_protocol import MANIFEST, version_key
 
 
 class VersionDot(QWidget):
@@ -77,17 +78,29 @@ class UpdateCheckButton(PushButton):
         self.available=bool(release);self.setProperty('update_available',self.available)
         label='检查中…' if center.state=='checking' else '检查更新'
         if release:label='下载更新' if not release.get('manual_only') and (install_root()/MANIFEST).is_file() else '获取更新'
-        self.setText(t(label));self.setEnabled(center.state!='checking')
+        self.setText(t(label))
         self.setToolTip(t('更新失败，请重试或打开发布页') if center.state=='error' else '')
         self.update()
 
 
 class UpdateCenter(QObject):
     changed=Signal()
+    check_finished = Signal(str, object, str)
+    CHECK_INTERVAL = 24 * 60 * 60
+    RETRY_INTERVAL = 60 * 60
+    CACHE_KEY = 'update_check_cache'
+
     def __init__(self,parent):
         super().__init__(parent);self.release=None;self.dialogs={};self.state='idle'
         self.auto_worker=None
         self.auto_service=None
+        self.config = None
+        self._channel = None
+        self._cache = {}
+        self._restored_release = False
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.timeout.connect(self._check_if_due)
         parent.aboutToQuit.connect(self.shutdown)
         parent.installEventFilter(self)
         self._quit_deadline = None
@@ -99,42 +112,118 @@ class UpdateCenter(QObject):
     def service():
         metadata=json.loads((install_root()/'version.json').read_text(encoding='utf-8'))
         return UpdateService(repository=metadata.get('update_repository',''),
-                             asset_name=metadata.get('update_asset','NekoriEmojy_Release.zip'))
+                             asset_name=metadata.get('update_asset','NekoriEmojy_Release.zip'),
+                             channel=metadata.get('channel','stable'))
 
-    def check_on_startup(self,config):
-        """One background attempt per day, including failed network attempts."""
-        if not config.get('auto_check_updates',True) or self.auto_worker is not None:
+    def check_on_startup(self, config):
+        """Restore the saved hint and apply the saved automatic-check preference."""
+        self.config = config
+        self._check_if_due()
+
+    @staticmethod
+    def _source(service):
+        return [service.channel, service.api_url, service.asset_name]
+
+    def _select_channel(self, service):
+        source = self._source(service)
+        if source == self._channel:
             return
-        now=time.time()
-        last=config.get('auto_update_last_attempt',0)
-        if 0 <= now-last < 24*60*60:
+        self._channel = source
+        saved = self.config.get(self.CACHE_KEY) if self.config is not None else None
+        same_channel = isinstance(saved, dict) and saved.get('source') == source
+        self._cache = dict(saved) if same_channel else {'source': source}
+        version = self._cache.get('version')
+        try:
+            newer = service.channel_available and version_key(version) > version_key(current_version(service.root))
+        except (TypeError, ValueError):
+            newer = False
+        if (saved and not same_channel) or (version and not newer):
+            self._cache.pop('version', None)
+            self._save_cache()
+        self.release = {'version': version, 'manual_only': True} if newer else None
+        self._restored_release = bool(self.release)
+        self.set_check_state('available' if self.release else 'idle')
+
+    def _save_cache(self):
+        if self.config is not None:
+            try:
+                self.config.set(self.CACHE_KEY, dict(self._cache))
+            except RuntimeError:
+                # A read-only profile can still check and show updates this session.
+                pass
+
+    def _automatic_enabled(self):
+        return self.config is not None and self.config.get('auto_check_updates', True)
+
+    def _seconds_until_due(self):
+        now = time.time()
+        for field, interval in (('last_failure', self.RETRY_INTERVAL), ('last_success', self.CHECK_INTERVAL)):
+            timestamp = self._cache.get(field)
+            if type(timestamp) in (int, float) and 0 <= timestamp <= now:
+                return max(0, timestamp + interval - now)
+        return 0
+
+    def _check_if_due(self):
+        self._check_timer.stop()
+        try:
+            service = self.service()
+        except (OSError, ValueError, RuntimeError):
+            if self._automatic_enabled():
+                self._check_timer.start(self.RETRY_INTERVAL * 1000)
+            return
+        self._select_channel(service)
+        if (not service.channel_available or not self._automatic_enabled()
+                or self.auto_worker is not None or self._quit_timer.isActive()):
+            return
+        delay = self._seconds_until_due()
+        if delay:
+            self._check_timer.start(math.ceil(delay * 1000))
+        else:
+            self.request_check(service)
+
+    def request_check(self, service):
+        """A manual request joins a pending check or starts one immediately."""
+        self._select_channel(service)
+        if self.auto_worker is not None:
             return
         from fluent_ui.components.update_dialog import UpdateWorker
-        try:
-            service=self.service()
-            if not service.channel_available:return
-            config.update({'auto_update_last_attempt':now,'auto_update_status':'checking'})
-        except (OSError,ValueError,RuntimeError):
-            # Preference IO failure must not prevent the main window starting.
-            return
-        self.auto_service=service
+
+        self._check_timer.stop()
+        service.cancel.clear()
+        self.auto_service = service
+        self.auto_worker = UpdateWorker(lambda _: service.check(), self)
+        self.auto_worker.finished.connect(self._complete_check)
         self.set_check_state('checking')
-        worker=UpdateWorker(lambda _:service.check(),self)
-        self.auto_worker=worker
-        def complete():
-            self.auto_worker=None
-            if worker.error or worker.cancelled:
-                status='error'
-                self.set_check_state(status)
-            else:
-                status=getattr(service,'last_check_status','available' if worker.result else 'current')
-                self.set_release(worker.result)
-                if status!='available':self.set_check_state(status)
-            try:config.set('auto_update_status',status)
-            except RuntimeError:pass
-            worker.deleteLater()
-        worker.finished.connect(complete)
-        worker.start()
+        self.auto_worker.start()
+
+    def _complete_check(self):
+        worker, service = self.auto_worker, self.auto_service
+        self.auto_worker = self.auto_service = None
+        worker.deleteLater()
+        if self._source(service) != self._channel:
+            self.check_finished.emit('cancelled', None, '')
+            self._check_if_due()
+            return
+        if worker.cancelled or service.cancel.is_set():
+            self.set_check_state('available' if self.release else 'idle')
+            self.check_finished.emit('cancelled', None, '')
+            if self._automatic_enabled() and not self._quit_timer.isActive():
+                self._check_timer.start(self.RETRY_INTERVAL * 1000)
+            return
+
+        status = 'error' if worker.error is not None else service.last_check_status
+        if status == 'error':
+            self._cache['last_failure'] = time.time()
+        elif status in ('available', 'current', 'unpublished'):
+            self._cache.pop('last_failure', None)
+            self._cache['last_success'] = time.time()
+            self._cache['version'] = worker.result['version'] if worker.result else None
+            self.release = worker.result
+            self._restored_release = False
+        self._save_cache()
+        self.set_check_state(status)
+        self.check_finished.emit(status, worker.result, worker.error or '')
+        self._check_if_due()
 
     def _running_workers(self):
         pairs = [(self.auto_worker, self.auto_service)]
@@ -164,21 +253,24 @@ class UpdateCenter(QObject):
             QApplication.instance().quit()
         elif time.monotonic() >= self._quit_deadline:
             self._quit_timer.stop()
+            self._check_if_due()
             for dialog in self.dialogs.values():
                 dialog.status.setText(t('后台任务尚未安全结束，请稍后重试更新。'))
                 dialog.show()
 
     def shutdown(self):
+        self._check_timer.stop()
         self._quit_timer.stop()
         if self.auto_service is not None:
             self.auto_service.cancel.set()
 
     def set_release(self,release):
-        self.release=release;self.state='available' if release else 'current';self.changed.emit()
+        self.release = release
+        self._restored_release = False
+        self.set_check_state('available' if release else 'current')
 
     def set_check_state(self,state):
         self.state=state
-        if state in {'checking','error'}:self.release=None
         self.changed.emit()
 
     def open(self,owner):
@@ -186,15 +278,16 @@ class UpdateCenter(QObject):
         owner=owner.window()
         if owner not in self.dialogs:
             service=self.service()
-            dialog=UpdateDialog(owner,service)
-            dialog.release_changed.connect(self.set_release)
-            dialog.check_state_changed.connect(self.set_check_state)
+            dialog=UpdateDialog(owner,service,center=self)
             self.dialogs[owner]=dialog
             dialog.destroyed.connect(lambda *_: self.dialogs.pop(owner, None))
         dialog=self.dialogs[owner]
-        if self.release:
+        if dialog.installing or dialog.worker is not None or dialog.prepared:
+            dialog.show();dialog.raise_();dialog.activateWindow()
+        elif self.release and not self._restored_release and self.state != 'checking':
             dialog._checked(self.release);dialog.show();dialog.raise_();dialog.activateWindow()
-        else:dialog.open_manual()
+        else:
+            dialog.open_manual()
         return dialog
 
 

@@ -1,8 +1,9 @@
 """Intrinsic animation enrichment: bounded probes, no thumbnail metadata."""
-import json
 import os
 import sqlite3
 from threading import Event
+from time import monotonic
+from itertools import islice
 from contextlib import nullcontext
 from PIL import Image
 from PySide6.QtCore import QObject, Signal, QTimer, QRunnable, QCoreApplication, Slot
@@ -99,14 +100,21 @@ class AnimationBackfill(QObject):
     """One finite, low-priority catalog pass belonging to the current gallery."""
     changed = Signal(object)
     requested = Signal(str)
+    progress = Signal(int, int)
 
     def __init__(self, storage, parent, *, start=True):
         super().__init__(parent)
         self.storage = storage
         self.cancelled = Event()
-        self.cursor = ''
         self.scan_more = True
+        self.enabled = False
+        self.active = False
+        self.paused = False
         self.pending = set()
+        self.todo = {}
+        self.total = 0
+        self._foreground_until = 0
+        self._last_report = 0
         self.task = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -121,47 +129,100 @@ class AnimationBackfill(QObject):
             self.start()
 
     def start(self):
-        self.timer.start(1500)
+        self.active = True
+        self.update_preference(delay=1500)
+
+    def update_preference(self, *, delay=100):
+        enabled = bool(self.storage.config.config.get('show_animation_badges', True))
+        if not self.active or self.cancelled.is_set() or enabled == self.enabled:
+            return
+        self.enabled = enabled
+        if enabled:
+            self._schedule(delay)
+            if self.total:
+                self._report(force=True)
+        else:
+            self.timer.stop()
+            self.progress.emit(0, 0)
+
+    def yield_to_foreground(self, milliseconds=250):
+        self._foreground_until = max(self._foreground_until, monotonic() + milliseconds / 1000)
+
+    def pause_admission(self):
+        self.paused = True
+        self.timer.stop()
+
+    def resume_admission(self):
+        self.paused = False
+        self._schedule()
 
     def stop(self):
         self.cancelled.set()
         self.timer.stop()
         self.pending.clear()
+        self.todo.clear()
 
     @Slot(str)
     def _request(self, identity):
         if self.cancelled.is_set():
             return
         self.pending.add(identity)
-        if self.task is None and not self.timer.isActive():
-            self.timer.start(100)
+        self._schedule()
+
+    def _schedule(self, delay=100):
+        if (self.enabled and not self.paused and not self.cancelled.is_set() and self.task is None
+                and not self.timer.isActive() and (self.pending or self.scan_more or self.todo)):
+            self.timer.start(delay)
+
+    def _report(self, *, force=False):
+        now = monotonic()
+        if self.enabled and self.total and (force or now - self._last_report >= .25):
+            self.progress.emit(self.total - len(self.todo), self.total)
+            self._last_report = now
 
     def _next(self):
-        if self.cancelled.is_set() or self.task is not None:
+        if self.paused or not self.enabled or self.cancelled.is_set() or self.task is not None:
             return
-        if not self.pending and not self.scan_more:
-            return
-        # Imports take precedence over optional catalog enrichment.
-        imports = getattr(self.storage, 'desktop_imports', None)
-        if imports and getattr(imports, 'worker', None) is not None:
-            self.timer.start(500)
+        if not self.pending and not self.scan_more and not self.todo:
             return
         from fluent_ui.components.emoji_card import _thumbnail_pool
-        targets = tuple(sorted(self.pending)[:16]) if self.pending else None
-        if targets:
-            self.pending.difference_update(targets)
-        self.task = _Batch(self.storage.index, self.cursor, self.cancelled, self.storage.lock, targets)
+        imports = getattr(self.storage, 'desktop_imports', None)
+        loader = self.parent()
+        gallery = loader.parent() if loader is not None else None
+        quick_panel = getattr(gallery.window(), 'quick_panel', None) if gallery is not None else None
+        previews = (getattr(gallery, 'preview_controller', None), getattr(quick_panel, 'preview_controller', None))
+        if (monotonic() < self._foreground_until or _thumbnail_pool.activeThreadCount()
+                or any(preview and preview.popup.isVisible() for preview in previews)
+                or getattr(loader, 'wanted', None) or getattr(loader, 'running', None)
+                or getattr(imports, 'worker', None) is not None
+                or getattr(gallery, '_delete_worker', None) is not None):
+            self._schedule(125)
+            return
+        if self.scan_more:
+            self.scan_more = False
+            try:
+                self.todo = dict.fromkeys(self.storage.index.pending_animation_ids())
+            except sqlite3.Error:
+                self.todo = {}
+            self.total = len(self.todo)
+            self._report(force=True)
+        targets = tuple(islice(self.pending, 2))
+        if not targets:
+            targets = tuple(islice(self.todo, 2))
+        if not targets:
+            return
+        self.pending.difference_update(targets)
+        self.task = _Batch(self.storage.index, '', self.cancelled, self.storage.lock, targets)
         self.task.signals.completed.connect(self._completed)
         _thumbnail_pool.start(self.task, -1)
 
-    def _completed(self, changed, cursor, more):
-        targeted = self.task.targets is not None
+    def _completed(self, changed, _cursor, _more):
+        targets = self.task.targets
         self.task = None
         if self.cancelled.is_set():
             return
-        if not targeted:
-            self.cursor = cursor
-            self.scan_more = more
+        for identity in targets:
+            self.todo.pop(identity, None)
         # A rebind may invalidate an observed result after commit but before
         # this queued callback runs. Its target is already waiting in pending.
         for identity in changed.keys() & self.pending:
@@ -170,20 +231,7 @@ class AnimationBackfill(QObject):
                 del changed[identity]
         if changed:
             self.changed.emit(changed)
-        if self.pending or self.scan_more:
-            self.timer.start(100)
-
-
-def apply_animation(record, animated):
-    """Update an existing projection without changing representative-frame state."""
-    try:
-        metadata = json.loads(record.get('metadata_json') or '{}')
-    except (ValueError, TypeError):
-        metadata = {}
-    if not isinstance(metadata, dict):
-        metadata = {}
-    if animated is None:
-        metadata.pop('animation', None)
-    else:
-        metadata['animation'] = {'v': 1, 'animated': animated}
-    record['metadata_json'] = json.dumps(metadata)
+        self._report(force=not self.todo)
+        if not self.todo:
+            self.total = 0
+        self._schedule()

@@ -267,6 +267,6 @@ def test_update_labels_follow_download_manual_and_prepared_stages(tmp_path, monk
         assert view.action_button.setText.call_args.args[0] == t('获取更新')
         assert button.setText.call_args.args[0] == t('获取更新')
         UpdateDialog._prepared(view, dict(version='0.0.0-generated'))
-        assert view.action_button.setText.call_args.args[0] == t('重启并更新')
+        assert view.action_button.setText.call_args.args[0] == t('重启软件')
         assert view.prepared
     i18n_engine.load_language('zh')

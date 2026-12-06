@@ -40,7 +40,7 @@ class AutoCrashReports(QObject):
     def __init__(self, app, window):
         super().__init__(window)
         self.window=window;self.dialog=None;self.stopping=threading.Event();self.worker=None
-        self.dismissed=set();self.queued=set();self.attempts=0
+        self.dismissed=set();self.queued={};self.attempts=0
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self._start)
         self.processed.connect(self._processed)
         window.installEventFilter(self)
@@ -64,7 +64,7 @@ class AutoCrashReports(QObject):
     @Slot(object)
     def _processed(self, result):
         if self.stopping.is_set():return
-        self.queued.update(result['ready'])
+        self.queued.update((item['session']['id'], item) for item in result.get('notifications', ()))
         if result.get('retry') and self.attempts<8:self.timer.start(500)
         self._show_next()
 
@@ -79,14 +79,9 @@ class AutoCrashReports(QObject):
         if self.dialog:
             if not self.dialog.isVisible():self.dialog.open()
             return
-        value=sessions.session_snapshot()
-        if not value or value.get('unavailable'):return
-        for candidate in value['pending']:
-            identity=candidate['session']['id']
-            if (candidate.get('assessment')!='fatal_error_recorded'
-                or identity not in self.queued or identity in self.dismissed
-                or candidate.get('report_state')!='ready' or candidate.get('notification_state')=='dismissed'):continue
-            if not valid_automatic_report(report_path(identity),candidate):continue
+        for identity, candidate in self.queued.items():
+            if identity in self.dismissed:
+                continue
             self.dialog=CrashReportDialog(self.window,candidate)
             self.dialog.finished.connect(lambda result,i=identity:self._closed(i))
             sessions.update_candidate(identity,notification_state='shown')

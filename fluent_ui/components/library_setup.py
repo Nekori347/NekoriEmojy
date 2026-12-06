@@ -1,7 +1,7 @@
 """Shared first-use/recovery presentation; pickers never initialize a library."""
 from PySide6.QtWidgets import (QFileDialog, QLabel, QHBoxLayout, QVBoxLayout,
                                QWidget, QSizePolicy, QApplication, QPlainTextEdit)
-from PySide6.QtCore import Qt, QEvent, QRectF, QTimer
+from PySide6.QtCore import Qt, QEvent, QRectF, QTimer, QEventLoop, QThread
 from PySide6.QtGui import QPainter, QColor, QKeySequence
 from fluent_ui.components.dialogs import NekoriDialog
 from fluent_ui.components.controls import PushButton, TransparentToolButton
@@ -67,6 +67,7 @@ class LibrarySetupDialog(NekoriDialog):
         self.original_path = self.path; self.recovery = recovery
         self.mode = 'connect' if recovery else 'create'
         self._ready = not recovery; self._failed = False; self._custom = False
+        self._confirming = False
         self.setObjectName('LibrarySetupDialog')
         self.setAutoFillBackground(False)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -211,28 +212,131 @@ class LibrarySetupDialog(NekoriDialog):
         self.error_label.hide(); self.details_button.hide(); self.details.hide()
         self._render_state()
 
+    def done(self, result):
+        # A confirmed transaction cannot be interrupted half way through.
+        if not self._confirming:
+            super().done(result)
+
     def begin(self):
+        if self._confirming:
+            return
         if self._failed:
             self.choose('create'); return
         if not self._ready:
             self.choose('connect'); return
-        self.start_button.setEnabled(False)
-        try: self.storage = commit_library(self.config, self.path, self.mode)
-        except Exception as error:
+        self._confirming = True
+        controls = (self.start_button, self.connection_button, self.choose_new,
+                    self.close_button, self.exit_button)
+        for control in controls:
+            control.setEnabled(False)
+        label = self.start_button.text()
+        self.start_button.setText(t('正在加载…'))
+        worker = _StartupLibraryThread(self.config, QApplication.instance(),
+                                       confirmed=(self.path, self.mode))
+        try:
+            _wait_for_startup_library(worker)
+        finally:
+            self._confirming = False
+            self.start_button.setText(label)
+            for control in controls:
+                control.setEnabled(True)
+        self.storage = worker.storage
+        error = worker.error
+        worker.deleteLater()
+        if error is not None:
             self.show_failure(error, initialization=True); return
         self.accept()
 
 
-def open_startup_library(config):
-    from services.library_setup import startup_location,prepare_library
-    from services.i18n import i18n_engine
-    from fluent_ui import visual
-    i18n_engine.init(config);visual.theme.configure(config)
-    path,needs_ui,recovery=startup_location(config)
-    if not needs_ui:
+class _StartupLibraryThread(QThread):
+    """Own the slow open until its non-widget Qt objects can be handed to the GUI."""
+    def __init__(self, config, app, *, confirmed=None):
+        super().__init__(app)
+        self.config = config
+        self.confirmed = confirmed
+        self.gui_thread = app.thread()
+        self.storage = None
+        self.error = None
+        self.path = None
+        self.recovery = False
+
+    def run(self):
+        from services.app_paths import selected_library
+        from services.library_setup import startup_location, prepare_library
+        import os
         try:
-            mode='connect' if path.exists() and any(path.iterdir()) else 'create'
-            with prepare_library(path,mode,config) as storage:return storage
-        except Exception:recovery=True
-    dialog=LibrarySetupDialog(config,path,recovery=recovery)
+            if self.confirmed is not None:
+                self.path, mode = self.confirmed
+                # Keep the create/open, configuration save and rollback under
+                # the same prepare_library context as a synchronous confirmation.
+                self._handoff(commit_library(self.config, self.path, mode))
+                return
+            self.path = selected_library(self.config)
+            if self.config.config_existed and not self.config.load_error and not os.environ.get('NEKORI_LIBRARY'):
+                mode = 'connect'
+            else:
+                self.path, needs_ui, self.recovery = startup_location(self.config)
+                if needs_ui:
+                    return
+                mode = 'create' if os.environ.get('NEKORI_LIBRARY') else 'connect'
+            with prepare_library(self.path, mode, self.config) as storage:
+                self._handoff(storage)
+        except Exception as error:
+            self.error = error
+            self.recovery = True
+
+    def _handoff(self, storage):
+        for events in (storage.availability, storage._recent_events, storage._unseen_events):
+            events.moveToThread(self.gui_thread)
+        self.storage = storage
+
+
+def _wait_for_startup_library(worker):
+    loop = QEventLoop()
+    poll = QTimer(loop)
+    poll.setSingleShot(True)
+    def finish():
+        if worker.wait(0):
+            loop.quit()
+        else:
+            poll.start(20)
+    poll.timeout.connect(finish)
+    worker.finished.connect(finish, Qt.QueuedConnection)
+    worker.start()
+    loop.exec()
+    # External application exit can unwind every event loop at once.
+    # Retain ownership until the worker retires even in that shutdown path.
+    if not worker.wait(0):
+        worker.wait()
+
+
+def open_startup_library(config):
+    from PySide6.QtWidgets import QProgressDialog
+    from services.i18n import i18n_engine
+    from services.send_sound import install_operation_sounds
+    from services.autostart import should_start_hidden
+    from PySide6.QtWidgets import QSystemTrayIcon
+    import sys
+    i18n_engine.init(config)
+    visual.theme.configure(config)
+    install_operation_sounds(config)
+    worker = _StartupLibraryThread(config, QApplication.instance())
+    progress = QProgressDialog(t('正在加载…'), '', 0, 0)
+    progress.setWindowTitle('NekoriEmojy')
+    progress.setCancelButton(None)
+    timer = QTimer(progress)
+    timer.setSingleShot(True)
+    timer.timeout.connect(progress.show)
+    if not should_start_hidden(sys.argv, QSystemTrayIcon.isSystemTrayAvailable()):
+        timer.start(500)
+    _wait_for_startup_library(worker)
+    timer.stop()
+    progress.close()
+    progress.deleteLater()
+    worker.deleteLater()
+    if worker.storage is not None:
+        return worker.storage
+    dialog = LibrarySetupDialog(config, worker.path, recovery=worker.recovery)
+    if worker.error is not None:
+        dialog.show_failure(worker.error, target=worker.path)
     return dialog.storage if dialog.exec() else None

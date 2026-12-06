@@ -86,7 +86,7 @@ def test_recent_database_failure_does_not_poison_async_send_queue(surface):
     from services.send_target import SendResult
     service,api,pending,injector=sender();service.remember(101);api.current=201
     class Clipboard:
-        def prepare_image_async(self,path,callback):self.callback=callback
+        def prepare_image_async(self,path,callback, *, availability):self.callback=callback
         def publish_prepared(self,data):return True
         def delivery_revision(self):return (0,'controlled')
         def delivery_matches(self,ticket):return True

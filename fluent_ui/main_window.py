@@ -7,6 +7,7 @@ from PySide6.QtGui import QIcon, QShortcut, QKeySequence
 from PySide6.QtWidgets import QApplication
 
 from PySide6.QtWidgets import QVBoxLayout
+from fluent_ui.components import browse_focus
 from fluent_ui.window_shell import NekoriTitleBar
 from fluent_ui.window_shell import NekoriWindow
 
@@ -69,6 +70,7 @@ class MainWindow(NekoriWindow):
         self.config = config_service
         from services.send_target import SendTargetService
         self.send_target_service = SendTargetService(self)
+        QApplication.instance().send_target_service = self.send_target_service
         from fluent_ui import visual
         visual.theme.configure(self.config)
         visual.theme.changed.connect(self._apply_theme)
@@ -90,6 +92,7 @@ class MainWindow(NekoriWindow):
         self._init_ui()
         from fluent_ui.components.window_import import install_window_import
         install_window_import(self,self.gallery_interface)
+        browse_focus.prepare(self)
         self._init_global_hotkey()
         self._init_paste_shortcut()
         self._update_background()
@@ -234,12 +237,18 @@ class MainWindow(NekoriWindow):
         if event.type()==QEvent.WindowStateChange and event.oldState() & (Qt.WindowMinimized|Qt.WindowMaximized):
             if not self.isMinimized() and not self.isMaximized():
                 QTimer.singleShot(0,self._apply_normal_geometry)
-        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
-            # Regaining focus may need the topmost band reasserted.
-            self.apply_window_flags()
+        if event.type() == QEvent.ActivationChange:
+            if self.isActiveWindow():
+                # Regaining focus may need the topmost band reasserted.
+                self.apply_window_flags()
+            else:
+                browse_focus.resume_after_edit(self)
 
     def closeEvent(self, event):
         """保存窗口状态和布局比例"""
+        if getattr(self, "_library_switching", False):
+            event.ignore()
+            return
         if hasattr(self, "settings_window") and self.settings_window.isVisible():
             if not self.settings_window.close():
                 event.ignore()
@@ -346,10 +355,12 @@ class MainWindow(NekoriWindow):
 
     def show_settings(self):
         """Open Settings without replacing or rebuilding the gallery."""
-        self.settings_window.present()
+        if not getattr(self, "_library_switching", False):
+            self.settings_window.present()
 
     def show_gallery(self, refresh=True):
         """切回主面板；快捷键唤醒时应使用 refresh=False 的轻量路径。"""
+        if getattr(self, "_library_switching", False):return
         self.send_target_service.capture_foreground()
         # 通过标题栏关闭后，按钮可能保留 pressed/hover 状态；
         # 每次重新唤醒主面板时统一恢复为正常状态。
@@ -360,9 +371,11 @@ class MainWindow(NekoriWindow):
             self.gallery_interface.on_images_changed()
             
         self.stacked_widget.setCurrentWidget(self.gallery_interface)
+        browsing = browse_focus.prepare(self)
         self._restore_main_visibility()
-        self.activateWindow()
-        self.raise_()
+        if not browsing:
+            self.activateWindow()
+            self.raise_()
         self._reapply_window_flags_after_show()
 
     def show_about(self):
@@ -487,6 +500,7 @@ class MainWindow(NekoriWindow):
             self.toggle_quick_panel()
 
     def toggle_quick_panel(self, capture_target=True, from_tray=False):
+        if getattr(self, "_library_switching", False):return
         if self.quick_panel.isVisible():
             self.quick_panel.hide_panel()
         elif from_tray and self.quick_panel.hidden_by_focus_loss_within():
@@ -507,6 +521,7 @@ class MainWindow(NekoriWindow):
         The `SHOW_QUICK` action asks for the panel, so it is shown even when
         the panel just hid itself because the tray click took focus away.
         """
+        if getattr(self, "_library_switching", False):return
         if self.quick_panel.isVisible():
             return
         self.quick_panel.show_at_cursor()
@@ -583,14 +598,16 @@ class MainWindow(NekoriWindow):
         and requiring activation made a second tray click re-show it instead of
         hiding it.
         """
+        if getattr(self, "_library_switching", False):return
         if self.isVisible() and not self.isMinimized():
             self.hide_window_group()
         else:
             self.show_gallery(refresh=False)
             
-            self.activateWindow()
-            self.raise_()
-            user32.SetForegroundWindow(ctypes.c_void_p(int(self.winId())))
+            if not getattr(self, "_mouse_browsing", False):
+                self.activateWindow()
+                self.raise_()
+                user32.SetForegroundWindow(ctypes.c_void_p(int(self.winId())))
             self._restore_owned_from_tray()
             
     def _owned_window_depth(self, window):
@@ -769,8 +786,17 @@ class MainWindow(NekoriWindow):
 
     def on_settings_changed(self, changed_key=""):
         """当设置界面修改了配置时被调用，按需局部刷新"""
+        if changed_key == browse_focus.KEY:
+            if not self.config.get(browse_focus.KEY, False):
+                browse_focus.set_browsing(self, False)
+                browse_focus.set_browsing(self.quick_panel, False)
+            return
         if changed_key == 'library_path':
             return  # LibrarySwitch already installed the new projection.
+        if changed_key == 'auto_check_updates':
+            from fluent_ui.components.update_center import update_center
+            update_center().check_on_startup(self.config)
+            return
         if changed_key == 'recent_limit':
             self.storage.recent_changed.emit()
             return
@@ -829,6 +855,11 @@ class MainWindow(NekoriWindow):
             feedback_for(self.settings_window if getattr(self, 'settings_window', None) else self).notice(
                 t("需要重启"), t("字体设置已更改，请重启软件以应用更改。"))
 
+        elif changed_key in {'show_animation_badges', 'animation_badge_opacity', 'animation_badge_position'}:
+            self.gallery_interface.on_settings_changed(changed_key)
+            for card in self.quick_panel._all_card_widgets:
+                card.update()
+
         else:
             self.gallery_interface.on_settings_changed(changed_key)
             if changed_key == "preview_delay":
@@ -857,6 +888,9 @@ class MainWindow(NekoriWindow):
 
     def nativeEvent(self, eventType, message):
         """监听 Windows 底层消息，处理睡眠唤醒后快捷键失效的问题，以及系统主题切换"""
+        activation = browse_focus.mouse_activation(self, message)
+        if activation is not None:
+            return activation
         try:
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == 0x0112:  # WM_SYSCOMMAND (Qt 6.8+ caption route)
@@ -895,6 +929,7 @@ class MainWindow(NekoriWindow):
         return super().nativeEvent(eventType, message)
 
     def search_clipboard_text(self):
+        if getattr(self, "_library_switching", False):return
         mime=QApplication.clipboard().mimeData()
         text=mime.text().strip() if mime is not None and mime.hasText() else ''
         if text:self.quick_panel.show_at_cursor(search_text=text)

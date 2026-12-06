@@ -23,7 +23,7 @@ from fluent_ui.components.navigation import NavigationItem, TabStrip, ContentPan
 from fluent_ui.components import dialogs
 from fluent_ui.components.setting_rows import (
     SettingRow, ActionRow, SuzuExportRow, AccentRow, ChoiceRow, InfoRow, HotkeyRow, RangeRow, SettingSection, SwitchRow,
-    apply_row_theme, ModeRow, SpatialRow, FullPathRow, SoundEventRow, BackupPathRow, BackupStatusRow,
+    apply_row_theme, ModeRow, SpatialRow, FullPathRow, SoundEventRow, BackupPathRow, BackupStatusRow, AnimationBadgeExample,
 )
 from fluent_ui.theme import THEMES
 from services.autostart import AutostartService
@@ -31,7 +31,7 @@ from services.i18n import SUPPORTED_LANGUAGES, i18n_engine, t, bind_text, transl
 
 PREVIEW_KEYS = {"show_new_resource_markers", "show_animation_badges", "appearance_mode", "light_theme_key", "dark_theme_key",
                 "thumbnail_size", "sidebar_icon_size", "gallery_node_icon_size", "accent_color", "sidebar_mode", "sidebar_show_labels",
-                "quick_panel_thumbnail_size", "tag_panel_placement"}
+                "quick_panel_thumbnail_size", "tag_panel_placement", "animation_badge_opacity", "animation_badge_position"}
 APPEARANCE_KEYS = ("appearance_mode", "accent_color")
 
 
@@ -458,9 +458,18 @@ class SettingsCenter(QWidget):
 
     def _page_gallery_display(self):
         section = self._section("图库显示")
-        section.add_row(self._track(SwitchRow(
-            '动画标记','在动态表情左下角显示 {animation_badge} 标记。',
-            'show_animation_badges',self.config.get('show_animation_badges',True),self),'show_animation_badges',True))
+        badge = self._track(SwitchRow(
+            '动画标记','在动态表情上显示 {animation_badge}。悬停可预览淡化效果。',
+            'show_animation_badges',self.config.get('show_animation_badges',True),self),'show_animation_badges',True)
+        opacity = self._track(RangeRow('标记不透明度', '', 'animation_badge_opacity',
+            self.config.get('animation_badge_opacity',100), 0, 100, 1, self, unit='%'), 'animation_badge_opacity', 100)
+        position = self._track(SpatialRow('标记位置', '', 'animation_badge_position',
+            self.config.get('animation_badge_position','bottom_left'), self, corners=True), 'animation_badge_position', 'bottom_left')
+        self.animation_badge_example = AnimationBadgeExample(lambda key, default: self.pending.get(key, self.config.get(key,default)), badge)
+        badge.text_column.addWidget(self.animation_badge_example, 0, Qt.AlignLeft)
+        for row in (badge, opacity, position):
+            row.changed.connect(self.animation_badge_example.update)
+            section.add_row(row)
         section.add_row(self._track(SwitchRow(
             '新表情标记', '新添加的表情显示 {new_resource_icon} 星标，悬停查看后消除。\n关闭并保存将清除现有星标。',
             'show_new_resource_markers', self.config.get('show_new_resource_markers', True), self),
@@ -631,6 +640,10 @@ class SettingsCenter(QWidget):
             '表情发送成功后隐藏主面板。',
             'hide_main_after_paste', self.config.get('hide_main_after_paste', False), self),
             'hide_main_after_paste', False))
+
+        section.add_row(self._track(SwitchRow('浏览时保留聊天焦点（实验）',
+            '浏览图库不抢焦点，点击搜索框再输入。快速面板只在手动关闭或再次按快捷键时收起。', 'nonactivating_browse',
+            self.config.get('nonactivating_browse', False), self), 'nonactivating_browse', False))
 
     def _page_sounds(self):
         section = self._section('音量')
@@ -839,7 +852,7 @@ class SettingsCenter(QWidget):
         self.btn_update.clicked.connect(self._open_updates);self.version_row.add_control(self.btn_update)
         section.add_row(self.version_row)
         section.add_row(self._track(SwitchRow(
-            '启动时自动检查更新', '每 24 小时最多后台检查一次更新；下载和安装由用户确认。',
+            '自动检查更新', '每 24 小时在后台检查更新，网络失败后 1 小时重试。下载和安装由你确认。',
             'auto_check_updates', self.config.get('auto_check_updates', True), self),
             'auto_check_updates', True))
         self.diagnostics_row=ActionRow(
@@ -1001,6 +1014,7 @@ class SettingsCenter(QWidget):
         return bool(self.pending)
 
     def save(self):
+        if getattr(getattr(self.window(), "owner", None), "_library_switching", False):return False
         self._accent_commit_timer.stop()
         keys = dict(self.pending)
         if not keys:
@@ -1142,6 +1156,8 @@ class SettingsCenter(QWidget):
         self.pending.clear()
         self.config.preview_values.clear()
         self._preview_backup.clear()
+        if hasattr(self, 'animation_badge_example'):
+            self.animation_badge_example.update()
         if 'ui_animations_enabled' in keys:
             apply('界面动效', visual.finish_ui_animations)
             apply('界面动效', visual.theme.motion_changed.emit)
@@ -1219,6 +1235,8 @@ class SettingsCenter(QWidget):
             self.settings_changed.emit(key)
         self._preview_backup.clear()
         self.pending.clear()
+        if hasattr(self, 'animation_badge_example'):
+            self.animation_badge_example.update()
         for key, (row, default) in self._all_rows.items():
             if key == "autostart":
                 row.set_value(self._autostart_enabled())

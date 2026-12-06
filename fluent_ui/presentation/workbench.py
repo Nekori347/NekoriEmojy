@@ -174,7 +174,7 @@ def build_workbench(g):
     g.scroll_area.verticalScrollBar().valueChanged.connect(g._on_scroll)
     g.btn_back_top=TransparentToolButton(I.UP,g.scroll_area.viewport());g.btn_back_top.setFixedSize(30,30)
     g.btn_back_top.setProperty('floating',True)
-    bind_text(g.btn_back_top,'回到顶部（PgUp） · 到底部（PgDown）','setToolTip')
+    bind_text(g.btn_back_top,'回到顶部（Home） · 到底部（End）','setToolTip')
     g.btn_back_top.clicked.connect(lambda:g.scroll_area.verticalScrollBar().setValue(0));g.btn_back_top.hide()
     g.install_navigation_shortcuts()
     # The app menu is the footer of the navigation, in the same continuous face.

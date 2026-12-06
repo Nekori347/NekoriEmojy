@@ -73,6 +73,7 @@ class FeatureDB:
                 if "mtime_ns" not in columns:
                     cursor.execute("ALTER TABLE image_features ADD COLUMN mtime_ns INTEGER")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_features_sync_key ON image_features(sync_key)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_features_md5 ON image_features(md5)")
                 conn.commit()
                 logger.info(f"[FeatureDB] 数据库初始化/升级成功: {self.db_path}")
         except Exception as e:

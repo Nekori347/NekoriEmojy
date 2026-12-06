@@ -144,11 +144,17 @@ def test_tray_restores_only_previously_visible_owned_windows_and_unsaved_page(su
     pending=dict(c.pending);tool=ToolWindow(main,QWidget(),'隔离工具');tool.show()
     hidden=ToolWindow(main,QWidget(),'未打开工具');modal=QDialog(tool);modal.setWindowModality(Qt.WindowModal);modal.show()
     settle(surface.app);geometry={w:w.geometry() for w in (settings,tool,modal)};cancel=Mock();monkeypatch.setattr(main.gallery_interface.ocr,'cancel',cancel)
+    def visible(window):
+        # The product hides modal HWNDs natively so QDialog.exec() is not rejected.
+        if window is modal and QApplication.platformName() == 'windows':
+            import win32gui
+            return bool(win32gui.IsWindowVisible(int(window.winId())))
+        return window.isVisible()
     try:
         execute_tray_action(main,TrayAction.TOGGLE_MAIN);settle(surface.app)
-        assert all(not w.isVisible() for w in (main,settings,tool,modal)) and c.pending==pending
+        assert all(not visible(w) for w in (main,settings,tool,modal)) and c.pending==pending
         execute_tray_action(main,TrayAction.TOGGLE_MAIN);settle(surface.app)
-        assert all(w.isVisible() for w in (main,settings,tool,modal)) and not hidden.isVisible()
+        assert all(visible(w) for w in (main,settings,tool,modal)) and not hidden.isVisible()
         assert all(w.geometry()==geometry[w] for w in geometry)
         assert c.pending==pending and (c._current_page,c._current_tab)==(1,1)
         assert modal.windowModality()==Qt.WindowModal and QApplication.activeModalWidget() is modal

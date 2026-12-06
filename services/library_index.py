@@ -16,6 +16,12 @@ ROOT = "__library__"
 SCHEMA_VERSION = 3
 
 
+_ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
+    THEN NOT COALESCE(json_extract(metadata_json,'$.animation.v')=1 AND
+                      json_type(metadata_json,'$.animation.animated') IN ('true','false'),0)
+    ELSE 1 END"""
+
+
 class LibraryIndex:
     def __init__(self, root):
         self._changes = itertools.count()
@@ -24,10 +30,10 @@ class LibraryIndex:
         self._search_snapshot = None
         self.root = Path(root).expanduser().resolve()
         from services.backup_activity import activity_for
-        self._backup_activity=activity_for(self.root)
+        self.backup_activity = activity_for(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "index.sqlite3"
-        with self.connect() as db:
+        with self.connect(create=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported library schema: {version}")
@@ -83,15 +89,16 @@ class LibraryIndex:
                 next_seq += 1
                 db.execute('UPDATE resources SET library_added_seq=? WHERE id=?', (next_seq, row['id']))
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS resource_added_seq ON resources(library_added_seq)')
+            db.execute(f'CREATE INDEX IF NOT EXISTS resources_pending_animation ON resources(id) WHERE {_ANIMATION_UNKNOWN}')
             db.execute("INSERT INTO library_meta VALUES ('next_resource_seq',?) "
                        "ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
                        (str(next_seq + 1),))
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
-    def connect(self, *, search=True):
-        activity=self._backup_activity
-        db = sqlite3.connect(self.path, timeout=30)
+    def connect(self, *, search=True, create=False):
+        activity = self.backup_activity
+        db = sqlite3.connect(self.path.as_uri() + ('?mode=rwc' if create else '?mode=rw'), uri=True, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         writing=False
@@ -200,16 +207,29 @@ class LibraryIndex:
         """Direct content of one node: interleaved resources and child nodes in manual order."""
         parent_id = parent_id or ROOT
         with self.connect() as db:
+            db.execute("BEGIN")
             result = []
-            for position, (kind, item_id) in enumerate(self._entries(db, parent_id)):
-                if kind == "resource":
-                    row = db.execute("SELECT * FROM resources WHERE id=?", (item_id,)).fetchone()
-                else:
-                    row = db.execute("SELECT * FROM nodes WHERE id=?", (item_id,)).fetchone()
-                if row is None:
-                    continue
-                result.append({"kind": kind, "position": position, "record": dict(row)})
-            return result
+            for record in db.execute(
+                    "SELECT r.*, c.position AS content_position FROM content c "
+                    "JOIN resources r ON c.resource_id=r.id WHERE c.parent_id=?", (parent_id,)):
+                resource = dict(record)
+                result.append({"kind": "resource", "position": resource.pop("content_position"),
+                               "record": resource})
+            for record in db.execute(
+                    "SELECT n.*, c.position AS content_position, "
+                    "SUM(child.resource_id IS NOT NULL) AS resource_count, "
+                    "SUM(child.node_id IS NOT NULL) AS child_count "
+                    "FROM content c JOIN nodes n ON c.node_id=n.id "
+                    "LEFT JOIN content child ON child.parent_id=n.id "
+                    "WHERE c.parent_id=? GROUP BY n.id, c.position", (parent_id,)):
+                node = dict(record)
+                result.append({"kind": "node", "position": node.pop("content_position"),
+                               "resource_count": node.pop("resource_count"),
+                               "child_count": node.pop("child_count"), "record": node})
+        result.sort(key=lambda entry: entry["position"])
+        for position, entry in enumerate(result):
+            entry["position"] = position
+        return result
 
     def subtree(self, node_id=ROOT):
         """All descendants of a node as a flat list with depth, used by packages."""
@@ -277,14 +297,24 @@ class LibraryIndex:
                    (parent, item if kind == 'resource' else None,
                     item if kind == 'node' else None, slot))
 
-    def register(self, path, display_name=None, *, library_added_seq=None, target=None, checkpoint=None, duplicate=False, kept=False, mark_new=True):
+    def register(self, path, display_name=None, *, library_added_seq=None, target=None, checkpoint=None,
+                 duplicate=False, kept=False, mark_new=True, reposition_duplicate=False):
         relative = self.relative_path(path)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = db.execute("SELECT id FROM resources WHERE relative_path=?", (relative,)).fetchone()
             resource_id = existing[0] if existing else uuid.uuid4().hex
             if existing:
-                if target is not None and not db.execute('SELECT 1 FROM content WHERE parent_id=? AND resource_id=?',
+                if target is not None and reposition_duplicate:
+                    entries = self._entries(db, target.parent_node)
+                    slot = min(len(entries), max(0, target.insert_position or 0))
+                    entry = ('resource', resource_id)
+                    # Import targets describe a gap in the original mixed stream.
+                    if entry in entries[:slot]:
+                        slot -= 1
+                    if entry not in entries or entries[slot] != entry:
+                        self._insert(db, target.parent_node, 'resource', resource_id, slot)
+                elif target is not None and not db.execute('SELECT 1 FROM content WHERE parent_id=? AND resource_id=?',
                                                          (target.parent_node, resource_id)).fetchone():
                     self._insert(db, target.parent_node, 'resource', resource_id, target.insert_position)
                 if checkpoint:
@@ -448,6 +478,19 @@ class LibraryIndex:
             return [{"kind": k, "id": i, "position": p} for p, (k, i) in
                     enumerate(self._entries(db, parent_id or ROOT))]
 
+    def insertion_slot(self, parent, before, fallback=None):
+        """Resolve a mixed-stream anchor to its current numeric insertion slot."""
+        with self.connect() as db:
+            if before is not None:
+                column = 'resource_id' if before[0] == 'resource' else 'node_id'
+                row = db.execute(f'SELECT position FROM content WHERE parent_id=? AND {column}=?',
+                                 (parent, before[1])).fetchone()
+                if row is not None:
+                    return db.execute('SELECT COUNT(*) FROM content WHERE parent_id=? AND position<?',
+                                      (parent, row[0])).fetchone()[0]
+            count = db.execute('SELECT COUNT(*) FROM content WHERE parent_id=?', (parent,)).fetchone()[0]
+            return count if fallback is None else min(fallback, count)
+
     def set_order(self, parent_id, entries):
         parent_id = parent_id or ROOT
         entries = [(e["kind"], e["id"]) if isinstance(e, dict) else tuple(e) for e in entries]
@@ -547,13 +590,6 @@ class LibraryIndex:
                 self._write_order(db, parent, source_streams[parent])
             return added
 
-    def refresh_status(self):
-        resources = self.resources()
-        with self.connect() as db:
-            for r in resources:
-                status = "normal" if Path(self.absolute_path(r)).is_file() else "missing"
-                db.execute("UPDATE resources SET status=? WHERE id=?", (status, r["id"]))
-
     def rebind(self, resource_id, path):
         relative = self.relative_path(path)
         if not Path(path).is_file():
@@ -576,35 +612,43 @@ class LibraryIndex:
             ).rowcount:
                 raise KeyError(resource_id)
 
-    def forget_resource(self, resource_id):
+    def forget_resource(self, resource_id, *, connection=None):
+        if connection is not None:
+            return bool(connection.execute("DELETE FROM resources WHERE id=?", (resource_id,)).rowcount)
         with self.connect() as db:
-            return bool(db.execute("DELETE FROM resources WHERE id=?", (resource_id,)).rowcount)
+            return self.forget_resource(resource_id, connection=db)
 
-    def representative_crop(self, resource):
-        from services.image_frames import normalized_crop
-        record=resource if isinstance(resource,dict) else self.resource(resource) if resource is not None else None
-        try:metadata=json.loads(record.get('metadata_json') or '{}') if record else {}
-        except (ValueError,TypeError):return None
-        return normalized_crop(metadata.get('thumb_crop')) if isinstance(metadata,dict) else None
+    def _representative_metadata(self, resource):
+        record = resource if isinstance(resource, dict) else self.resource(resource) if resource is not None else None
+        try:
+            metadata = json.loads(record.get('metadata_json') or '{}') if record else {}
+        except (ValueError, TypeError):
+            return {}
+        return metadata if isinstance(metadata, dict) else {}
 
-    def representative_frame(self, resource, *, frame=None):
-        """Static resource identity: explicit frame, saved choice, then frame zero.
-
-        Accept an existing catalog record to avoid per-card database reads, or
-        resolve a path/ID through the same Library identity rules. External
-        images have no saved choice. Decoders retain frame-count clamping.
-        """
-        if frame is None:
-            record = resource if isinstance(resource, dict) else self.resource(resource) if resource is not None else None
-            try:
-                metadata = json.loads(record.get('metadata_json') or '{}') if record else {}
-            except (ValueError, TypeError):
-                metadata = {}
-            frame = metadata.get('thumb_frame', 0) if isinstance(metadata, dict) else 0
+    @staticmethod
+    def _representative_frame_number(frame):
         try:
             return max(0, int(frame or 0))
         except (ValueError, TypeError, OverflowError):
             return 0
+
+    def representative(self, resource):
+        """The cover's frame and crop from a single catalog record."""
+        from services.image_frames import normalized_crop
+        metadata = self._representative_metadata(resource)
+        return (self._representative_frame_number(metadata.get('thumb_frame')),
+                normalized_crop(metadata.get('thumb_crop')))
+
+    def representative_crop(self, resource):
+        from services.image_frames import normalized_crop
+        return normalized_crop(self._representative_metadata(resource).get('thumb_crop'))
+
+    def representative_frame(self, resource, *, frame=None):
+        """Static resource identity: explicit frame, saved choice, then frame zero."""
+        if frame is None:
+            frame = self._representative_metadata(resource).get('thumb_frame')
+        return self._representative_frame_number(frame)
 
     @staticmethod
     def animation_attribute(record):
@@ -614,6 +658,10 @@ class LibraryIndex:
             return value['animated'] if value.get('v') == 1 and type(value.get('animated')) is bool else None
         except (ValueError, TypeError, AttributeError):
             return None
+
+    def pending_animation_ids(self):
+        with self.connect(search=False) as db:
+            return [row[0] for row in db.execute(f'SELECT id FROM resources WHERE {_ANIMATION_UNKNOWN} ORDER BY id')]
 
     def set_animation_attribute(self, record, animated):
         return record['id'] in self.set_animation_attributes([(record, animated)])
@@ -739,16 +787,19 @@ class LibraryIndex:
                     "JOIN nodes n ON c.parent_id=n.id WHERE c.resource_id IS NOT NULL AND n.id!=?", (ROOT,)):
                 names.setdefault(resource_id, []).append(name)
             result={}
+            previous = self._search_projections
+            projections = {}
             for r in db.execute('SELECT id,display_name,filename,tags,ocr_text FROM resources'):
                 fields = (r['display_name'], r['filename'], r['tags'], r['ocr_text'], *names.get(r['id'], ()))
                 raw = ' '.join(fields)
-                cached=self._search_projections.get(r['id'])
+                cached=previous.get(r['id'])
                 if cached is None or cached[0]!=raw:
                     cached=(raw,search_projection(*fields))
-                    self._search_projections[r['id']]=cached
+                projections[r['id']]=cached
                 result[r['id']]=cached[1]
-            for rid in self._search_projections.keys()-result.keys():self._search_projections.pop(rid,None)
-            if self.search_revision==revision:self._search_snapshot=(revision,result)
+            if self.search_revision == revision:
+                self._search_projections = projections
+                self._search_snapshot = (revision, result)
             return result
 
     @staticmethod

@@ -418,10 +418,9 @@ def refresh_candidate(candidate):
 def breadcrumb(event, **fields):
     """Internal event codes and scalar counts only; never accept user text."""
     if event not in {'startup','shutdown','window_show','window_hide','window_state',
-                     'window_environment','task_state','exception','drag_summary'}:return
+                     'window_environment','task_state','exception'}:return
     safe = {key:value for key,value in fields.items()
-            if key in {'count','duration_ms','max_dispatch_ms','events','kind','state','phase','role',
-                       'qt_dispatches','native_events','hit_tests','nc_calculations','position_changes'}
+            if key in {'count','duration_ms','events','kind','state','phase','role'}
             and (isinstance(value,(int,float,bool)) or
                  (isinstance(value,str) and re.fullmatch(r'[A-Za-z_]{1,32}',value)))}
     with _context_lock:

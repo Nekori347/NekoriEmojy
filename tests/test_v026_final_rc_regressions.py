@@ -97,7 +97,7 @@ def test_rebind_resets_animated_until_new_file_is_probed(case, monkeypatch, was_
     quick._perform_search()
     assert quick._all_card_widgets[0]._animated is was_animated
     old.unlink()
-    storage.index.refresh_status()
+    storage.availability.refresh()
     gallery.refresh_content(invalidate=True)
     quick.show()
     monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *_: (str(new), ''))

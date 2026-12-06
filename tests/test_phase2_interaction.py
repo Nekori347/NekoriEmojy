@@ -23,6 +23,15 @@ from fluent_ui import visual
 from fluent_ui.views.gallery_view import GalleryInterface
 
 
+def wait_until(check, timeout=5):
+    import time
+    deadline = time.monotonic() + timeout
+    while not check() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.005)
+    return check()
+
+
 def settle(app):
     for _ in range(5):
         app.processEvents()
@@ -60,11 +69,13 @@ def surface(tmp_path, monkeypatch):
     g.resize(1180, 760)
     g.show()
     g.set_node(parent)
+    assert wait_until(lambda: g._location_future is None and g.scroll_area.isEnabled())
     settle(app)
     yield SimpleNamespace(app=app, g=g, storage=storage, config=config, paths=paths,
                           parent=parent, child=child, other=other, clipboard=clipboard, tmp=tmp_path)
     # A real application quits these shared services via aboutToQuit. Tests
     # reuse QApplication, so shut them down before deleting their widgets.
+    g.stop_location_reads()
     g.imports.shutdown()
     g.ocr.close()
     g.filter_flyout.hide()

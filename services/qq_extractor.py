@@ -240,6 +240,11 @@ class QQExtractor:
 
     @staticmethod
     def get_nickname_cache_path():
+        if os.environ.get('NEKORI_APP_DATA'):
+            from services.app_paths import app_data_dir
+            directory = app_data_dir() / 'cache' / 'qq'
+            directory.mkdir(parents=True, exist_ok=True)
+            return str(directory / 'user_nicknames.json')
         appdata_path = os.getenv('LOCALAPPDATA')
         if not appdata_path:
             appdata_path = os.path.join(os.getenv('USERPROFILE', ''), 'AppData', 'LocalLow')

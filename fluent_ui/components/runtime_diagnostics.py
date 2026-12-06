@@ -1,32 +1,43 @@
 """Passive application evidence, using the existing T-07 storage and export."""
-import ctypes
-from ctypes import wintypes
 from importlib.metadata import version, PackageNotFoundError
 import platform
 import time
+import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QEvent, QTimer, QAbstractNativeEventFilter, Qt
+from PySide6.QtCore import QObject, QEvent, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 import PySide6
 from services import crash_evidence as evidence
 
 
+_WINDOW_PHASES = {
+    QEvent.Show: 'window_show',
+    QEvent.Hide: 'window_hide',
+    QEvent.WindowStateChange: 'window_state',
+}
+_WINDOW_EVENTS = frozenset(_WINDOW_PHASES) | {
+    QEvent.WinIdChange, QEvent.ScreenChangeInternal, QEvent.DevicePixelRatioChange,
+    QEvent.DynamicPropertyChange, QEvent.ThemeChange,
+}
+
+
 class DiagnosticApplication(QApplication):
-    def notify(self, receiver, event):
-        observer = getattr(self, 'runtime_diagnostics', None)
-        session = observer.session if observer else None
-        if session is not None and receiver is observer.session_window and event.type() in (
-                QEvent.Move, QEvent.Resize, QEvent.Paint):
-            start = time.perf_counter()
-            try:return super().notify(receiver, event)
-            finally:
-                elapsed = (time.perf_counter()-start)*1000
-                session['qt_dispatches'] += 1
-                if event.type()==QEvent.Move:session['qt_moves']+=1
-                if event.type()==QEvent.Resize:session['qt_resizes']+=1
-                session['max_dispatch_ms'] = max(session['max_dispatch_ms'], elapsed)
-        return super().notify(receiver, event)
+    def event(self, event):
+        if event.type() == QEvent.Quit:
+            switch_owner = getattr(self, "_library_switch_owner", None)
+            if switch_owner is not None:
+                switch_owner._quit_after_switch = True
+                event.ignore()
+                return True
+            current = getattr(self, 'send_target_service', None)
+            defer = current is not None and current.defer_quit()
+            for queue in tuple(getattr(self, '_active_import_queues', ())):
+                defer = queue.defer_quit() or defer
+            if defer:
+                event.ignore()
+                return True
+        return super().event(event)
 
 
 def environment():
@@ -42,27 +53,19 @@ def environment():
     except (OSError,UnicodeError):pass
     return dict(version=evidence._version(),build=build,python=platform.python_version(),
                 windows_release=platform.release(),windows_build=platform.version(),
-                pyside6=PySide6.__version__,qframelesswindow=frameless,
-                timing_scope='top-level Qt notify dispatch only; not Win32/DWM/pointer lag')
+                pyside6=PySide6.__version__,qframelesswindow=frameless)
 
 
-class RuntimeDiagnostics(QObject, QAbstractNativeEventFilter):
+class RuntimeDiagnostics(QObject):
     def __init__(self, app, window):
-        QObject.__init__(self, app)
-        QAbstractNativeEventFilter.__init__(self)
+        super().__init__(app)
         self.app, self.main = app, window
-        self.windows = {}
-        self.session = self.session_window = None
-        self.normal_saved = 0
-        self.last_abnormal = None
-        self.drag_totals = dict(sessions=0,unclassified_loops=0,max_dispatch_ms=0.0)
         self.environments = {}
-        self.pending_environment = set()
+        self.pending_environment = weakref.WeakSet()
         evidence.set_environment(environment())
         evidence.breadcrumb('startup')
         evidence.persist_context('startup')
         app.installEventFilter(self)
-        app.installNativeEventFilter(self)
         app.aboutToQuit.connect(self.shutdown)
         self.maintenance_timer = QTimer(self)
         self.maintenance_timer.setTimerType(Qt.PreciseTimer)
@@ -97,10 +100,6 @@ class RuntimeDiagnostics(QObject, QAbstractNativeEventFilter):
         return 'tool'
 
     def note_environment(self, window):
-        hwnd=int(window.internalWinId())
-        for old,owner in tuple(self.windows.items()):
-            if owner is window:self.windows.pop(old)
-        if hwnd:self.windows[hwnd]=window
         role=self.role(window)
         value=dict(material=window.property('nativeMaterial') or 'qt',
                    dpi=round(window.logicalDpiX(),2),scale=round(window.devicePixelRatioF(),3),
@@ -113,79 +112,26 @@ class RuntimeDiagnostics(QObject, QAbstractNativeEventFilter):
 
     def eventFilter(self, watched, event):
         kind=event.type()
-        if kind not in (QEvent.Show,QEvent.Hide,QEvent.WindowStateChange,QEvent.WinIdChange,
-                        QEvent.ScreenChangeInternal,QEvent.DevicePixelRatioChange,
-                        QEvent.DynamicPropertyChange,QEvent.ThemeChange,QEvent.Close):return False
+        if kind not in _WINDOW_EVENTS:return False
         if not isinstance(watched,QWidget) or not watched.isWindow():return False
         # Exclude hover previews, tooltips and menus; these are not tools whose
         # lifecycle helps diagnose the host. Never capture their text.
         if watched is not self.main and self.role(watched)=='tool':return False
         if kind==QEvent.DynamicPropertyChange and bytes(event.propertyName())!=b'nativeMaterial':return False
-        if kind==QEvent.Close:
-            for hwnd,owner in tuple(self.windows.items()):
-                if owner is watched:self.windows.pop(hwnd)
-            return False
-        if kind in (QEvent.Show,QEvent.Hide,QEvent.WindowStateChange):
-            code={QEvent.Show:'window_show',QEvent.Hide:'window_hide',QEvent.WindowStateChange:'window_state'}[kind]
+        code=_WINDOW_PHASES.get(kind)
+        if code is not None:
             evidence.breadcrumb(code,role=self.role(watched),state=watched.windowState().value)
         if kind!=QEvent.Hide and watched not in self.pending_environment:
             self.pending_environment.add(watched)
+            reference=weakref.ref(watched)
             def sample():
-                self.pending_environment.discard(watched)
-                try:self.note_environment(watched)
+                window=reference()
+                if window is None:return
+                self.pending_environment.discard(window)
+                try:self.note_environment(window)
                 except RuntimeError:pass  # The tool may have been destroyed before delivery.
             QTimer.singleShot(0,self,sample)
         return False
-
-    def nativeEventFilter(self, event_type, message):
-        if bytes(event_type) not in (b'windows_generic_MSG',b'windows_dispatcher_MSG'):return False,0
-        msg=wintypes.MSG.from_address(int(message))
-        code=msg.message
-        if code not in (0x231,0x232,0x46,0x47,0x83,0x84):return False,0
-        window=self.windows.get(msg.hWnd)
-        if window is None:return False,0
-        self.native_message(window,code)
-        return False,0
-
-    def native_message(self, window, code):
-        # No disk I/O, environment inspection, JSON, coordinates or child
-        # traversal here. Top-level Qt Move/Resize events classify the loop.
-        if code==0x231:
-            if self.session is not None and self.session_window is window:return
-            self.session_window=window
-            self.session=dict(start=time.perf_counter(),native_events=0,
-                              qt_dispatches=0,max_dispatch_ms=0.0,hit_tests=0,
-                              nc_calculations=0,position_changes=0,qt_moves=0,qt_resizes=0)
-        elif self.session is not None and window is self.session_window:
-            self.session['native_events']+=1
-            if code==0x84:self.session['hit_tests']+=1
-            if code==0x83:self.session['nc_calculations']+=1
-            if code in (0x46,0x47):self.session['position_changes']+=1
-            if code==0x232:
-                session=self.session
-                session['duration_ms']=round((time.perf_counter()-session.pop('start'))*1000,3)
-                self.session=self.session_window=None
-                QTimer.singleShot(0,self,lambda:self.finish_session(session))
-
-    def finish_session(self, session):
-        # WM_MOVING is not exposed consistently by Qt's native filter. Use
-        # the move/size loop plus actual top-level Qt geometry events instead.
-        if not session['qt_moves'] or session['qt_resizes']:
-            self.drag_totals['unclassified_loops']+=1
-            evidence.set_environment(dict(drag_totals=dict(self.drag_totals)))
-            return
-        self.drag_totals['sessions']+=1
-        self.drag_totals['max_dispatch_ms']=max(self.drag_totals['max_dispatch_ms'],session['max_dispatch_ms'])
-        evidence.set_environment(dict(drag_totals=dict(self.drag_totals)))
-        now=time.monotonic()
-        abnormal=session['max_dispatch_ms']>=100
-        if (not abnormal and self.normal_saved<3) or (abnormal and (self.last_abnormal is None or now-self.last_abnormal>=3600)):
-            if not abnormal:self.normal_saved+=1
-            if abnormal:self.last_abnormal=now
-            evidence.breadcrumb('drag_summary',kind='move',duration_ms=session['duration_ms'],
-                max_dispatch_ms=round(session['max_dispatch_ms'],3),
-                **{key:session[key] for key in ('native_events','qt_dispatches','hit_tests','nc_calculations','position_changes')})
-            evidence.persist_context('window_move')
 
     def shutdown(self):
         self.heartbeat.stop()
@@ -193,7 +139,6 @@ class RuntimeDiagnostics(QObject, QAbstractNativeEventFilter):
         self.maintenance_timer.stop()
         evidence.breadcrumb('shutdown')
         evidence.persist_context('shutdown')
-        self.app.removeNativeEventFilter(self)
         self.app.removeEventFilter(self)
 
 
