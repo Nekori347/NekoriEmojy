@@ -207,10 +207,6 @@ After selecting a different library, you must save settings and restart the app 
 
 This also makes it easier to back up or move the library separately, or store it somewhere more suitable.
 
-<p align="center">
-  <img src="docs/media/external-library.png" alt="A separate sticker library directory and settings for reconnecting to it" width="80%">
-</p>
-
 ### Resource packages, sharing, and backups
 
 You can also export an organized library for safekeeping.

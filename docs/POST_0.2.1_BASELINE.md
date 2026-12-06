@@ -2,7 +2,7 @@
 
 2026-10-21：阶段一至三完成后进入 WP-A，开发阶段为 Unreleased，不修改 version.json。
 
-- 唯一工程 F:\[2]Ai\NekoriEmojy；Git 在 Source；初始分支 main，HEAD/本地 origin/main/实时远端 main 均 b6b07b5b20cb7c1fd4c2a60e3e046bf17f272cbf。工作区、暂存区均干净，无待混入改动。
+- 唯一工程 PROJECT_ROOT；Git 在 Source；初始分支 main，HEAD/本地 origin/main/实时远端 main 均 b6b07b5b20cb7c1fd4c2a60e3e046bf17f272cbf。工作区、暂存区均干净，无待混入改动。
 - 正式 v0.2.1 提交 b1788f85f9a125596645a8a2c7caae4b8a048ef1，为 main 祖先；二进制构建来源 6657e89。Release 418398591 已公开，2026-10-20 22:07:59 北京时间，非预发布。未重验发布流程、未重建/下载发行物。
 - main 比 Tag 多 PR #6 下载指引，只影响三语言 README / Release Notes 共六文件；基点选 main，避免丢失有效文档改动。nekori/framework 停在 6657e89。
 - 本地与实时远端分支没有适用的 post-0.2.1 分支；新建 dev/post-0.2.1。Git ls-remote 网络重置后，用已连接 GitHub API 只读确认远端 main/分支/Release；未 Push。

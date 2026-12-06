@@ -207,10 +207,6 @@ NekoriEmojy 的表情库不必和程序放在同一个文件夹中。
 
 这种方式也方便将表情库单独备份、迁移或存放在更适合的位置。
 
-<p align="center">
-  <img src="docs/media/external-library.png" alt="独立表情库目录与重新连接设置" width="80%">
-</p>
-
 ### 资源包、分享与备份
 
 整理好的表情库也可以导出保存。

@@ -12,7 +12,7 @@
 
 ## 存储和回收
 
-- 正常路径：%LOCALAPPDATA%/NekoriEmojy/diagnostics；NEKORI_APP_DATA覆盖时为其diagnostics子目录。固定Demo实际为F:/[2]Ai/NekoriEmojy/DevData/Demo/data/app/diagnostics。
+- 正常路径：%LOCALAPPDATA%/NekoriEmojy/diagnostics；NEKORI_APP_DATA覆盖时为其diagnostics子目录。固定Demo实际为PROJECT_ROOT/DevData/Demo/data/app/diagnostics。
 - Python：exceptions.log、exceptions.log.1、exceptions.log.2；各≤512KiB，单条≤16KiB。原生：最多两个fatal-YYYYMMDD-HHMMSS-PID.log，各≤512KiB，超额管道仍排空。共五份受管理日志≤2.5MiB，上下文和环境没有额外预算。
 - 最长14天按文件段mtime判断；启动、原日志轮转、运行期间每24小时维护一次。活跃Python段先关闭并轮转再回收过期段；当前原生写入段不删除。活跃段和未落盘内容不承诺14天全量留存；容量可以提前淘汰。
 - 仅处理三个确定Python文件名及严格原生文件名模式；未知文件、符号链接、其它目录内容、用户导出的ZIP不清理。清理PermissionError等不会阻断启动；不可删除或磁盘故障时无法保证成功回收，正常情况下硬预算有效。没有每分钟扫描或日志数据库。

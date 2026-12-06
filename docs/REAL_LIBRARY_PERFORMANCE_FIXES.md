@@ -109,6 +109,6 @@ G-16/导航展开 6、WP-F/T-06 21、G-17 操作后选择清理 1。覆盖同名
 `tools/perf_prepare_case.py` 只复原上述已验证私有快照并隔离实验文件。
 原有效证据保留，标签输出避免再覆盖对照文件。脚本只用于隔离实例，不进入正常运行。
 
-人工验收唯一入口：`F:\[2]Ai\NekoriEmojy\DevData\Demo\Start-Demo.cmd`。
+人工验收唯一入口：`PROJECT_ROOT\DevData\Demo\Start-Demo.cmd`。
 持续数据与混排顺序保留。#26/#27/#40/#46/#53/#54/#37 记录本轮结果，继续 Open、不勾最终
 验收。安全审计暂停；无依赖安装、Push、发布或正式版修改。

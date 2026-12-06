@@ -56,7 +56,7 @@
 +
 +## 当前开发位置（2026-10-21）
 +
-+唯一工程 `F:\[2]Ai\NekoriEmojy`，唯一 Git 工作树 `Source`。main 为 b6b07b5，发布 Tag v0.2.1 为 b1788f8；发布后开发使用 `dev/post-0.2.1`。
++唯一工程 `PROJECT_ROOT`，唯一 Git 工作树 `Source`。main 为 b6b07b5，发布 Tag v0.2.1 为 b1788f8；发布后开发使用 `dev/post-0.2.1`。
 +ProjectDocs 是本地状态/决策入口；Source/docs 是可版本化的技术/需求/发行文档；DevData 是报告与隔离验证数据。当前验证目录为 DevData/post-021-wpa，正式 Distribution 与用户数据保留。
 +
  

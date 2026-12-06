@@ -4,7 +4,7 @@
 
 ## 外部报告核查
 
-完整阅读D:/[4]Downl0ad/X1aZai/NekoriEmojy-Win10-拖动延迟-调查报告.md。外部为Win10 IoT Enterprise LTSC 21H2 / 19044.7807、正式安装版v0.2.1，BUILD_INFO指向6657e895526af233ae7d102070b73daf74aa7b49；本地为Win11。当前依赖PySide6 6.11.2 / qframelesswindow 0.8.2与报告相符。
+完整阅读PROJECT_ROOT-Win10-拖动延迟-调查报告.md。外部为Win10 IoT Enterprise LTSC 21H2 / 19044.7807、正式安装版v0.2.1，BUILD_INFO指向6657e895526af233ae7d102070b73daf74aa7b49；本地为Win11。当前依赖PySide6 6.11.2 / qframelesswindow 0.8.2与报告相符。
 
 同机、同窗口、同程序化负载切换Acrylic后的巨大差异，加上可恢复的材质截图对照，足以将Win10 Acrylic合成路径列为首要性能触发因素。接受为外部提供的实测证据；本轮没有原始脚本/数据文件，未独立复算数值，不要求对方重做高频移动实验。
 
