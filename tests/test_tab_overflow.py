@@ -205,6 +205,20 @@ def test_wheel_scrolls_visible_tabs_without_selecting_or_reloading(strip):
     assert strip.currentIndex() == 0 and changes.count() == 0
 
 
+def test_wheel_uses_native_scroll_role_even_when_style_supplies_an_icon(strip):
+    right = next(button for button in strip.findChildren(QToolButton)
+                 if button.isVisible() and button.isEnabled())
+    right.setArrowType(Qt.NoArrow)
+    assert right.isEnabled()
+    offset = strip.tabRect(0).x()
+    point = QPointF(215, 20)
+    event = QWheelEvent(point, QPointF(strip.mapToGlobal(point.toPoint())), QPoint(), QPoint(0, -120),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    QApplication.sendEvent(strip, event)
+    assert strip.tabRect(0).x() < offset
+    assert strip.currentIndex() == 0
+
+
 def test_existing_scroll_buttons_show_hover_press_and_real_disabled_state(strip):
     right = next(b for b in strip.findChildren(QToolButton) if b.arrowType() == Qt.RightArrow)
     left = next(b for b in strip.findChildren(QToolButton) if b.arrowType() == Qt.LeftArrow)

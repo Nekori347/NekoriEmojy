@@ -713,37 +713,40 @@ class StorageService:
     def set_image_keywords(self, filepath, keywords_str):
         self.index.set_search_fields(self._resource_id(filepath), tags=keywords_str)
 
-    def get_search_metadata(self):
-        revision=self.index.search_revision
-        cached=getattr(self,'_search_metadata_snapshot',None)
-        if cached is not None and cached[0]==revision:return cached[1]
-        texts = self.index.search_texts()
-        result={self.index.absolute_path(r): texts.get(r['id'],'') for r in self.index.resources()}
-        if self.index.search_revision==revision:self._search_metadata_snapshot=(revision,result)
-        return result
-
     def search_records(self, keyword, limit=None):
-        """Root resources in manual order, with the metadata needed by result cards."""
-        from services.search_text import normalize_search
-        keyword = normalize_search(keyword.strip())
-        texts = self.index.search_texts() if keyword else {}
+        """Filter the root once; preserve manual order within each match tier."""
+        from services.search_text import search_query
+        query = search_query(keyword)
+        projections = self.index.search_projections() if query.text else {}
         with self.index.connect() as db:
             rows = db.execute(
                 'SELECT r.id,r.relative_path,r.status,r.metadata_json FROM content c '
                 'JOIN resources r ON r.id=c.resource_id WHERE c.parent_id=? ORDER BY c.position', (ROOT,))
-            matches = (dict(row) for row in rows if not keyword or keyword in texts.get(row['id'], ''))
-            return list(islice(matches, limit))
+            if not query.text:
+                return [dict(row) for row in islice(rows, limit)]
+            tiers = ([], [], [])
+            for row in rows:
+                rank = query.rank(projections.get(row['id']))
+                if rank is not None and (limit is None or len(tiers[rank]) < limit):
+                    tiers[rank].append(dict(row))
+            return list(islice((entry for tier in tiers for entry in tier), limit))
 
     def search_images(self, keyword, category_name='全部表情'):
-        from services.search_text import normalize_search
         if category_name in (None, '全部表情', ROOT):
             return [self.index.absolute_path(row) for row in self.search_records(keyword)]
         images = self.get_images_by_category(category_name)
-        keyword = normalize_search(keyword.strip())
-        if not keyword:
+        if not keyword.strip():
             return images
-        texts = self.get_search_metadata()
-        return [p for p in images if keyword in texts.get(p, '')]
+        from services.search_text import search_query
+        query = search_query(keyword)
+        projections = self.index.search_projections()
+        allowed = set(images)
+        ranks = {}
+        for row in self.index.resources():
+            path = self.index.absolute_path(row)
+            if path in allowed and (rank := query.rank(projections.get(row['id']))) is not None:
+                ranks[path] = rank
+        return sorted((path for path in images if path in ranks), key=ranks.__getitem__)
 
     def _get_recent_limit(self):
         return int(self.config.get('recent_limit', 30))

@@ -776,7 +776,7 @@ class LibraryIndex:
             if ocr_text is not None:
                 db.execute("UPDATE resources SET ocr_text=? WHERE id=?", (ocr_text, resource_id))
 
-    def search_texts(self):
+    def search_projections(self):
         from services.search_text import search_projection
         revision=self.search_revision
         if self._search_snapshot is not None and self._search_snapshot[0]==revision:
@@ -791,10 +791,9 @@ class LibraryIndex:
             projections = {}
             for r in db.execute('SELECT id,display_name,filename,tags,ocr_text FROM resources'):
                 fields = (r['display_name'], r['filename'], r['tags'], r['ocr_text'], *names.get(r['id'], ()))
-                raw = ' '.join(fields)
                 cached=previous.get(r['id'])
-                if cached is None or cached[0]!=raw:
-                    cached=(raw,search_projection(*fields))
+                if cached is None or cached[0]!=fields:
+                    cached=(fields,search_projection(*fields))
                 projections[r['id']]=cached
                 result[r['id']]=cached[1]
             if self.search_revision == revision:

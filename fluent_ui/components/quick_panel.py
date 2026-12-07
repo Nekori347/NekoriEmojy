@@ -596,6 +596,8 @@ class QuickPanel(QWidget):
             user32.SetForegroundWindow(int(self.winId()))
             self.activateWindow()
             self.search_box.setFocus()
+        else:
+            browse_focus.raise_without_activation(self)
 
     def nativeEvent(self, kind, message):
         activation = browse_focus.mouse_activation(self, message)

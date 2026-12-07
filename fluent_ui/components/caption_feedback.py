@@ -251,7 +251,7 @@ class CaptionFeedback(QObject):
             layout.setAlignment(self.notification_button,Qt.AlignBottom)
         elif self.notification_button is not None:
             self.notification_button.hide()
-        self.caption_widgets=[] if title is None else [title]+[getattr(title,n) for n in ('minBtn','titleLabel','iconLabel','themeButton','notificationButton') if hasattr(title,n)]
+        self.caption_widgets=[] if title is None else [title]+[getattr(title,n) for n in ('pinButton','minBtn','titleLabel','iconLabel','themeButton','notificationButton') if hasattr(title,n)]
         for widget in self.caption_widgets:widget.installEventFilter(self)
 
     def refresh_theme(self):
@@ -377,7 +377,8 @@ class CaptionFeedback(QObject):
             for name in ('iconLabel','themeButton','notificationButton','titleLabel'):
                 widget=getattr(title,name,None)
                 if widget is not None and not widget.isHidden():left=max(left,widget.mapTo(self.window,QPoint(widget.width(),0)).x()+12)
-            right=min(right,title.minBtn.mapTo(self.window,QPoint()).x()-12)
+            boundary = getattr(title, 'pinButton', title.minBtn)
+            right=min(right,boundary.mapTo(self.window,QPoint()).x()-12)
         return min(left,max(8,right-1)),max(88,right)
 
 

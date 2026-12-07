@@ -749,7 +749,12 @@ class TabStrip(QTabBar):
         self.setExpanding(False)
         self.setDrawBase(False)
         self.setUsesScrollButtons(True)
-        self._scroll_buttons = tuple(self.findChildren(QToolButton, options=Qt.FindDirectChildrenOnly))
+        # Qt can give a style-provided icon to either native scroll button.
+        # That leaves its arrowType as NoArrow, so remember each native role
+        # before replacing the object name used for our shared styling.
+        self._scroll_backward = self.findChild(QToolButton, 'ScrollLeftButton', Qt.FindDirectChildrenOnly)
+        self._scroll_forward = self.findChild(QToolButton, 'ScrollRightButton', Qt.FindDirectChildrenOnly)
+        self._scroll_buttons = tuple(b for b in (self._scroll_backward, self._scroll_forward) if b)
         for button in self._scroll_buttons:
             button.setObjectName('NekoriTabScroll')
             button.installEventFilter(self)
@@ -819,11 +824,11 @@ class TabStrip(QTabBar):
         unit = 48 if not pixels.isNull() else 120
         self._wheel_remainder += delta / unit
         steps = int(abs(self._wheel_remainder))
-        direction = Qt.RightArrow if self._wheel_remainder > 0 else Qt.LeftArrow
-        self._wheel_remainder -= (1 if self._wheel_remainder > 0 else -1) * steps
-        button = next((child for child in self.findChildren(QToolButton, options=Qt.FindDirectChildrenOnly)
-                       if child.arrowType() == direction and child.isVisible()), None)
-        if button is None or not button.isEnabled():
+        towards_right = self._wheel_remainder > 0
+        self._wheel_remainder -= (1 if towards_right else -1) * steps
+        forward = towards_right != self.isRightToLeft()
+        button = self._scroll_forward if forward else self._scroll_backward
+        if button is None or not button.isVisible() or not button.isEnabled():
             self._wheel_remainder = 0.0
             event.accept()
             return

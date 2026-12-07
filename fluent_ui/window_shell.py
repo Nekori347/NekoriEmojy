@@ -56,7 +56,7 @@ def apply_shell_theme(window):
     if window.styleSheet()!=sheet:window.setStyleSheet(sheet)
     window.setAutoFillBackground(False)
     window.titleBar.titleLabel.setStyleSheet(f"color:{c['text']};background:transparent;padding:0 5px;")
-    for button in (window.titleBar.minBtn, window.titleBar.maxBtn, window.titleBar.closeBtn):
+    for button in window.titleBar.caption_buttons():
         button.setNormalColor(QColor(c['muted']))
         button.setHoverColor(QColor(c['text']))
         button.setPressedColor(QColor(c['text']))
@@ -73,8 +73,23 @@ class CaptionButton(TitleBarButton):
     def __init__(self,kind,parent):
         super().__init__(parent);self.kind=kind;self._maximized=False
         self.setFixedSize(28,24)
-        bind_text(self,{'minimize':'最小化','maximize':'最大化','close':'关闭'}[kind],'setToolTip')
-        self.setAccessibleName(self.toolTip())
+        if kind == 'pin':
+            self._pinned = None
+            self.setPinned(False)
+        else:
+            bind_text(self,{'minimize':'最小化','maximize':'最大化','close':'关闭'}[kind],'setToolTip')
+            self.setAccessibleName(self.toolTip())
+
+    def setPinned(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._pinned:
+            return
+        self._pinned = enabled
+        self.setProperty('pinned', enabled)
+        source = '已置顶，点击取消置顶' if enabled else '未置顶，点击设为置顶'
+        bind_text(self, source, 'setToolTip')
+        bind_text(self, source, 'setAccessibleName')
+        self.update()
 
     def setMaxState(self,maximized):
         self._maximized=bool(maximized);self.update()
@@ -95,6 +110,29 @@ class CaptionButton(TitleBarButton):
         r=self.icon_rect()
         if self.kind in ('minimize','close'):
             (Icon.REMOVE if self.kind=='minimize' else Icon.CLOSE).render(p,r,fill=foreground)
+        elif self.kind == 'pin':
+            color = QColor(visual.accent()) if self._pinned else foreground
+            surface = QColor(visual.colors()['window_base'])
+            outline = foreground if self._pinned and abs(color.lightnessF()-surface.lightnessF()) < .45 else color
+            p.translate(r.center())
+            if not self._pinned:
+                p.rotate(-35)
+            p.setPen(QPen(outline, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(color if self._pinned else Qt.NoBrush)
+            shape = QPainterPath()
+            shape.moveTo(-3.4, -5)
+            shape.lineTo(3.4, -5)
+            shape.lineTo(2.3, -3.1)
+            shape.lineTo(2.3, -.6)
+            shape.lineTo(3.9, 1.3)
+            shape.lineTo(3.9, 2.1)
+            shape.lineTo(-3.9, 2.1)
+            shape.lineTo(-3.9, 1.3)
+            shape.lineTo(-2.3, -.6)
+            shape.lineTo(-2.3, -3.1)
+            shape.closeSubpath()
+            p.drawPath(shape)
+            p.drawLine(QPoint(0, 2), QPoint(0, 6))
         else:
             p.setPen(QPen(foreground,1.3,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin));p.setBrush(Qt.NoBrush)
             if self._maximized:
@@ -132,8 +170,19 @@ class NekoriTitleBar(StandardTitleBar):
         self.titleLabel.setFont(visual.font('body' if any(ord(ch)>127 for ch in title) else 'brand'))
         super().setTitle(title)
 
+    def caption_buttons(self):
+        buttons = (self.minBtn, self.maxBtn, self.closeBtn)
+        return (self.pinButton, *buttons) if hasattr(self, 'pinButton') else buttons
+
+    def add_pin_button(self, callback):
+        self.pinButton = CaptionButton('pin', self)
+        self.pinButton.setObjectName('MainWindowTopmost')
+        self.hBoxLayout.insertWidget(self.hBoxLayout.indexOf(self.minBtn), self.pinButton)
+        self.hBoxLayout.setAlignment(self.pinButton, Qt.AlignBottom)
+        self.pinButton.clicked.connect(callback)
+
     def canDrag(self, pos):
-        for name in ('settingsButton', 'themeButton', 'notificationButton'):
+        for name in ('settingsButton', 'themeButton', 'notificationButton', 'pinButton'):
             button = getattr(self, name, None)
             if button is not None and button.isVisible() and button.geometry().contains(pos):
                 return False
