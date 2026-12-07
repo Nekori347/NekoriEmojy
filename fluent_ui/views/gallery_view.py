@@ -1421,15 +1421,16 @@ class GalleryInterface(QWidget):
             self.refresh_content_incremental(reason='ocr',paths=paths,parents=set())
 
     def _collect_entries(self):
-        from services.search_text import normalize_search
+        from services.search_text import search_query
         content_node = self.content_scope_node()
-        keyword = normalize_search(self.search_keyword.strip())
+        query = search_query(self.search_keyword)
+        keyword = query.text
         self._display_mode = 'search' if keyword else ('resources' if content_node == ROOT else 'mixed')
-        texts = self.storage.index.search_texts() if keyword else {}
+        projections = self.storage.index.search_projections() if keyword else {}
         categories = self.storage.get_image_to_categories_map() if self.filter_state.unclassified else {}
         def matches(entry):
             tags = set(self.storage.parse_tags(entry['tags']))
-            return (not keyword or keyword in texts.get(entry['id'], '')) and self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
+            return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
         # HERE/ALL describe keyword search, including when the recent lens
         # is open. An empty search retains the existing recent-only view.
         if getattr(self, '_recent_view', False) and not keyword:
@@ -1462,9 +1463,14 @@ class GalleryInterface(QWidget):
         # walk, which opened a database connection for every result row.
         node_paths = {row['id']: row['path'] for row in self.storage.node_choice_rows()}
         result = []
+        ranks = {}
         for original in self.entry_model.entries_of(ROOT):
             if original['kind'] != 'resource' or not matches(original):
                 continue
+            rank = query.rank(projections.get(original['id']))
+            if rank is None:
+                continue
+            ranks[original['id']] = rank
             parents = memberships.get(original['id'], [])
             if search_node != ROOT and not parents:
                 continue
@@ -1472,7 +1478,7 @@ class GalleryInterface(QWidget):
             names = [node_paths[p] for p in parents if p in node_paths]
             source_label = ' · '.join(names) if names else t('全部表情')
             result.append(dict(original, _parent=parent, _depth=0, _source_label=source_label, _unclassified_source=not parents))
-        return self._apply_content_sort(result)
+        return sorted(self._apply_content_sort(result), key=lambda entry: ranks[entry['id']])
 
     def _apply_content_sort(self, entries):
         """Apply the temporary display sort to what is rendered.

@@ -183,9 +183,9 @@ def test_category_menu_is_lazy_searches_paths_and_selects_parent(surface):
 
 def test_search_projection_reuses_snapshot_and_edit_invalidates(context,tmp_path):
     storage,_,_=context;path=save(storage,tmp_path,'one.png','red');rid=storage.index.resource(path)['id']
-    first=storage.index.search_texts();assert storage.index.search_texts() is first
+    first=storage.index.search_projections();assert storage.index.search_projections() is first
     storage.index.edit_ocr_text(rid,'放棄')
-    assert storage.index.search_texts() is not first
+    assert storage.index.search_projections() is not first
     assert path in storage.search_images('放弃')
 
     assert not storage.search_records('brandnewkeyword')

@@ -285,6 +285,8 @@ class MainWindow(NekoriWindow):
         from services.i18n import i18n_engine
         i18n_engine.language_changed.connect(self._sync_theme_button)
         self._sync_theme_button()
+        self.titleBar.add_pin_button(self._toggle_main_topmost)
+        self.titleBar.pinButton.setPinned(self.config.get('always_on_top', True))
         self.accent_line.reposition()
         
         self.gallery_interface = GalleryInterface(self.storage, self.clipboard, self.config, self,
@@ -377,6 +379,8 @@ class MainWindow(NekoriWindow):
             self.activateWindow()
             self.raise_()
         self._reapply_window_flags_after_show()
+        if browsing:
+            browse_focus.raise_without_activation(self)
 
     def show_about(self):
         self.setting_interface._select_page(4)
@@ -523,6 +527,8 @@ class MainWindow(NekoriWindow):
         """
         if getattr(self, "_library_switching", False):return
         if self.quick_panel.isVisible():
+            if getattr(self.quick_panel, '_mouse_browsing', False):
+                browse_focus.raise_without_activation(self.quick_panel)
             return
         self.quick_panel.show_at_cursor()
 
@@ -640,6 +646,7 @@ class MainWindow(NekoriWindow):
     def _restore_owned_from_tray(self):
         from shiboken6 import isValid
         from PySide6.QtWidgets import QApplication
+        browsing = getattr(self, '_mouse_browsing', False)
         records=getattr(self,'_tray_hidden_windows',[]);self._tray_hidden_windows=[]
         for _,window,geometry,state,native_modal in records:
             if not isValid(window):continue
@@ -648,7 +655,16 @@ class MainWindow(NekoriWindow):
             if native_modal:
                 import win32gui,win32con
                 win32gui.ShowWindow(int(window.winId()),win32con.SW_SHOWNOACTIVATE)
+            elif browsing:
+                previous = window.testAttribute(Qt.WA_ShowWithoutActivating)
+                window.setAttribute(Qt.WA_ShowWithoutActivating, True)
+                try:
+                    window.show()
+                finally:
+                    window.setAttribute(Qt.WA_ShowWithoutActivating, previous)
             else:window.show()
+        if browsing:
+            return  # Restoring an owned window is not a request to take external focus.
         modal=QApplication.activeModalWidget()
         if modal is not None and self._owned_window_depth(modal):
             modal.raise_();modal.activateWindow()
@@ -743,6 +759,29 @@ class MainWindow(NekoriWindow):
         button.setToolTip(t('当前：{current}；点击切换到：{next}').format(current=labels[mode], next=labels[next_mode]))
         button.setAccessibleName(button.toolTip())
 
+    def set_main_topmost(self, enabled):
+        """Single commit path for the caption and settings controls."""
+        old = bool(self.config.get('always_on_top', True))
+        enabled = bool(enabled)
+        try:
+            self.config.update({'always_on_top': enabled})
+        except (RuntimeError, OSError) as error:
+            self.config.config['always_on_top'] = old
+            self.setting_interface.sync_external_preference('always_on_top', old)
+            self.setting_interface.show_error(t('保存失败'), str(error))
+            return False
+        self.on_settings_changed('always_on_top')
+        return True
+
+    def _sync_main_topmost(self):
+        value = bool(self.config.get('always_on_top', True))
+        self.titleBar.pinButton.setPinned(value)
+        self.setting_interface.sync_external_preference('always_on_top', value)
+        self.apply_window_flags()
+
+    def _toggle_main_topmost(self):
+        self.set_main_topmost(not self.config.get('always_on_top', True))
+
     def _cycle_theme_mode(self):
         modes = ('system', 'light', 'dark')
         current = self.config.get('appearance_mode', 'system')
@@ -807,7 +846,7 @@ class MainWindow(NekoriWindow):
             self.gallery_interface.sidebar.apply_presentation()
             return
         if changed_key == "always_on_top":
-            self.apply_window_flags()
+            self._sync_main_topmost()
 
         elif changed_key == "preview_position":
             self.gallery_interface.apply_preview_position()
@@ -865,8 +904,8 @@ class MainWindow(NekoriWindow):
             if changed_key == "preview_delay":
                 self.quick_panel.preview_controller.set_delay(self.config.get(changed_key, 500))
             self.quick_panel.update_theme()
-            if changed_key in ("", "always_on_top"):
-                self.apply_window_flags()
+            if changed_key == "":
+                self._sync_main_topmost()
 
     def _init_paste_shortcut(self):
         """全局 Ctrl+V 拦截"""

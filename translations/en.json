@@ -2024,5 +2024,7 @@
   "分类图标补全失败": "Could not fill in category icons",
   "应用设置失败：{key}": "Could not apply setting: {key}",
   "NekoriEmojy 正在启动，完成后会显示主窗口。": "NekoriEmojy is starting. The main window will appear when it is ready.",
-  "无法唤醒已运行的 NekoriEmojy。请等待启动完成；若仍无响应，请退出原实例后重试。": "Could not activate NekoriEmojy. Wait for it to finish starting. If it remains unresponsive, exit the existing instance and try again."
+  "无法唤醒已运行的 NekoriEmojy。请等待启动完成；若仍无响应，请退出原实例后重试。": "Could not activate NekoriEmojy. Wait for it to finish starting. If it remains unresponsive, exit the existing instance and try again.",
+  "已置顶，点击取消置顶": "Pinned: click to turn off always on top",
+  "未置顶，点击设为置顶": "Not pinned: click to stay on top"
 }

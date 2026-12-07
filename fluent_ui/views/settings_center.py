@@ -251,8 +251,11 @@ class SettingsCenter(QWidget):
             ("在任务栏显示应用图标", "关闭后不再占用任务栏入口，仍驻留托盘；下次显示主窗口或重启后生效。",
              "show_taskbar_icon", True),
         ):
-            section.add_row(self._track(
-                SwitchRow(title, hint, key, self.config.get(key, default), self), key, default))
+            row = SwitchRow(title, hint, key, self.config.get(key, default), self)
+            owner = getattr(self.window(), 'owner', None)
+            immediate = (lambda r=row: owner.set_main_topmost(r.value())) if (
+                key == 'always_on_top' and hasattr(owner, 'set_main_topmost')) else None
+            section.add_row(self._track(row, key, default, immediate))
 
     def _page_tray(self):
         section = self._section("TRAY")

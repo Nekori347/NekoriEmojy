@@ -15,6 +15,19 @@ _user.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
 _user.GetWindowLongW.restype = wintypes.LONG
 _user.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
 _user.SetWindowLongW.restype = wintypes.LONG
+_user.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT)
+_user.SetWindowPos.restype = wintypes.BOOL
+
+
+def raise_without_activation(window):
+    """Bring this HWND to the top of its current band without refocusing."""
+    if QApplication.platformName() != "windows" or not window.isVisible():
+        return False
+    # HWND_TOP preserves both the current topmost band and keyboard focus.
+    # NOOWNERZORDER ensures an auxiliary window cannot reorder its owner.
+    flags = 0x0010 | 0x0002 | 0x0001 | 0x0200
+    return bool(_user.SetWindowPos(int(window.winId()), None, 0, 0, 0, 0, flags))
 
 
 def set_browsing(window, enabled):
@@ -68,4 +81,5 @@ def mouse_activation(window, message):
     if target is not None and target.window() is window and editing_widget(target, window):
         set_browsing(window, False)
         return True, 1  # MA_ACTIVATE: process this same click normally.
+    raise_without_activation(window)
     return True, 3  # MA_NOACTIVATE (not MA_NOACTIVATEANDEAT).

@@ -5,7 +5,7 @@ import pytest
 from services.library_index import LibraryIndex
 from services.ocr_data import source_stamp, OCR_VERSION
 from services.ocr_layout import normalize_blocks
-from services.search_text import normalize_search, search_projection
+from services.search_text import search_query, search_projection
 
 
 @pytest.fixture
@@ -21,10 +21,9 @@ def test_search_equivalence_preserves_original_and_short_words(resource):
     index,rid=resource
     index.edit_ocr_text(rid,'不要輕易放棄你的夢\n一')
     assert index.ocr_info(rid)['text']=='不要輕易放棄你的夢\n一'
-    assert normalize_search('放弃') in index.search_texts()[rid]
-    assert normalize_search('放棄') in index.search_texts()[rid]
-    assert '一' in index.search_texts()[rid]
-    assert 'Foo.GIF'.casefold() in search_projection('Foo.GIF')
+    projection = index.search_projections()[rid]
+    assert all(search_query(word).rank(projection) == 0 for word in ('放弃', '放棄', '一'))
+    assert search_query('foo.gif').rank(search_projection('Foo.GIF')) == 0
 
 
 def test_columns_and_separate_horizontal_characters():
