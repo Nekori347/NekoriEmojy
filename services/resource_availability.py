@@ -65,11 +65,15 @@ class ResourceAvailability(QObject):
             self._thread.join()
 
     def exists(self, value, *, revalidate=False):
+        return self.available_resource_id(value, revalidate=revalidate) is not None
+
+    def available_resource_id(self, value, *, revalidate=False):
+        """Return the identity of the resource checked at this action boundary."""
         record = self.index.resource(value)
         if record is None:
-            return False
+            return None
         if not revalidate:
-            return record['status'] == 'normal'
+            return record['id'] if record['status'] == 'normal' else None
         path = self.index.absolute_path(record)
         status = 'normal' if resource_file_present(path) else 'missing'
         if status != record['status']:
@@ -77,9 +81,13 @@ class ResourceAvailability(QObject):
                 applied = db.execute('UPDATE resources SET status=? WHERE id=? AND relative_path=? AND status=?',
                                      (status, record['id'], record['relative_path'], record['status'])).rowcount
             if not applied:
-                return self.exists(value)
+                current = self.index.resource_by_id(record['id'])
+                if (current and current['relative_path'] == record['relative_path']
+                        and current['status'] == 'normal'):
+                    return current['id']
+                return None
             self.changed.emit(path, status)
-        return status == 'normal'
+        return record['id'] if status == 'normal' else None
 
     def refresh(self):
         changes = []

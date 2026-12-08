@@ -15,7 +15,7 @@ from fluent_ui.components.controls import TextEdit
 from fluent_ui.components.controls import PrimaryPushButton, PushButton
 
 from services.i18n import t
-from services.update_service import Cancelled, RELEASES_URL, UpdateService, current_version
+from services.update_service import Cancelled, RELEASES_URL, UpdateService, UpdateFailure, current_version
 from services.update_protocol import MANIFEST
 from fluent_ui.visual import colors
 
@@ -23,9 +23,11 @@ from fluent_ui.visual import colors
 class UpdateWorker(QThread):
     progress = Signal(int)
 
-    def __init__(self, operation, parent):
+    def __init__(self, operation, parent, *, kind="discover"):
         super().__init__(parent)
         self.operation = operation
+        self.failure_kind = kind
+        self.failure_release = None
         self.result = None
         self.error = None
         self.cancelled = False
@@ -35,6 +37,10 @@ class UpdateWorker(QThread):
             self.result = self.operation(self.progress.emit)
         except Cancelled:
             self.cancelled = True
+        except UpdateFailure as exc:
+            self.error = str(exc)
+            self.failure_kind = exc.kind
+            self.failure_release = exc.release
         except Exception as exc:
             self.error = str(exc)
 
@@ -153,14 +159,14 @@ class UpdateDialog(dialogs.NekoriDialog):
         else:
             self.check()
 
-    def _run(self, operation, finished, cancellable=False):
+    def _run(self, operation, finished, cancellable=False, *, kind="discover"):
         if self.worker is not None:
             return
         self.service.cancel.clear()
         self.check_button.setEnabled(False)
         self.action_button.setEnabled(False)
         self.cancel_button.setVisible(cancellable or self.installing)
-        self.worker = UpdateWorker(operation, self)
+        self.worker = UpdateWorker(operation, self, kind=kind)
         self.worker.progress.connect(self.progress.setValue)
 
         def complete():
@@ -173,22 +179,24 @@ class UpdateDialog(dialogs.NekoriDialog):
                 self.status.setText(t("下载已取消"))
                 self.action_button.setEnabled(self.release is not None)
             elif worker.error:
-                self._error(worker.error)
+                if worker.failure_release:
+                    self._checked(worker.failure_release)
+                self._error(worker.error, worker.failure_kind)
             else:
                 finished(worker.result)
             worker.deleteLater()
         self.worker.finished.connect(complete)
         self.worker.start()
 
-    def _error(self, error):
+    def _error(self, error, kind='discover'):
         if self._checking:
-            self._checking=False;self.release=None;self.check_state_changed.emit('error')
+            self._checking=False;self.check_state_changed.emit('error')
         if self.installing and getattr(self.service, 'attempt', None):
             self._cancel_handoff(error)
             return
-        self._restore_error(error)
+        self._restore_error(error, kind=kind)
 
-    def _restore_error(self, error, cancelled=False):
+    def _restore_error(self, error, cancelled=False, *, kind='install'):
         self._handoff_timer.stop()
         self._phase = ''
         self._allow_update_close = False
@@ -199,10 +207,19 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.cancel_button.setEnabled(True)
         self.cancel_button.setText(t('取消下载'))
         self._set_modality(Qt.NonModal)
-        self.status.setText(t('更新已取消，已下载的更新包将保留。') if cancelled else t("更新失败，请重试或打开发布页"))
+        messages = {
+            'discover': '检查更新失败，可以重试。',
+            'asset': '新版已发布，暂无法下载更新包。',
+            'download': '下载更新失败，可以重新下载。',
+            'verify': '更新包校验失败，请重新下载。',
+            'install': '安装更新失败，可以重试。',
+        }
+        self.status.setText(t('更新已取消，已下载的更新包将保留。') if cancelled else t(messages.get(kind, messages['install'])))
         self.notes.setPlainText(error)
-        self.notes.show();self.page_button.show();self._fit_content()
-        self.action_button.setEnabled(self.release is not None or self.prepared is not None)
+        self.notes.setVisible(bool(error))
+        self.page_button.setVisible(kind == 'asset' and not cancelled)
+        self._fit_content()
+        self.action_button.setEnabled(self.prepared is not None or bool(self.release and not self.release.get('asset_unavailable')))
 
     def check(self):
         if self.worker is not None or self._checking or self.prepared or self.installing:
@@ -211,7 +228,6 @@ class UpdateDialog(dialogs.NekoriDialog):
             self.status.setText(t('当前为开发版，暂未提供公开更新。'));self.notes.clear()
             self.release_changed.emit(None)
             return
-        self.release = None
         self._checking=True;self.check_state_changed.emit('checking')
         self.status.setText(t("正在检查更新…"))
         if self._center is None:
@@ -230,7 +246,9 @@ class UpdateDialog(dialogs.NekoriDialog):
                     self._checking = False
                     self._restore_error('', cancelled=True)
                 else:
-                    self._error(error)
+                    if release:
+                        self._checked(release)
+                    self._error(error, self._center.last_check_kind)
             return
         if self._checking or self.isVisible():
             self.check_button.setEnabled(True)
@@ -255,7 +273,10 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.notes.setMarkdown(release.get('notes',''));self.notes.setVisible(bool(release.get('notes')))
         self.action_button.setText(t("下载更新"))
         self.action_button.setEnabled(True)
-        if release.get('manual_only') or not (self.service.root / MANIFEST).is_file():
+        if release.get('asset_unavailable'):
+            self.status.setText(t('新版已发布，暂无法下载更新包。'))
+            self.action_button.setEnabled(False)
+        elif release.get('manual_only') or not (self.service.root / MANIFEST).is_file():
             self.action_button.setText(t('获取更新'))
         self.check_button.show();self.page_button.show();self._fit_content()
 
@@ -302,13 +323,15 @@ class UpdateDialog(dialogs.NekoriDialog):
             self.cancel_button.setText(t('取消更新'))
             self.cancel_button.show()
             self._begin_drain('tasks')
+        elif self.release and self.release.get('asset_unavailable'):
+            return
         elif self.release and (self.release.get('manual_only') or not (self.service.root / MANIFEST).is_file()):
             QDesktopServices.openUrl(QUrl(self.service.releases_url))
         elif self.release:
             self.progress.setValue(0)
             self.progress.show()
             self.status.setText(t("正在下载并校验更新…"))
-            self._run(lambda progress: self.service.download(self.release, progress), self._prepared, True)
+            self._run(lambda progress: self.service.download(self.release, progress), self._prepared, True, kind="download")
 
     def _open_link(self, url):
         if not url.isValid() or url.scheme().lower() != 'https' or not url.host() or url.userInfo():
@@ -408,7 +431,7 @@ class UpdateDialog(dialogs.NekoriDialog):
             self._phase = 'launching'
             self._set_modality(Qt.ApplicationModal)
             self.status.setText(t('正在准备重启更新…'))
-            self._run(lambda progress: self.service.launch_installer(), self._quit)
+            self._run(lambda progress: self.service.launch_installer(), self._quit, kind="install")
         elif self._phase == 'cancelling':
             if self.worker is not None:
                 return

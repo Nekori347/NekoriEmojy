@@ -8,6 +8,7 @@ from services.i18n import t, bind_text, translated
 import json
 import os
 from bisect import bisect_right
+from time import time_ns
 
 from PySide6.QtWidgets import (
     QWidget, QGridLayout, QApplication, QHBoxLayout, QVBoxLayout, QLabel,
@@ -833,12 +834,18 @@ class GalleryInterface(QWidget):
     send_finished = Signal(object)
     representative_changed = Signal(str)
     location_read = Signal(object, object)
+    frequent_read = Signal(object, object)
 
     def __init__(self, storage_service, clipboard_service, config_service, parent=None, *, send_target_service=None, defer_background=False):
         super().__init__(parent=parent)
         from concurrent.futures import ThreadPoolExecutor
         self._location_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Gallery read')
         self._location_future = None
+        self._resource_lens = None
+        self._frequent_entries = None
+        self._frequent_future = None
+        self._frequent_again = False
+        self.frequent_read.connect(self._apply_frequent_read, Qt.QueuedConnection)
         self.location_read.connect(self._apply_location_read, Qt.QueuedConnection)
         QApplication.instance().aboutToQuit.connect(self.stop_location_reads)
         self._defer_background = defer_background
@@ -961,6 +968,7 @@ class GalleryInterface(QWidget):
         self.storage.availability.scan_failed.connect(self._availability_scan_failed)
         QApplication.instance().aboutToQuit.connect(self.storage.availability.stop)
         self.storage.recent_changed.connect(self._recent_changed)
+        self.storage.usage_changed.connect(self._usage_changed)
         from services.ocr_service import ocr_service
         self.ocr=ocr_service(self.storage,start=not self._defer_background)
         self._ocr_paths=set()
@@ -1365,8 +1373,8 @@ class GalleryInterface(QWidget):
         really do need a rebuild after an external change.
         """
         self.renderer.loader.animation_backfill.yield_to_foreground()
-        if getattr(self, '_recent_view', False):
-            self.toggle_recent_view(False)
+        if self._resource_lens:
+            self._set_resource_lens(None)
         node_id = node_id or ALL_RESOURCES
         if node_id != ROOT and node_id not in self.sidebar.tree._node_records:
             node_id = ALL_RESOURCES
@@ -1405,6 +1413,7 @@ class GalleryInterface(QWidget):
         self._search_timer.start(280)
 
     def _execute_search(self):
+        self._request_frequent_read()
         self.refresh_content()
 
     def _ocr_text_changed(self,rid):
@@ -1431,10 +1440,11 @@ class GalleryInterface(QWidget):
         def matches(entry):
             tags = set(self.storage.parse_tags(entry['tags']))
             return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
-        # HERE/ALL describe keyword search, including when the recent lens
-        # is open. An empty search retains the existing recent-only view.
-        if getattr(self, '_recent_view', False) and not keyword:
-            self._display_mode = 'recent'
+        # HERE/ALL are keyword search scopes, even while a library view is open.
+        if self._resource_lens and not keyword:
+            self._display_mode = self._resource_lens
+            if self._resource_lens == 'frequent':
+                return [entry for entry in self._frequent_entries or () if matches(entry)]
             entries = {e['path']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
             return [dict(entries[path], _parent=ROOT, _depth=0) for path in self.storage.get_recent_images()
                     if path in entries and matches(entries[path])]
@@ -1511,38 +1521,107 @@ class GalleryInterface(QWidget):
         return (self.content_scope_node(), self.search_keyword.strip(), self.content_sort,
                 self.search_scope if self.search_keyword.strip() else None,
                 tuple(vars(self.filter_state).values()), tuple(sorted(self.active_tags)),
-                tuple(sorted(self._expanded_nodes)), getattr(self, '_recent_view', False))
+                tuple(sorted(self._expanded_nodes)), self._resource_lens)
+
+    @property
+    def _recent_view(self):
+        return self._resource_lens == 'recent'
 
     def toggle_recent_view(self, checked=None):
-        active = getattr(self, '_recent_view', False)
+        self._toggle_resource_lens('recent', checked)
+
+    def toggle_frequent_view(self, checked=None):
+        self._toggle_resource_lens('frequent', checked)
+
+    def _toggle_resource_lens(self, lens, checked):
+        active = self._resource_lens == lens
         enabled = not active if checked is None else bool(checked)
-        if enabled == active:return
-        if enabled:
+        if active != enabled:
+            self._set_resource_lens(lens if enabled else None)
+
+    def _set_resource_lens(self, lens):
+        if lens == self._resource_lens:
+            return
+        if self._resource_lens is None:
             self._save_view_state()
-            self._before_recent_controls = (self.search_keyword, self.filter_state, set(self.active_tags), self.content_sort)
-            self.search_keyword = ''; self.filter_state = FilterState(); self.active_tags.clear(); self.content_sort = 'manual'
+            self._before_resource_lens = (self.search_keyword, self.filter_state, set(self.active_tags), self.content_sort)
+        if lens is None:
+            self.search_keyword, self.filter_state, self.active_tags, self.content_sort = self._before_resource_lens
         else:
-            self.search_keyword, self.filter_state, self.active_tags, self.content_sort = self._before_recent_controls
+            self.search_keyword = ''
+            self.filter_state = FilterState()
+            self.active_tags.clear()
+            self.content_sort = 'manual'
         self.search_box.blockSignals(True); self.search_box.setText(self.search_keyword); self.search_box.blockSignals(False)
         self._search_timer.stop()
         self.finish_selection()
-        self._recent_view = enabled
-        self.btn_recent.setChecked(enabled)
+        self._resource_lens = lens
+        self.btn_recent.setChecked(lens == 'recent')
+        self.btn_frequent.setChecked(lens == 'frequent')
+        self._update_resource_sort_label()
+        if lens == 'frequent':
+            self._frequent_entries = None
+            self.entry_model.invalidate_projections(lens='frequent')
+            self._request_frequent_read()
         self.refresh_content()
 
     def _recent_changed(self):
-        self.entry_model.invalidate_projections(recent_only=True)
-        if getattr(self, '_recent_view', False) and not self.search_keyword.strip():
+        self.entry_model.invalidate_projections(lens='recent')
+        if self._recent_view and not self.search_keyword.strip():
             self.refresh_content(reason='recent')
 
+    def _usage_changed(self):
+        self.entry_model.invalidate_projections(lens='frequent')
+        self._request_frequent_read()
+
+    def _request_frequent_read(self):
+        if self._resource_lens != 'frequent' or self.search_keyword.strip() or self._location_executor is None:
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_frequent_read = True
+            return
+        if self._frequent_future is not None:
+            self._frequent_again = True
+            return
+        self._frequent_again = False
+        index = self.storage.index
+        future = self._location_executor.submit(lambda: index.frequent_records(30, time_ns()))
+        self._frequent_future = future
+        future.add_done_callback(lambda done: self.frequent_read.emit(index, done))
+
+    def _apply_frequent_read(self, index, future):
+        if self._frequent_future is not future:
+            return
+        self._frequent_future = None
+        if index is not self.storage.index or self._resource_lens != 'frequent':
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_frequent_read = True
+            return
+        if self._frequent_again:
+            self._request_frequent_read()
+            return
+        try:
+            rows = future.result()
+            self._frequent_entries = [dict(kind='resource', id=row['id'], position=position,
+                name=row['display_name'], path=index.absolute_path(row), status=row['status'],
+                tags=row['tags'], resource=row, _parent=ROOT, _depth=0) for position,row in enumerate(rows)]
+        except Exception as error:
+            self._frequent_entries = []
+            self.show_error(t('无法访问资源库'), str(error))
+        self.entry_model.invalidate_projections(lens='frequent')
+        if not self.search_keyword.strip():
+            self.refresh_content(reason='frequent')
+
     def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None, counts=None):
+        self._request_frequent_read()
         if self._view_signature_at_build != self._view_signature() or not self.storage.index.node(self.current_node):
             self.refresh_content(reason=reason, invalidate=True)
             return
         anchors = tuple(self.renderer.visible_anchors())
         old_scroll = self.scroll_area.verticalScrollBar().value()
         node_records=self.entry_model.sync(parents=parents, paths=paths, nodes=nodes, counts=counts)
-        plain = not getattr(self,'_recent_view',False) and not self.search_keyword.strip() and not self.filter_state.is_active() and not self.active_tags and self.content_sort == 'manual'
+        plain = not self._resource_lens and not self.search_keyword.strip() and not self.filter_state.is_active() and not self.active_tags and self.content_sort == 'manual'
         if plain:
             first = self.entry_model.patch_normal(self._entries, self.content_scope_node(), self._expanded_nodes)
         else:
@@ -1563,10 +1642,14 @@ class GalleryInterface(QWidget):
     def stop_location_reads(self):
         executor, self._location_executor = self._location_executor, None
         self._location_future = None
+        self._frequent_future = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
 
     def resume_library_reads(self):
+        if getattr(self, '_deferred_frequent_read', False):
+            self._deferred_frequent_read = False
+            self._request_frequent_read()
         if getattr(self,'_deferred_library_read',False):
             self._deferred_library_read=False
             QTimer.singleShot(0,self,self._load_location)
@@ -1575,7 +1658,7 @@ class GalleryInterface(QWidget):
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
-        if self.search_keyword.strip() or self.filter_state.is_active() or self.active_tags or getattr(self, '_recent_view', False):
+        if self.search_keyword.strip() or self.filter_state.is_active() or self.active_tags or self._resource_lens:
             self.refresh_content(location_anchor=location_anchor)
             return
         if self._location_executor is None:
@@ -1703,8 +1786,8 @@ class GalleryInterface(QWidget):
         signature = self._view_signature_at_build
         if signature is None:
             return
-        node, keyword, _, _, filters, tags, _, recent = signature
-        if not keyword and not any(filters) and not tags and not recent:
+        node, keyword, _, _, filters, tags, _, lens = signature
+        if not keyword and not any(filters) and not tags and not lens:
             anchor = self._current_anchor()
             if anchor:
                 self._location_anchors[node] = anchor
@@ -1714,6 +1797,7 @@ class GalleryInterface(QWidget):
 
     def on_images_changed(self):
         self.renderer.loader.revisions.clear()
+        self._request_frequent_read()
         self.refresh_content(invalidate=True)
 
     def refresh_gallery(self):
@@ -1726,16 +1810,18 @@ class GalleryInterface(QWidget):
         if self._entries:
             self.empty_state.hide()
             return
-        if getattr(self,'_recent_view',False):
-            text = t('暂无最近使用的表情')
-        elif self._display_mode == "search":
+        if self._display_mode == "search":
             text = t("没有匹配的表情")
+        elif self._recent_view:
+            text = t('暂无最近使用的表情')
+        elif self._resource_lens == 'frequent':
+            text = t('正在读取常用表情…' if self._frequent_entries is None else '暂无常用表情')
         elif self.current_node == ALL_RESOURCES:
             text = t("表情库还是空的\n把表情、文件夹或截图拖进来，或按 Ctrl+V 粘贴")
         else:
             text = t("该分类还没有内容\n把表情拖到左侧分类或此区域即可加入")
         self.placeholder.setText(text)
-        self.empty_import_button.setVisible(self.current_node==ALL_RESOURCES and self._display_mode!='search' and not getattr(self,'_recent_view',False))
+        self.empty_import_button.setVisible(self.current_node==ALL_RESOURCES and self._display_mode!='search' and not self._resource_lens)
         self.empty_state.show()
         self.empty_state.raise_()
 
@@ -1761,15 +1847,17 @@ class GalleryInterface(QWidget):
             return_node = None
         if not return_node:
             self.return_child_hint = None
-        self.location_rail.set_path(path, return_node)
-        location_entries = self.entry_model.entries_of(self.current_node)
-        resources = (prepared[0] if prepared else self.storage.subtree_resource_counts()).get(self.current_node,0)
-        children = 0 if self.current_node == ROOT else sum(e['kind'] == 'node' for e in location_entries)
-        self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
-                                   t('{value_0} 个子分类').format(value_0=children))
-        if getattr(self,'_recent_view',False):
-            self.location_rail.set_path([dict(id=self.current_node,name=t('最近使用'))],None)
+        if self._resource_lens:
+            lens_label = t('最近使用' if self._recent_view else '常用表情')
+            self.location_rail.set_path([dict(id=self.current_node,name=lens_label)],None)
             self.location_rail.set_counts(t('表情 {count} 张').format(count=len(self._entries)))
+        else:
+            self.location_rail.set_path(path, return_node)
+            location_entries = self.entry_model.entries_of(self.current_node)
+            resources = (prepared[0] if prepared else self.storage.subtree_resource_counts()).get(self.current_node,0)
+            children = 0 if self.current_node == ROOT else sum(e['kind'] == 'node' for e in location_entries)
+            self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
+                                       t('{value_0} 个子分类').format(value_0=children))
         for field, label in (('no_tag', '无标签'), ('unclassified', '未分类'),
                              ('is_gif', '动图'), ('is_static', '静态表情'), ('missing', '找不到文件的表情')):
             if getattr(self.filter_state, field):
@@ -1790,7 +1878,7 @@ class GalleryInterface(QWidget):
         """
         if not hasattr(self, 'tag_panel'):
             return
-        if getattr(self,'_recent_view',False) or self.search_keyword.strip() or self.filter_state.is_active():
+        if self._resource_lens or self.search_keyword.strip() or self.filter_state.is_active():
             # The result set already carries its tag text; counting it needs no
             # query at all.
             texts = [e['resource']['tags'] for e in self._entries
@@ -1885,7 +1973,7 @@ class GalleryInterface(QWidget):
 
     def _on_category_tab(self, index):
         if 0 <= index < len(self._tab_nodes):
-            if getattr(self,'_recent_view',False):self.toggle_recent_view(False)
+            if self._resource_lens:self._set_resource_lens(None)
             self.set_relative_view(self._tab_nodes[index])
 
     def _enter_category_tab(self,index):
@@ -4021,7 +4109,7 @@ class GalleryInterface(QWidget):
             return
         anchor = self.renderer.anchor()
         self.content_sort = mode
-        if not getattr(self,'_recent_view',False):
+        if not self._resource_lens:
             self._content_sorts[self.content_scope_node()] = mode
         self._update_resource_sort_label()
         self.refresh_content(anchor=anchor)
@@ -4108,7 +4196,7 @@ class GalleryInterface(QWidget):
         self._save_view_state()
 
     def _save_view_state(self):
-        if self._defer_background or getattr(self,'_recent_view',False):return
+        if self._defer_background or self._resource_lens:return
         states = self.library_view_states()
         if states != self.config.config.get('library_view_states', {}):
             self.config.set('library_view_states', states)

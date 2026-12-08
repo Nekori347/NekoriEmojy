@@ -1,4 +1,7 @@
 {
+  "常用表情": "Frequently used",
+  "暂无常用表情": "No frequently used emotes yet",
+  "正在读取常用表情…": "Loading frequently used emotes…",
   "浏览时保留聊天焦点（实验）": "Keep chat focused while browsing (experimental)",
   "浏览图库不抢焦点，点击搜索框再输入。快速面板只在手动关闭或再次按快捷键时收起。": "Browse without taking focus. Click search to type. Close the quick panel manually or press its shortcut again.",
   "在动态表情上显示 {animation_badge}。悬停可预览淡化效果。": "Show {animation_badge} on animated emotes. Hover to preview fading.",
@@ -2026,5 +2029,14 @@
   "NekoriEmojy 正在启动，完成后会显示主窗口。": "NekoriEmojy is starting. The main window will appear when it is ready.",
   "无法唤醒已运行的 NekoriEmojy。请等待启动完成；若仍无响应，请退出原实例后重试。": "Could not activate NekoriEmojy. Wait for it to finish starting. If it remains unresponsive, exit the existing instance and try again.",
   "已置顶，点击取消置顶": "Pinned: click to turn off always on top",
-  "未置顶，点击设为置顶": "Not pinned: click to stay on top"
+  "未置顶，点击设为置顶": "Not pinned: click to stay on top",
+  "检查更新失败，可以重试。": "Could not check for updates. Try again.",
+  "新版已发布，暂无法下载更新包。": "A new version is available, but the update package is not ready yet.",
+  "下载更新失败，可以重新下载。": "The update download failed. You can download it again.",
+  "更新包校验失败，请重新下载。": "The update package could not be verified. Download it again.",
+  "安装更新失败，可以重试。": "The update could not be installed. Try again.",
+  "NekoriEmojy v{version} 已发布": "NekoriEmojy v{version} is available",
+  "查看版本说明，并选择是否更新。": "See what's new and choose whether to update.",
+  "查看更新": "View update",
+  "打开 NekoriEmojy 查看更新。": "Open NekoriEmojy to view the update."
 }

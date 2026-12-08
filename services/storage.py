@@ -30,6 +30,7 @@ def _storage_locked(method):
 
 class RecentEvents(QObject):
     changed = Signal()
+    usage_changed = Signal()
 
 class UnseenEvents(QObject):
     changed = Signal()
@@ -71,6 +72,7 @@ class StorageService:
         self._recent_cache = None
         self._recent_events = RecentEvents()
         self.recent_changed = self._recent_events.changed
+        self.usage_changed = self._recent_events.usage_changed
         self._sync_key_index = None
         self._sync_index_lock = threading.RLock()
         self._sync_index_event = threading.Event()
@@ -760,14 +762,34 @@ class StorageService:
     def get_recent_images(self, limit=None):
         return [self.index.absolute_path(row) for row in self.recent_records(limit)]
 
-    def add_recent_image(self, filepath, limit=None):
-        resource_id = self._resource_id(filepath)
+    def frequent_records(self, limit=30, *, now=None):
+        """Counted, catalog-available resources; now is Unix seconds for callers/tests."""
+        now_ns = time.time_ns() if now is None else round(now * 1_000_000_000)
+        return self.index.frequent_records(limit, now_ns)
+
+    def get_frequent_images(self, limit=30, *, now=None):
+        return [self.index.absolute_path(row) for row in self.frequent_records(limit, now=now)]
+
+    def add_recent_image(self, filepath, limit=None, *, resource_id=None, used_at=None):
+        count_use = resource_id is not None and used_at is not None
+        if resource_id is None:
+            resource_id = self._resource_id(filepath)
         with self.index.connect() as db:
-            db.execute('INSERT INTO recent VALUES (?,?) ON CONFLICT(resource_id) DO UPDATE SET used_at=excluded.used_at',
-                       (resource_id, time.time_ns()))
+            # An already prepared image may have been deleted while it was sent.
+            # Write against its captured stable ID, never the new owner of the path.
+            written = db.execute(
+                'INSERT INTO recent SELECT id,? FROM resources WHERE id=? '
+                'ON CONFLICT(resource_id) DO UPDATE SET used_at=MAX(recent.used_at,excluded.used_at)',
+                (used_at if count_use else time.time_ns(), resource_id)).rowcount
+            if not written:
+                return
+            if count_use:
+                self.index.increment_usage(db, resource_id, used_at)
             db.execute('DELETE FROM recent WHERE resource_id NOT IN (SELECT resource_id FROM recent ORDER BY used_at DESC LIMIT ?)',
                        (limit if limit is not None else self._get_recent_limit(),))
         self.recent_changed.emit()
+        if count_use:
+            self.usage_changed.emit()
 
     def _load_hashes(self):
         with self.index.connect() as db:

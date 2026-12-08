@@ -5,24 +5,25 @@
 Windows 向けのローカルスタンプ管理ツールです。
 
 スタンプの収集、整理、検索、送信に使えます。カテゴリ、タグ、検索に加え、普段の操作をもう少し直接行えるようにしています。表示されているスタンプをドラッグして整理し、よく使う操作にはいくつものメニューを経由せずにアクセスできることを目指しています。
+ギャラリー上部の「よく使う」から使用頻度の高いスタンプを、「最近使った項目」から直近に使ったスタンプを開けます。
 
-## v0.2.8 をダウンロード
+## v0.2.9 をダウンロード
 
 | Windows 向けダウンロード | 選び方 |
 | --- | --- |
-| **[Windows インストーラー版（推奨）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.8/NekoriEmojy-Setup-0.2.8.exe)** | 通常はこちらを選び、ダウンロードしたインストーラーを実行してください。 |
-| [Windows ポータブル版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.8/NekoriEmojy-0.2.8-Windows-Portable.zip) | ZIP をダウンロードし、解凍して使用します。ユーザーデータが必ずプログラムのフォルダに保存されるわけではありません。 |
+| **[Windows インストーラー版（推奨）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.9/NekoriEmojy-Setup-0.2.9.exe)** | 通常はこちらを選び、ダウンロードしたインストーラーを実行してください。 |
+| [Windows ポータブル版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.9/NekoriEmojy-0.2.9-Windows-Portable.zip) | ZIP をダウンロードし、解凍して使用します。ユーザーデータが必ずプログラムのフォルダに保存されるわけではありません。 |
 
 - OCR は任意導入です。必要になったときにアプリの設定からインストールできます。
 - ソースコードと SHA-256 チェックサムファイルは、リリースの全アセット一覧にあります。
 
-[リリース全体とすべてのアセットを見る](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8)
+[リリース全体とすべてのアセットを見る](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy のメインパネル：カテゴリ、サブカテゴリ、スタンプと混在するカテゴリノード、タグパネル" width="100%">
 </p>
 
-[**最新版をダウンロード**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8) · [**不具合報告**](https://github.com/Nekori347/NekoriEmojy/issues) · [**主な機能**](#features)
+[**最新版をダウンロード**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9) · [**不具合報告**](https://github.com/Nekori347/NekoriEmojy/issues) · [**主な機能**](#features)
 
 ---
 
@@ -269,7 +270,7 @@ Suzu 形式のスタンプ共有パッケージもエクスポートできます
 <a id="download"></a>
 ## ダウンロードと使い方
 
-最新版は [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8) から入手できます。
+最新版は [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9) から入手できます。
 
 現在、Windows x64 向けに2つの利用方法を用意しています。
 

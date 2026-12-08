@@ -3,8 +3,7 @@ import ctypes
 from ctypes import wintypes
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QApplication, QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox
+from PySide6.QtWidgets import QApplication
 
 KEY = "nonactivating_browse"
 _NOACTIVATE = 0x08000000   # WS_EX_NOACTIVATE
@@ -18,35 +17,115 @@ _user.SetWindowLongW.restype = wintypes.LONG
 _user.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                ctypes.c_int, ctypes.c_int, wintypes.UINT)
 _user.SetWindowPos.restype = wintypes.BOOL
+_user.IsWindow.argtypes = (wintypes.HWND,)
+_user.IsWindow.restype = wintypes.BOOL
 
 
-def raise_without_activation(window):
-    """Bring this HWND to the top of its current band without refocusing."""
+# Z order is independent of the window's focus and persistent topmost band.
+_TOP, _BOTTOM, _TOPMOST, _NOT_TOPMOST = None, 1, -1, -2
+_TOPMOST_STYLE = 0x00000008
+_KEEP_SIZE_POSITION_FOCUS = 0x0001 | 0x0002 | 0x0010
+_KEEP_OWNER_ORDER = 0x0200
+_MOUSE_DOWN = frozenset((0x0201, 0x0204, 0x0207, 0x020B, 0x00A1, 0x00A4, 0x00A7, 0x00AB))
+
+
+def _place(hwnd, insert_after, *, keep_owner=True):
+    flags = _KEEP_SIZE_POSITION_FOCUS | (_KEEP_OWNER_ORDER if keep_owner else 0)
+    return bool(_user.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags))
+
+
+def _is_topmost(hwnd):
+    return bool(_user.GetWindowLongW(hwnd, _STYLE) & _TOPMOST_STYLE)
+
+
+def _raise_ordinary_without_activation(hwnd):
+    # With another process in the foreground, HWND_TOP can report success
+    # without moving ahead of it. Reinsert into the normal band synchronously.
+    # Keep the existing owner/owned order by letting Windows place the group.
+    if not _place(hwnd, _TOPMOST, keep_owner=False):
+        return False
+    restored = _place(hwnd, _NOT_TOPMOST, keep_owner=False)
+    if _is_topmost(hwnd):
+        # If demotion fails, prefer losing the raise over leaving a pin.
+        _place(hwnd, _BOTTOM, keep_owner=False)
+        return False
+    return restored
+
+
+def topmost_state(window):
+    """The live HWND band, or None if there is no readable native state."""
+    if QApplication.platformName() != "windows":
+        return None
+    hwnd = int(window.winId())
+    if not hwnd or not _user.IsWindow(hwnd):
+        return None
+    ctypes.set_last_error(0)
+    style = _user.GetWindowLongW(hwnd, _STYLE)
+    if not style and ctypes.get_last_error():
+        return None
+    return bool(style & _TOPMOST_STYLE)
+
+
+def synchronize_topmost(window, enabled, *, present=False):
+    current = topmost_state(window)
+    if current is None:
+        return False
+    hwnd = int(window.winId())
+    if current != enabled:
+        if not _place(hwnd, _TOPMOST if enabled else _NOT_TOPMOST):
+            return False
+        return topmost_state(window) == enabled
+    if present and window.isVisible():
+        # Raising within a band is not part of committing a pin preference.
+        _place(hwnd, _TOP)
+        return topmost_state(window) == enabled
+    return True
+
+
+def raise_without_activation(window, *, browse_intent=False):
+    """Bring the window forward without changing its persistent band or focus."""
     if QApplication.platformName() != "windows" or not window.isVisible():
         return False
-    # HWND_TOP preserves both the current topmost band and keyboard focus.
-    # NOOWNERZORDER ensures an auxiliary window cannot reorder its owner.
-    flags = 0x0010 | 0x0002 | 0x0001 | 0x0200
-    return bool(_user.SetWindowPos(int(window.winId()), None, 0, 0, 0, 0, flags))
+    hwnd = int(window.winId())
+    if browse_intent and not _is_topmost(hwnd):
+        return _raise_ordinary_without_activation(hwnd)
+    return _place(hwnd, _TOP)
+
+
+def present(window, *, activate):
+    raise_without_activation(window, browse_intent=not activate)
+    if activate:
+        window.activateWindow()
+
+
+def _write_browsing_style(hwnd, enabled):
+    style = _user.GetWindowLongW(hwnd, _STYLE)
+    updated = style | _NOACTIVATE if enabled else style & ~_NOACTIVATE
+    if style == updated:
+        return True
+    ctypes.set_last_error(0)
+    previous = _user.SetWindowLongW(hwnd, _STYLE, updated)
+    return bool(previous) or not ctypes.get_last_error()
+
+
+def synchronize_browsing_style(window):
+    # Qt can restore the extended style or create a new HWND on show/state change;
+    # keep this window's current input intent, including a deliberate edit.
+    if QApplication.platformName() == "windows" and hasattr(window, "_mouse_browsing"):
+        return _write_browsing_style(int(window.winId()), window._mouse_browsing)
+    return True
 
 
 def set_browsing(window, enabled):
     enabled = bool(enabled)
-    if not enabled and not getattr(window, "_mouse_browsing", False):
+    previous = getattr(window, "_mouse_browsing", False)
+    if not enabled and not previous:
         return False
     # Qt's own non-activating show and Windows' click activation are separate.
     window.setAttribute(Qt.WA_ShowWithoutActivating, enabled)
-    if QApplication.platformName() == "windows":
-        hwnd = int(window.winId())
-        style = _user.GetWindowLongW(hwnd, _STYLE)
-        updated = style | _NOACTIVATE if enabled else style & ~_NOACTIVATE
-        if style != updated:
-            ctypes.set_last_error(0)
-            previous = _user.SetWindowLongW(hwnd, _STYLE, updated)
-            if not previous and ctypes.get_last_error():
-                window.setAttribute(Qt.WA_ShowWithoutActivating, False)
-                window._mouse_browsing = False
-                return False
+    if QApplication.platformName() == "windows" and not _write_browsing_style(int(window.winId()), enabled):
+        window.setAttribute(Qt.WA_ShowWithoutActivating, previous)
+        return previous
     window._mouse_browsing = enabled
     return enabled
 
@@ -63,23 +142,41 @@ def resume_after_edit(window):
         set_browsing(window, True)
 
 
-def editing_widget(widget, window):
-    while widget is not None and widget is not window:
-        if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)) and not widget.isReadOnly():
-            return True
-        widget = widget.parentWidget()
-    return False
+def claim_text_input(editor, event):
+    """Invoked by the writable editor that already received the Qt press."""
+    if event.button() != Qt.LeftButton or editor.isReadOnly() or not editor.isEnabled():
+        return
+    window = editor.window()
+    if not getattr(window, "_mouse_browsing", False):
+        return
+    set_browsing(window, False)
+    if not window._mouse_browsing and not window.isActiveWindow():
+        window.activateWindow()
 
 
-def mouse_activation(window, message):
-    if not getattr(window, "_mouse_browsing", False) or not message:
+def _present_from_click(window):
+    # Do not bypass visible Qt popups/modality. An already hidden transient is
+    # not a reason to suppress a real click on the underlying native window.
+    if not any(widget is not None and widget.isVisible() for widget in (
+            QApplication.activeModalWidget(), QApplication.activePopupWidget())):
+        raise_without_activation(window, browse_intent=getattr(window, "_mouse_browsing", False))
+
+
+def native_input(window, message):
+    # Shiboken's VoidPtr has a false truth value for a size-zero view even
+    # with a valid MSG address. Test the native address, not the wrapper.
+    address = 0 if message is None else int(message)
+    if not address:
         return None
-    msg = wintypes.MSG.from_address(int(message))
-    if msg.message != 0x21:  # WM_MOUSEACTIVATE
+    msg = wintypes.MSG.from_address(address)
+    if msg.message in _MOUSE_DOWN:
+        # Mouse activation is not sent again to an already-active window.
+        # Observe the press (including a native caption) without consuming it.
+        _present_from_click(window)
         return None
-    target = QApplication.widgetAt(QCursor.pos())
-    if target is not None and target.window() is window and editing_widget(target, window):
-        set_browsing(window, False)
-        return True, 1  # MA_ACTIVATE: process this same click normally.
-    raise_without_activation(window)
+    if msg.message != 0x21 or not getattr(window, "_mouse_browsing", False):
+        return None
+    # Let Qt choose the actual receiver before text clicks can request focus.
+    # Early activation can reveal a tool button and redirect the original press.
+    _present_from_click(window)
     return True, 3  # MA_NOACTIVATE (not MA_NOACTIVATEANDEAT).

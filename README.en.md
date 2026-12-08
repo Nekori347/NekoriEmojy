@@ -5,23 +5,24 @@
 A local sticker manager for Windows.
 
 Collect, organize, find, and send stickers. Alongside categories, tags, and search, the aim is to make everyday tasks more direct: drag the stickers you see to organize them, and reach common actions without going through several menus.
+Open Frequent at the top of the gallery to find often-used stickers, or switch to Recent to see what you used last.
 
-## Download v0.2.8
+## Download v0.2.9
 | Windows download | Which one to choose |
 | --- | --- |
-| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.8/NekoriEmojy-Setup-0.2.8.exe)** | For most users: download and run the installer. |
-| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.8/NekoriEmojy-0.2.8-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
+| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.9/NekoriEmojy-Setup-0.2.9.exe)** | For most users: download and run the installer. |
+| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.2.9/NekoriEmojy-0.2.9-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
 
 - OCR is optional and can be installed from app settings when needed.
 - Source code and the SHA-256 checksum file are available in the full Release assets.
 
-[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8)
+[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy main panel: categories, subcategories, category nodes interleaved with stickers, and the tag panel" width="100%">
 </p>
 
-[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
+[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
 
 ---
 
@@ -268,7 +269,7 @@ This compatibility feature is primarily intended to reduce repeated importing an
 <a id="download"></a>
 ## Download and use
 
-Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.8).
+Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.2.9).
 
 Two options are currently prepared for Windows x64:
 

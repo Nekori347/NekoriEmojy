@@ -105,7 +105,7 @@ class FeedbackHost(QObject):
         self.toasts = []
         self.overlays_suppressed = False
         self.notices = []
-        self._notice_details={};self._notice_kinds={}
+        self._notice_details={};self._notice_kinds={};self._notice_callbacks={}
         self.task_active = False
         self.named_tasks={}
         self._named_widgets={}
@@ -257,14 +257,23 @@ class FeedbackHost(QObject):
         self._hint_owner = None
         self.obstruction_changed.emit()
 
-    def notice(self, title, content='', *, error=False,warning=False, action=None, action_text=None,details=''):
+    def notice(self, title, content='', *, error=False,warning=False, action=None, action_text=None,details='', on_presented=None):
         title,content=clean_message(title),clean_message(content)
+        key='notice:'+str(hash((title,content)))
+        if on_presented is not None:
+            self._notice_callbacks[key]=on_presented
+            if key not in self.named_tasks:self._dismissed_task_states.pop(key,None)
         self._notice_details[(title,content)]=str(details)
         self._notice_kinds[(title,content)]='error' if error else 'warning' if warning else 'info'
         item = (title, content, error, action, action_text)
         if not any(n[:2] == item[:2] for n in self.notices):
             self.notices.append(item)
         if hasattr(self,'_caption_window') or not self.task_active:self._display_notice(item)
+        return key
+
+    def notice_presented(self,key):
+        callback=self._notice_callbacks.pop(key,None)
+        if callback:callback()
 
     def _sync_action_role(self, danger):
         role = 'danger' if danger else ''
@@ -299,6 +308,7 @@ class FeedbackHost(QObject):
         self.progress.hide()
         self.strip.show()
         self.reposition();self.strip.raise_()
+        if self.strip.isVisible():self.notice_presented('notice:'+str(hash((title,content))))
 
     def task(self, title, content='', *, total=None, cancel=None):
         if hasattr(self,'_caption_window'):
@@ -470,6 +480,7 @@ class FeedbackHost(QObject):
         dialog.add_button('关闭',on_click=dialog.accept);dialog.resize(620,360);dialog.setModal(False);dialog.show();self.details_window=dialog
 
     def remove_task(self,key):
+        self._notice_callbacks.pop(key,None)
         job=self.named_tasks.get(key)
         if job:self._dismissed_task_states[key]=job['state']
         item=self._named_widgets.pop(key,None)

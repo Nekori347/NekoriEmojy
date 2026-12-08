@@ -2,6 +2,7 @@
 import json
 import math
 import time
+from copy import deepcopy
 from PySide6.QtCore import QObject,Signal,Qt,QPoint,QEvent,QTimer
 from PySide6.QtWidgets import QApplication,QLabel,QWidget
 from services.update_service import UpdateService,current_version,install_root
@@ -79,15 +80,17 @@ class UpdateCheckButton(PushButton):
         label='检查中…' if center.state=='checking' else '检查更新'
         if release:label='下载更新' if not release.get('manual_only') and (install_root()/MANIFEST).is_file() else '获取更新'
         self.setText(t(label))
-        self.setToolTip(t('更新失败，请重试或打开发布页') if center.state=='error' else '')
+        self.setToolTip(t('检查更新失败，可以重试。') if center.state=='error' else '')
         self.update()
 
 
 class UpdateCenter(QObject):
     changed=Signal()
     check_finished = Signal(str, object, str)
-    CHECK_INTERVAL = 24 * 60 * 60
-    RETRY_INTERVAL = 60 * 60
+    CHECK_INTERVAL = 15 * 60
+    RETRY_INTERVAL = 15 * 60
+    MAX_RETRY_INTERVAL = 60 * 60
+    MANUAL_REUSE = 30
     CACHE_KEY = 'update_check_cache'
 
     def __init__(self,parent):
@@ -98,6 +101,13 @@ class UpdateCenter(QObject):
         self._channel = None
         self._cache = {}
         self._restored_release = False
+        self._host = self._tray = None
+        self._queued_notice = None
+        self._last_error = ''
+        self.last_check_kind = 'discover'
+        self._wake_timer = QTimer(self)
+        self._wake_timer.setSingleShot(True)
+        self._wake_timer.timeout.connect(self._on_wake)
         self._check_timer = QTimer(self)
         self._check_timer.setSingleShot(True)
         self._check_timer.timeout.connect(self._check_if_due)
@@ -117,12 +127,32 @@ class UpdateCenter(QObject):
 
     def check_on_startup(self, config):
         """Restore the saved hint and apply the saved automatic-check preference."""
-        self.config = config
+        if self.config is not config:
+            self.config = config
+            self._channel = None
+        try:
+            self._select_channel(self.service())
+        except (OSError, ValueError, RuntimeError):
+            pass
+        self._notify_available()
         self._check_if_due()
 
     @staticmethod
     def _source(service):
         return [service.channel, service.api_url, service.asset_name]
+
+    def attach(self, window, tray=None):
+        """Register the same feedback surfaces in the installed app and the Demo."""
+        self._host, self._tray = window, tray
+
+    def wake(self):
+        # Multiple show/restore/resume notifications can arrive in one turn.
+        if not self._wake_timer.isActive():
+            self._wake_timer.start(0)
+
+    def _on_wake(self):
+        self._notify_available()
+        self._check_if_due()
 
     def _select_channel(self, service):
         source = self._source(service)
@@ -131,23 +161,38 @@ class UpdateCenter(QObject):
         self._channel = source
         saved = self.config.get(self.CACHE_KEY) if self.config is not None else None
         same_channel = isinstance(saved, dict) and saved.get('source') == source
-        self._cache = dict(saved) if same_channel else {'source': source}
+        self._cache = deepcopy(saved) if same_channel else {'source': source}
+        self._give_discovery_cache(service)
+        safe = getattr(service, 'cached_release', None)
+        self.release = safe() if callable(safe) else None
         version = self._cache.get('version')
         try:
             newer = service.channel_available and version_key(version) > version_key(current_version(service.root))
         except (TypeError, ValueError):
             newer = False
-        if (saved and not same_channel) or (version and not newer):
+        if not newer:
             self._cache.pop('version', None)
+        elif not self.release:
+            # Legacy profiles persisted a hint only. Do not reconstruct a ZIP
+            # URL or allow a download until its metadata has been revalidated.
+            self.release = {'version': version, 'manual_only': True}
+        if (saved and not same_channel) or (version and not newer):
             self._save_cache()
-        self.release = {'version': version, 'manual_only': True} if newer else None
-        self._restored_release = bool(self.release)
+        self._restored_release = bool(self.release and not (self.release.get('sha256') or self.release.get('asset_unavailable')))
+        self._last_error = (t('检查更新失败，可以重试。')
+                            if self._time_since(self._cache.get('last_failure')) < self.MANUAL_REUSE else '')
+        kind = self._cache.get('last_failure_kind')
+        self.last_check_kind = kind if kind in ('discover', 'asset') else 'discover'
         self.set_check_state('available' if self.release else 'idle')
+
+    def _give_discovery_cache(self, service):
+        data = self._cache.get('discovery')
+        service.discovery_cache = deepcopy(data) if isinstance(data, dict) else {}
 
     def _save_cache(self):
         if self.config is not None:
             try:
-                self.config.set(self.CACHE_KEY, dict(self._cache))
+                self.config.set(self.CACHE_KEY, deepcopy(self._cache))
             except RuntimeError:
                 # A read-only profile can still check and show updates this session.
                 pass
@@ -155,43 +200,74 @@ class UpdateCenter(QObject):
     def _automatic_enabled(self):
         return self.config is not None and self.config.get('auto_check_updates', True)
 
-    def _seconds_until_due(self):
+    @staticmethod
+    def _time_since(timestamp):
         now = time.time()
-        for field, interval in (('last_failure', self.RETRY_INTERVAL), ('last_success', self.CHECK_INTERVAL)):
-            timestamp = self._cache.get(field)
-            if type(timestamp) in (int, float) and 0 <= timestamp <= now:
-                return max(0, timestamp + interval - now)
+        if type(timestamp) in (int, float) and 0 <= timestamp <= now:
+            return now - timestamp
+        return math.inf
+
+    def _static_retry_delay(self):
+        data = self._cache.get('discovery')
+        deadline = data.get('static_retry_at') if isinstance(data, dict) else None
+        if type(deadline) in (int, float) and math.isfinite(deadline):
+            return max(0, deadline - time.time())
         return 0
+
+    def _seconds_until_due(self):
+        retry_delay = self._static_retry_delay()
+        failure = self._time_since(self._cache.get('last_failure'))
+        if math.isfinite(failure):
+            count = self._cache.get('failure_count', 1)
+            count = count if type(count) is int else 1
+            interval = min(self.MAX_RETRY_INTERVAL, self.RETRY_INTERVAL * 2 ** min(2, max(0, count - 1)))
+            return max(retry_delay, interval - failure)
+        return max(retry_delay, self.CHECK_INTERVAL - self._time_since(self._cache.get('last_success')))
 
     def _check_if_due(self):
         self._check_timer.stop()
+        if not self._automatic_enabled() or self.auto_worker is not None or self._quit_timer.isActive():
+            return
         try:
             service = self.service()
         except (OSError, ValueError, RuntimeError):
-            if self._automatic_enabled():
-                self._check_timer.start(self.RETRY_INTERVAL * 1000)
+            self._check_timer.start(self.RETRY_INTERVAL * 1000)
             return
         self._select_channel(service)
-        if (not service.channel_available or not self._automatic_enabled()
-                or self.auto_worker is not None or self._quit_timer.isActive()):
+        if not service.channel_available:
             return
         delay = self._seconds_until_due()
         if delay:
-            self._check_timer.start(math.ceil(delay * 1000))
+            self._check_timer.start(min(math.ceil(delay * 1000), 2_147_000_000))
         else:
-            self.request_check(service)
+            self.request_check(service, reuse_recent=False)
 
-    def request_check(self, service):
-        """A manual request joins a pending check or starts one immediately."""
+    def request_check(self, service, *, reuse_recent=True):
+        """One worker for all sources of checks and one short result reuse window."""
         self._select_channel(service)
         if self.auto_worker is not None:
             return
+        if self._static_retry_delay():
+            self.last_check_kind = 'discover'
+            self.check_finished.emit('error', self.release, t('检查更新失败，可以重试。'))
+            return
+        if reuse_recent:
+            if self._time_since(self._cache.get('last_failure')) < self.MANUAL_REUSE and self._last_error:
+                self.check_finished.emit('error', self.release, self._last_error)
+                return
+            if (not self._restored_release and not math.isfinite(self._time_since(self._cache.get('last_failure')))
+                    and self._time_since(self._cache.get('last_success')) < self.MANUAL_REUSE):
+                status = self._cache.get('last_status')
+                if status in ('available', 'current', 'unpublished') and (status != 'available' or self.release):
+                    self.check_finished.emit(status, self.release, '')
+                    return
         from fluent_ui.components.update_dialog import UpdateWorker
 
         self._check_timer.stop()
+        self._give_discovery_cache(service)
         service.cancel.clear()
         self.auto_service = service
-        self.auto_worker = UpdateWorker(lambda _: service.check(), self)
+        self.auto_worker = UpdateWorker(lambda _: service.check(), self, kind='discover')
         self.auto_worker.finished.connect(self._complete_check)
         self.set_check_state('checking')
         self.auto_worker.start()
@@ -211,19 +287,84 @@ class UpdateCenter(QObject):
                 self._check_timer.start(self.RETRY_INTERVAL * 1000)
             return
 
+        self._cache['discovery'] = deepcopy(service.discovery_cache)
         status = 'error' if worker.error is not None else service.last_check_status
         if status == 'error':
             self._cache['last_failure'] = time.time()
+            count = self._cache.get('failure_count', 0)
+            self._cache['failure_count'] = min(3, count + 1) if type(count) is int else 1
+            self._last_error = worker.error
+            self.last_check_kind = worker.failure_kind
+            self._cache['last_failure_kind'] = self.last_check_kind
+            if worker.failure_release:
+                self.release = worker.failure_release
+                self._cache['version'] = self.release['version']
+                self._restored_release = False
         elif status in ('available', 'current', 'unpublished'):
+            self._last_error = ''
+            self.last_check_kind = 'discover'
             self._cache.pop('last_failure', None)
+            self._cache.pop('last_failure_kind', None)
+            self._cache.pop('failure_count', None)
             self._cache['last_success'] = time.time()
+            self._cache['last_status'] = status
             self._cache['version'] = worker.result['version'] if worker.result else None
             self.release = worker.result
             self._restored_release = False
         self._save_cache()
         self.set_check_state(status)
-        self.check_finished.emit(status, worker.result, worker.error or '')
+        self.check_finished.emit(status, self.release if status == 'error' else worker.result, worker.error or '')
+        self._notify_available()
         self._check_if_due()
+
+    def _notify_available(self):
+        if not self._automatic_enabled() or not self.release or self._host is None:
+            return
+        version = self.release['version']
+        saved = self._cache.get('notices')
+        if isinstance(saved, dict) and saved.get(version) in ('presented', 'tray_attempted'):
+            return
+        if self._queued_notice:
+            queued_version, feedback, key = self._queued_notice
+            if queued_version == version and key in feedback.named_tasks:
+                return
+            self._queued_notice = None
+
+        host = self._host
+        title = t('NekoriEmojy v{version} 已发布').format(version=version)
+        message = t('查看版本说明，并选择是否更新。')
+        if host.isVisible() and not host.isMinimized():
+            feedback = getattr(getattr(host, 'gallery_interface', None), 'feedback_host', None)
+            if feedback is None:
+                return
+            source = self._channel
+
+            def presented():
+                if source == self._channel:
+                    self._record_notice(version, 'presented')
+
+            key = feedback.notice(title, message, action=lambda: self.open(host),
+                                  action_text=t('查看更新'), on_presented=presented)
+            if self._cache.get('notices', {}).get(version) != 'presented':
+                self._queued_notice = (version, feedback, key)
+        else:
+            tray = self._tray
+            if tray is None or not tray.isVisible() or not tray.isSystemTrayAvailable() or not tray.supportsMessages():
+                return
+            tray.showMessage(title, t('打开 NekoriEmojy 查看更新。'))
+            # Qt does not report whether Windows actually presented a balloon.
+            # Keep the normal badge, but do not proactively interrupt again.
+            self._record_notice(version, 'tray_attempted')
+
+    def _record_notice(self, version, outcome):
+        saved = self._cache.get('notices')
+        notices = dict(saved) if isinstance(saved, dict) else {}
+        if version not in notices:
+            notices[version] = outcome
+            self._cache['notices'] = notices
+            self._save_cache()
+        if self._queued_notice and self._queued_notice[0] == version:
+            self._queued_notice = None
 
     def _running_workers(self):
         pairs = [(self.auto_worker, self.auto_service)]
@@ -237,6 +378,8 @@ class UpdateCenter(QObject):
         return bool(running)
 
     def eventFilter(self, obj, event):
+        if obj is self._host and event.type() in (QEvent.Show, QEvent.WindowStateChange):
+            self.wake()
         if event.type() == QEvent.Quit and self.cancel_running_workers():
             event.ignore()
             if getattr(event, 'update_handoff', False):
@@ -259,6 +402,7 @@ class UpdateCenter(QObject):
                 dialog.show()
 
     def shutdown(self):
+        self._wake_timer.stop()
         self._check_timer.stop()
         self._quit_timer.stop()
         if self.auto_service is not None:

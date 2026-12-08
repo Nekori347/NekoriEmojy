@@ -1,13 +1,15 @@
 """Create ZIP and per-user Inno installer from one verified standalone inventory."""
 import argparse
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import zipfile
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from services.update_protocol import MANIFEST,read_manifest,sha256
+from services.update_protocol import MANIFEST, atomic_json, read_manifest, sha256
+from services.update_feed import build_latest
 from scripts.release_layout import validate_layout
 
 def installation_guards(names):
@@ -105,13 +107,62 @@ end;
 '''
 
 
-def build(stage,compiler,iscc,output):
+def write_release_assets(output, stage, archive, *, notes, release_date, source_commit, source_tree):
+    """Generate both public descriptors from this distribution's verified ZIP."""
+    if not isinstance(notes, str) or not notes.strip():
+        raise ValueError("Public release notes are required")
+    version_info = json.loads((stage / "version.json").read_text(encoding="utf-8"))
+    version = version_info["version"]
+    if version_info["channel"] != "stable":
+        raise ValueError("Only a stable build can publish an update descriptor")
+    expected = f"NekoriEmojy-{version}-Windows-Portable.zip"
+    if archive.name != expected or version_info["update_asset"].format(version=version) != expected:
+        raise ValueError("Portable asset name must remain compatible with older clients")
+    summary = {"bytes": archive.stat().st_size, "sha256": sha256(archive)}
+    latest = build_latest(repository=version_info["update_repository"], version=version,
+                          filename=archive.name, size=summary["bytes"], sha256=summary["sha256"],
+                          notes=notes, release_date=release_date)
+    shutil.copyfile(stage / "BUILD_INFO.json", output / "BUILD_INFO.json")
+    atomic_json(output / "latest.json", latest)
+    original = [output / "BUILD_INFO.json", output / f"NekoriEmojy-{version}-Source.zip",
+                archive, output / f"NekoriEmojy-Setup-{version}.exe", output / "latest.json"]
+    file_info = {f.name: summary if f == archive else {"bytes": f.stat().st_size, "sha256": sha256(f)}
+                 for f in original}
+    # Preserve the public format used by existing versions and verification tools.
+    component = json.loads((ROOT / "ocr-component.json").read_text(encoding="utf-8"))
+    atomic_json(output / "RELEASE_INFO.json", {
+        "version": version, "channel": "stable",
+        "release_source_commit": source_commit, "release_source_tree": source_tree,
+        "application_binary_source_commit": source_commit, "installer_packaging_source_commit": source_commit,
+        "binaries_rebuilt": True, "ocr_asset_rebuilt": False,
+        "optional_ocr": {key: component[key] for key in ("filename", "sha256", "url")},
+        "files": file_info,
+    })
+    info = output / "RELEASE_INFO.json"
+    file_info[info.name] = {"bytes": info.stat().st_size, "sha256": sha256(info)}
+    sums = output / "SHA256SUMS.txt"
+    sums.write_text("".join(f"{v['sha256']}  {name}\n" for name, v in sorted(file_info.items())),
+                    encoding="ascii", newline="\n")
+    file_info[sums.name] = {"bytes": sums.stat().st_size, "sha256": sha256(sums)}
+    return file_info
+
+
+def build(stage, compiler, iscc, output, *, notes, release_date=None):
     stage=Path(stage).resolve();output=Path(output).resolve()
     manifest=read_manifest(stage,verify=True)
     if manifest['flavor']!='standalone':raise ValueError('Distribution requires standalone output')
     inventory=json.loads(Path(compiler).read_text('utf-8'))
     actual=set(validate_layout(stage,'standalone',inventory))
     if actual!=set(manifest['files']):raise ValueError('Manifest and positive inventory differ')
+    if not isinstance(notes, str) or not notes.strip():
+        raise ValueError("Public release notes are required")
+    commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+    tree = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+    provenance = json.loads((stage / "BUILD_INFO.json").read_text(encoding="utf-8"))
+    if any(provenance.get(key) != value for key, value in {
+        "source_commit": commit, "source_tree": tree, "version": manifest["version"], "flavor": "standalone"
+    }.items()):
+        raise ValueError("Verified stage must match the source commit, tree and release version")
     output.mkdir(parents=True,exist_ok=False)
     version=manifest['version'];names=sorted(actual|{MANIFEST})
     archive=output/f'NekoriEmojy-{version}-Windows-Portable.zip'
@@ -183,11 +234,19 @@ Filename: "{app}\\NekoriEmojy.exe"; Description: "{cm:LaunchProgram,NekoriEmojy}
     subprocess.run([str(Path(iscc).resolve()),str(script)],check=True)
     # Verify both packaging operations left the source application set unchanged.
     read_manifest(stage,verify=True)
-    checks={p.name:{'bytes':p.stat().st_size,'sha256':sha256(p)} for p in output.iterdir() if p.is_file()}
-    (output/'SHA256SUMS.txt').write_text(''.join(v['sha256']+'  '+n+'\n' for n,v in checks.items()),encoding='ascii')
-    (output/'artifacts.json').write_text(json.dumps({'stage':str(stage),'source_commit':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'files':checks},indent=2),encoding='utf-8')
+    checks = write_release_assets(output, stage, archive, notes=notes, release_date=release_date,
+                                  source_commit=commit, source_tree=tree)
+    version_info = json.loads((stage / "version.json").read_text(encoding="utf-8"))
+    # Local receipt. Not a public asset (it includes the local stage path).
+    atomic_json(output / 'artifacts.json', {'stage': str(stage), 'source_commit': commit,
+                'source_tree': tree, 'repository': version_info['update_repository'],
+                'version': version, 'tag': f'v{version}', 'files': checks})
     print(json.dumps(checks,indent=2))
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('stage');p.add_argument('--compiler-files',required=True);p.add_argument('--iscc',required=True);p.add_argument('--output',required=True)
-    a=p.parse_args();build(a.stage,a.compiler_files,a.iscc,a.output)
+    p.add_argument('--release-notes', type=Path, required=True, help='Reviewed public Markdown')
+    p.add_argument('--release-date', help='Optional scheduled release calendar date, YYYY-MM-DD; not GitHub published_at')
+    a=p.parse_args()
+    build(a.stage, a.compiler_files, a.iscc, a.output,
+          notes=a.release_notes.read_text(encoding="utf-8-sig"), release_date=a.release_date)

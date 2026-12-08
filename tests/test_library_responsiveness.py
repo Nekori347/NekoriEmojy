@@ -65,14 +65,17 @@ def test_gallery_send_checks_availability_once_off_gui(surface, monkeypatch, cas
     missing_dialog=Mock();monkeypatch.setattr(g,'_handle_missing_click',missing_dialog)
     path=surface.paths[2 if case=='missing' else 0]
     entered=threading.Event();release=threading.Event();ticks=[];calls=[]
-    gui=threading.get_ident();available=surface.storage.availability.exists
-    def delayed(value, *, revalidate=False):
+    from services import resource_availability
+    gui=threading.get_ident();available=resource_availability.resource_file_present
+    def delayed(value):
+        if str(value).casefold() != str(path).casefold():
+            return available(value)
         calls.append(threading.get_ident())
         assert calls[-1]!=gui, "send entry performed a library check on the GUI thread"
         entered.set();assert release.wait(4)
         if case=='offline':raise PermissionError("test library unavailable")
-        return available(value,revalidate=revalidate)
-    monkeypatch.setattr(surface.storage.availability,'exists',delayed)
+        return available(value)
+    monkeypatch.setattr(resource_availability,'resource_file_present',delayed)
     try:
         g.use_resource(path)
         QTimer.singleShot(0,lambda:ticks.append(True))

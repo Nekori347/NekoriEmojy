@@ -15,7 +15,7 @@ from fluent_ui.components.navigation import HierarchyLocationHeader,TabStrip,Con
 from fluent_ui.components.interaction_controls import IconDropDownButton,ResourceSortIcon,FilterCheckboxFlyout
 from fluent_ui.components.panel_host import PanelSplitter
 from fluent_ui.components.safe_round_menu import SafeRoundMenu
-from qfluentwidgets import Action, IconWidget
+from qfluentwidgets import Action
 from services.i18n import bind_text,translated
 from .surfaces import Surface,CommandWell
 
@@ -133,8 +133,6 @@ def build_workbench(g):
     g.top_bar_layout.addWidget(g.search_surface,1)
     size_host=WorkspaceTools(g.tab_row);size_host.setFixedHeight(38)
     size_row=QHBoxLayout(size_host);size_row.setContentsMargins(6,5,8,5);size_row.setSpacing(0);size_row.setAlignment(Qt.AlignVCenter)
-    glyph=IconWidget(I.PHOTO,size_host);glyph.setFixedSize(16,16);bind_text(glyph,'缩略图大小','setToolTip');size_row.addWidget(glyph,0,Qt.AlignVCenter)
-    visual.theme.changed.connect(glyph.update)
     g.size_slider=SoftframeSlider(Qt.Horizontal,size_host);g.size_slider.setFixedWidth(88)
     g.size_slider.setRange(60,300);g.size_slider.setSingleStep(10);g.size_slider.setPageStep(10)
     g.size_slider.setValue(g.config.get('thumbnail_size',120));bind_text(g.size_slider,'缩略图大小','setToolTip')
@@ -144,12 +142,19 @@ def build_workbench(g):
             g.size_slider.blockSignals(True);g.size_slider.setValue(value);g.size_slider.blockSignals(False)
         if value==g.config.get('thumbnail_size',120):return
         g._commit_thumbnail_size(value)
-    g.size_slider.valueChanged.connect(resize_tiles);size_row.addSpacing(8);size_row.addWidget(g.size_slider)
-    g.category_tabs.tabBarClicked.connect(lambda index:g._on_category_tab(index) if getattr(g,'_recent_view',False) else None)
-    g.btn_recent=TransparentToolButton(I.HISTORY,size_host);g.btn_recent.setFixedSize(26,26);g.btn_recent.setIconSize(QSize(18,18));g.btn_recent.setCheckable(True)
-    bind_text(g.btn_recent,'最近使用','setToolTip');g.btn_recent.setAccessibleName(t('最近使用'))
-    g.btn_recent.clicked.connect(g.toggle_recent_view)
-    size_row.insertWidget(0,g.btn_recent,0,Qt.AlignVCenter);size_row.insertSpacing(1,5)
+    g.size_slider.valueChanged.connect(resize_tiles)
+    g.category_tabs.tabBarClicked.connect(lambda index:g._on_category_tab(index) if g._resource_lens else None)
+    for name, icon, label, toggle in (
+            ('btn_frequent', I.FLAME, '常用表情', g.toggle_frequent_view),
+            ('btn_recent', I.HISTORY, '最近使用', g.toggle_recent_view)):
+        button=TransparentToolButton(icon,size_host)
+        button.setFixedSize(26,26);button.setIconSize(QSize(18,18));button.setCheckable(True)
+        bind_text(button,label,'setToolTip');bind_text(button,label,'setAccessibleName')
+        button.clicked.connect(toggle)
+        setattr(g,name,button)
+        size_row.addWidget(button,0,Qt.AlignVCenter)
+    # Reuse the old 55 px leading lane (26 + 5 + 16 + 8); the slider stays put.
+    size_row.addSpacing(3);size_row.addWidget(g.size_slider)
     tab_layout.addSpacing(8);tab_layout.addWidget(size_host,0,Qt.AlignRight|Qt.AlignBottom)
     g.tab_row.bind_structure(g.category_tabs,size_host)
     g.sheet_surface.bind_structure(g.tab_row,g.content_pane)

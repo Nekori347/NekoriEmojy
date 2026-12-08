@@ -146,6 +146,22 @@ class _SendRequest:
     copied: bool = False
     prepared_async: bool = False
     activation_attempted: bool = False
+    resource_id: str | None = None
+    used_at: int | None = None
+
+
+class _SendAvailability:
+    """Capture the checked resource ID at the existing clipboard worker boundary."""
+    def __init__(self, request):
+        self.request = request
+
+    def exists(self, path, *, revalidate=False):
+        availability = self.request.storage.availability
+        identify = getattr(type(availability), 'available_resource_id', None)
+        if not callable(identify):
+            return availability.exists(path, revalidate=revalidate)
+        self.request.resource_id = identify(availability, path, revalidate=revalidate)
+        return self.request.resource_id is not None
 
 
 class SendTargetService(QObject):
@@ -219,9 +235,9 @@ class SendTargetService(QObject):
                 getter=getattr(type(request.clipboard),'delivery_revision',None)
                 if callable(getter):request.preparation_ticket=request.clipboard.delivery_revision()
                 request.clipboard.prepare_image_async(request.path,
-                    lambda data,error:self._prepared(request,data,error), availability=request.storage.availability)
+                    lambda data,error:self._prepared(request,data,error), availability=_SendAvailability(request))
             else:
-                if not request.storage.availability.exists(request.path,revalidate=True):
+                if not _SendAvailability(request).exists(request.path,revalidate=True):
                     self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
                 if not request.clipboard.copy_image_to_clipboard(request.path):
                     self._finish(request,SendResult.COPY_FAILED,'clipboard_failed');return
@@ -247,9 +263,10 @@ class SendTargetService(QObject):
             self._finish(request,SendResult.COPY_FAILED,'clipboard_failed',str(exception))
 
     def _copied(self,request):
+        request.copied = True
+        request.used_at = time.time_ns()
         getter=getattr(type(request.clipboard),'delivery_revision',None)
         if callable(getter):request.clipboard_ticket=request.clipboard.delivery_revision()
-        request.copied = True
         try:
             if not self.valid(request.hwnd,request.pid):
                 if self.last_external_hwnd==request.hwnd:self.last_external_hwnd=self._target_pid=None
@@ -307,9 +324,13 @@ class SendTargetService(QObject):
             return
         request.copied = False
         storage, path, limit = request.storage, request.path, request.recent_limit
+        resource_id, used_at = request.resource_id, request.used_at
         def persist():
             try:
-                storage.add_recent_image(path, limit)
+                if resource_id is None:
+                    storage.add_recent_image(path, limit)
+                else:
+                    storage.add_recent_image(path, limit, resource_id=resource_id, used_at=used_at)
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 logging.getLogger('nekori.send').exception('Recent send could not be saved')
         self._history_tail = self._history.submit(persist)
