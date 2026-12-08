@@ -64,9 +64,9 @@ class GalleryEntryModel:
         if len(self.snapshots) > 24:
             del self.snapshots[next(iter(self.snapshots))]
 
-    def invalidate_projections(self, *, recent_only=False):
+    def invalidate_projections(self, *, lens=None):
         for signature, (_, position) in self.snapshots.items():
-            if not recent_only or (signature[-1] and not signature[1]):
+            if lens is None or (signature[-1] == lens and not signature[1]):
                 self.snapshots[signature] = (None, position)
 
     def invalidate(self):

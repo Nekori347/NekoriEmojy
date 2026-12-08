@@ -251,7 +251,9 @@ def _run_primary(app, instance):
     from fluent_ui.components.auto_crash_reports import install_auto_crash_reports
     install_auto_crash_reports(app, window)
     from fluent_ui.components.update_center import update_center
-    QTimer.singleShot(0, lambda: update_center().check_on_startup(config_service))
+    updates = update_center()
+    updates.attach(window, tray_icon)
+    QTimer.singleShot(0, lambda: updates.check_on_startup(config_service))
     
     
     startup_phase('event_loop')

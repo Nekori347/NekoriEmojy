@@ -150,24 +150,33 @@ class UpdateTests(unittest.TestCase):
             self.service.check()
         get.assert_not_called()
 
-    def test_check_selects_fixed_asset_and_compares_tag(self):
-        release = {"tag_name": "v1.14.0", "assets": [{"name": "NekoriEmojy-1.14.0-Windows-Portable.zip", "state": "uploaded", "size": 100,
-                   "digest": "sha256:" + "a" * 64, "browser_download_url": "https://github.com/Nekori347/NekoriEmojy/releases/download/v1.14.0/NekoriEmojy-1.14.0-Windows-Portable.zip"}]}
-        with patch("services.update_service.requests.get") as get:
-            get.return_value.__enter__.return_value.json.return_value = release
-            self.assertEqual(self.service.check()["version"], "1.14.0")
-            release["tag_name"] = "v1.12.3"
+    def test_legacy_check_verifies_rest_asset_for_confirmed_legacy_tag(self):
+        from services.update_service import RELEASES_URL
+        (self.root / "version.json").write_text('{"version":"0.2.7"}', encoding="utf-8")
+        tag = "v0.2.8"
+        filename = "NekoriEmojy-0.2.8-Windows-Portable.zip"
+        release = {"tag_name": tag, "assets": [{"name": filename, "state": "uploaded", "size": 100,
+                   "digest": "sha256:" + "a" * 64,
+                   "browser_download_url": f"{RELEASES_URL}/download/{tag}/{filename}"}]}
+        with patch.object(self.service, "_resolve_latest", return_value=tag), \
+             patch.object(self.service, "_fetch_manifest", return_value=None), \
+             patch("services.update_service.requests.get") as get:
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.json.return_value = release
+            self.assertEqual(self.service.check()["version"], "0.2.8")
+            (self.root / "version.json").write_text('{"version":"0.2.8"}', encoding="utf-8")
             self.assertIsNone(self.service.check())
-            release["tag_name"] = "v1.14.0"
+            (self.root / "version.json").write_text('{"version":"0.2.7"}', encoding="utf-8")
             release["assets"][0]["digest"] = None
             with self.assertRaises(ValueError):
                 self.service.check()
 
     def test_download_hash_mismatch_leaves_installation_intact(self):
-        release = {"url": "https://example.invalid/update", "size": 4, "sha256": "a" * 64, "version": "1.14.0"}
+        release = {"url": "https://github.com/Nekori347/NekoriEmojy/releases/download/v1.14.0/NekoriEmojy-1.14.0-Windows-Portable.zip", "size": 4, "sha256": "a" * 64, "version": "1.14.0"}
         with patch("services.update_service.requests.get") as get:
             response = get.return_value.__enter__.return_value
-            response.url = release["url"]
+            response.status_code = 200
             response.iter_content.return_value = [b"oops"]
             with self.assertRaises(ValueError):
                 self.service.download(release, lambda value: None)
@@ -178,11 +187,11 @@ class UpdateTests(unittest.TestCase):
     def test_ready_download_survives_new_service_without_installing(self):
         archive = self.zip_stage()
         content = archive.read_bytes()
-        release = {"url": "https://example.invalid/update", "size": len(content),
+        release = {"url": "https://github.com/Nekori347/NekoriEmojy/releases/download/v1.14.0/NekoriEmojy-1.14.0-Windows-Portable.zip", "size": len(content),
                    "sha256": hashlib.sha256(content).hexdigest(), "version": "1.14.0"}
         with patch("services.update_service.requests.get") as get:
             response = get.return_value.__enter__.return_value
-            response.url = release["url"]
+            response.status_code = 200
             response.iter_content.return_value = [content]
             prepared = self.service.download(release, lambda value: None)
         self.assertEqual(UpdateService(self.root).ready(), prepared)

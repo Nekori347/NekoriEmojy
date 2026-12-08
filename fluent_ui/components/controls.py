@@ -544,6 +544,11 @@ class SearchLineEdit(FluentSearch):
         visual.theme.changed.connect(self.refresh_theme)
         self.refresh_theme()
 
+    def mousePressEvent(self, event):
+        from fluent_ui.components.browse_focus import claim_text_input
+        claim_text_input(self, event)
+        super().mousePressEvent(event)
+
     def refresh_theme(self):
         self.setStyleSheet(visual.control_style())
 

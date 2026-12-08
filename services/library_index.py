@@ -9,11 +9,22 @@ import os
 import sqlite3
 import uuid
 import itertools
+import math
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = "__library__"
 SCHEMA_VERSION = 3
+_DAY_NS = 86_400 * 1_000_000_000
+
+
+def _usage_decay(elapsed_ns, days):
+    return 2.0 ** (-max(0, elapsed_ns) / (days * _DAY_NS))
+
+
+def _usage_score(short, long, elapsed_ns):
+    return 2 * math.log1p(short * _usage_decay(elapsed_ns, 3)) + math.log1p(
+        long * _usage_decay(elapsed_ns, 30))
 
 
 _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
@@ -66,6 +77,13 @@ class LibraryIndex:
                     resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,
                     used_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS resource_usage (
+                    resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,
+                    short_score REAL NOT NULL,
+                    long_score REAL NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    use_count INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS library_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS resource_unseen (
                     resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE
@@ -77,6 +95,12 @@ class LibraryIndex:
             """)
             db.execute("INSERT OR IGNORE INTO nodes(id,name) VALUES (?,?)", (ROOT, "Library"))
             db.execute("INSERT OR IGNORE INTO library_meta VALUES ('library_id',?)", (uuid.uuid4().hex,))
+            # The first v0.2.9 Demo could preserve heat before the exact tally
+            # existed. Keep those rows; counts start at zero rather than infer
+            # nonexistent history from rounded, decayed scores.
+            usage_columns = {row['name'] for row in db.execute('PRAGMA table_info(resource_usage)')}
+            if 'use_count' not in usage_columns:
+                db.execute('ALTER TABLE resource_usage ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(resources)')}
             if 'ocr_state_json' not in columns:
                 db.execute("ALTER TABLE resources ADD COLUMN ocr_state_json TEXT NOT NULL DEFAULT '{}'")
@@ -116,6 +140,41 @@ class LibraryIndex:
         finally:
             db.close()
             if writing:activity.writer(False)
+
+    @staticmethod
+    def increment_usage(db, resource_id, used_at):
+        # The caller already holds the recent-write transaction. An older event
+        # contributes its decayed impulse without moving the reference time back.
+        previous = db.execute(
+            'SELECT short_score,long_score,updated_at FROM resource_usage WHERE resource_id=?',
+            (resource_id,)).fetchone()
+        if previous is None:
+            short = long = 1.0
+            updated_at = used_at
+        else:
+            updated_at = max(previous['updated_at'], used_at)
+            short = (previous['short_score'] * _usage_decay(updated_at - previous['updated_at'], 3)
+                     + _usage_decay(updated_at - used_at, 3))
+            long = (previous['long_score'] * _usage_decay(updated_at - previous['updated_at'], 30)
+                    + _usage_decay(updated_at - used_at, 30))
+        db.execute(
+            'INSERT INTO resource_usage(resource_id,short_score,long_score,updated_at,use_count) VALUES (?,?,?,?,1) '
+            'ON CONFLICT(resource_id) DO UPDATE SET short_score=excluded.short_score,long_score=excluded.long_score, '
+            'updated_at=excluded.updated_at,use_count=resource_usage.use_count+1',
+            (resource_id, short, long, updated_at))
+
+    def frequent_records(self, limit, now_ns):
+        if limit <= 0:
+            return []
+        with self.connect() as db:
+            db.create_function('usage_rank', 3, lambda short, long, timestamp:
+                               _usage_score(short, long, now_ns - timestamp))
+            # Start with counted rows rather than scanning the entire catalog.
+            rows = db.execute(
+                "SELECT r.* FROM resource_usage u CROSS JOIN resources r ON r.id=u.resource_id "
+                "WHERE r.status='normal' ORDER BY usage_rank(u.short_score,u.long_score,u.updated_at) "
+                "DESC,u.updated_at DESC,u.resource_id ASC LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
 
     def relative_path(self, path):
         # Resolve junctions as well as '..'; the library never owns outside files.

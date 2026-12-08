@@ -600,7 +600,7 @@ class QuickPanel(QWidget):
             browse_focus.raise_without_activation(self)
 
     def nativeEvent(self, kind, message):
-        activation = browse_focus.mouse_activation(self, message)
+        activation = browse_focus.native_input(self, message)
         if activation is not None:
             return activation
         return super().nativeEvent(kind, message)

@@ -1,4 +1,6 @@
 """GitHub release checks and staged downloads; callers own scheduling."""
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,8 @@ import stat
 import subprocess
 import sys
 import threading
+import time
+from urllib.parse import urljoin, urlsplit
 import uuid
 import zipfile
 
@@ -17,10 +21,13 @@ from services.update_protocol import (
     MANIFEST, atomic_json, child, read_manifest, safe_name, sha256, version_key,
 )
 
+from services.update_feed import (
+    ASSET_NAME, LAST_LEGACY, LATEST_ASSET, LEGACY_ASSET, MAX_DOWNLOAD, MAX_FEED_BYTES,
+    REPOSITORY, legacy_latest, release_details, validate_latest,
+)
+
 RELEASES_URL = "https://github.com/Nekori347/NekoriEmojy/releases"
 API_URL = "https://api.github.com/repos/Nekori347/NekoriEmojy/releases/latest"
-ASSET_NAME = "NekoriEmojy-{version}-Windows-Portable.zip"
-MAX_DOWNLOAD = 2 * 1024 ** 3
 MAX_EXTRACTED = 8 * 1024 ** 3
 
 
@@ -45,6 +52,58 @@ class Cancelled(Exception):
     pass
 
 
+class UpdateFailure(ValueError):
+    def __init__(self, kind, message, retry_at=None, *, release=None):
+        super().__init__(message)
+        self.kind = kind
+        self.retry_at = retry_at
+        self.release = release
+
+
+_REDIRECT = {301, 302, 303, 307, 308}
+_CDN_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+_USER_AGENT = "NekoriEmojy-Updater"
+_TIMEOUT = (8, 15)
+
+
+def _https_host(value):
+    parsed = urlsplit(value)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.port not in (None, 443) or parsed.fragment):
+        raise ValueError("Unexpected update URL")
+    return parsed.hostname
+
+
+def _retry_at(response, now):
+    headers = response.headers
+    reset = headers.get("X-RateLimit-Reset") if headers.get("X-RateLimit-Remaining") == "0" else None
+    delay = headers.get("Retry-After")
+    values = []
+    if reset:
+        try:
+            stamp = int(reset)
+            if 0 < stamp < 2 ** 63:
+                values.append(stamp)
+        except (TypeError, ValueError):
+            pass
+    if delay:
+        try:
+            values.append(now + max(0, int(delay)))
+        except (TypeError, ValueError, OverflowError):
+            try:
+                when = parsedate_to_datetime(delay)
+                if when.tzinfo is not None:
+                    values.append(when.timestamp())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    if response.status_code == 429 or reset or delay or headers.get("X-RateLimit-Remaining") == "0":
+        return max(now + 60, *values) if values else now + 3600
+    # GitHub secondary throttling may be a 403 without rate headers.
+    if response.status_code == 403:
+        return now + 3600
+    return None
+
+
 class UpdateService:
     def __init__(self, root=None, *, repository=None, asset_name=None, channel='stable'):
         self.root = Path(root or install_root()).resolve()
@@ -52,10 +111,13 @@ class UpdateService:
         self.attempt = None
         self.helper = None
         self.channel = channel
-        self.channel_available = repository is None or bool(repository)
+        self.channel_available = channel == "stable" and (repository is None or bool(repository))
         self.releases_url = f'https://github.com/{repository}/releases' if repository else RELEASES_URL if repository is None else ''
         self.api_url = f'https://api.github.com/repos/{repository}/releases/latest' if repository else API_URL if repository is None else ''
         self.asset_name = asset_name or ASSET_NAME
+        self.repository = REPOSITORY if repository is None else repository
+        self.discovery_cache = {}
+        self.last_check_kind = None
 
     @property
     def workspace(self):
@@ -69,44 +131,213 @@ class UpdateService:
         if self.cancel.is_set():
             raise Cancelled()
 
+    @property
+    def _cache_key(self):
+        return [self.channel, self.releases_url, self.asset_name]
+
+    def _ensure_cache_source(self):
+        if self.discovery_cache.get("source") != self._cache_key:
+            self.discovery_cache.clear()
+            self.discovery_cache["source"] = self._cache_key
+
+    def _cached_descriptor(self, tag=None, filename=None):
+        if self.discovery_cache.get("source") != self._cache_key:
+            return None
+        row = self.discovery_cache.get("static")
+        if not isinstance(row, dict):
+            return None
+        cached_tag, cached_filename = row.get("tag"), row.get("asset")
+        if (tag is not None and cached_tag != tag) or (filename is not None and cached_filename != filename):
+            return None
+        if not isinstance(cached_tag, str) or cached_filename not in (LATEST_ASSET, LEGACY_ASSET):
+            return None
+        try:
+            return validate_latest(row["descriptor"], repository=self.repository, tag=cached_tag)
+        except (TypeError, KeyError, ValueError, OverflowError):
+            return None
+
+    def cached_release(self):
+        descriptor = self._cached_descriptor()
+        if descriptor is None:
+            return None
+        try:
+            if version_key(descriptor["version"]) > version_key(current_version(self.root)):
+                return release_details(descriptor)
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _get(self, url, **options):
+        self._cancelled()
+        return requests.get(url, timeout=_TIMEOUT, allow_redirects=False, **options)
+
+    def _release_url(self, tag, filename):
+        return f"{self.releases_url}/download/{tag}/{filename}"
+
+    def _tag_from_url(self, value, suffix=None):
+        prefix = self.releases_url + ("/tag/" if suffix is None else "/download/")
+        if not value.startswith(prefix) or _https_host(value) != "github.com":
+            raise ValueError("Unexpected release redirect")
+        target = value[len(prefix):]
+        if suffix is not None:
+            tag, sep, name = target.partition("/")
+            if not sep or name != suffix:
+                raise ValueError("Unexpected release asset redirect")
+        else:
+            tag = target
+        if len(tag) > 33 or not tag.startswith("v"):
+            raise ValueError("Invalid stable release tag")
+        version_key(tag)
+        return tag
+
+    def _limit_failure(self, response, *, rest=False):
+        when = _retry_at(response, time.time())
+        if when is not None:
+            key = "rest_retry_at" if rest else "static_retry_at"
+            self.discovery_cache[key] = when
+            raise UpdateFailure("discover", "Release check temporarily limited; retry later.", when)
+        raise UpdateFailure("discover", f"Release information could not be retrieved (HTTP {response.status_code}).")
+
+    def _resolve_latest(self):
+        headers = {"User-Agent": _USER_AGENT}
+        alias = f"{self.releases_url}/latest/download/{LATEST_ASSET}"
+        with self._get(alias, headers=headers, stream=True) as response:
+            if response.status_code in _REDIRECT:
+                return self._tag_from_url(urljoin(alias, response.headers.get("Location", "")), LATEST_ASSET)
+            if response.status_code != 404:
+                self._limit_failure(response)
+        # GitHub sometimes returns a bare 404 for the missing alias asset.
+        # A verified latest tag *and* an exact canonical 404 are still required.
+        listing = f"{self.releases_url}/latest"
+        with self._get(listing, headers=headers, stream=True) as response:
+            if response.status_code in _REDIRECT:
+                return self._tag_from_url(urljoin(listing, response.headers.get("Location", "")))
+            self._limit_failure(response)
+
+    @staticmethod
+    def _validated_header(value):
+        if isinstance(value, str) and 0 < len(value) <= 512 and all(32 <= ord(c) < 127 for c in value):
+            return value
+        return None
+
+    def _manifest_response(self, response, tag, filename, cached, sent_condition, *, canonical):
+        if response.status_code == 404 and canonical:
+            return None
+        if response.status_code == 304:
+            if not cached or not sent_condition:
+                raise UpdateFailure("discover", "Release server returned an unverified cached reply.")
+            return cached
+        if response.status_code != 200:
+            self._limit_failure(response)
+        payload = bytearray()
+        for chunk in response.iter_content(16384):
+            self._cancelled()
+            if len(payload) + len(chunk) > MAX_FEED_BYTES:
+                raise ValueError("Release manifest is too large")
+            payload.extend(chunk)
+        document = json.loads(payload)
+        if filename == LEGACY_ASSET:
+            descriptor = legacy_latest(document, repository=self.repository, tag=tag)
+        else:
+            descriptor = validate_latest(document, repository=self.repository, tag=tag)
+        self.discovery_cache["static"] = dict(tag=tag, asset=filename, descriptor=descriptor,
+                                               etag=self._validated_header(response.headers.get("ETag")),
+                                               modified=self._validated_header(response.headers.get("Last-Modified")))
+        return descriptor
+
+    def _fetch_manifest(self, tag, filename):
+        canonical = self._release_url(tag, filename)
+        cached = self._cached_descriptor(tag, filename)
+        headers = {"User-Agent": _USER_AGENT, "Accept": "application/json, application/octet-stream"}
+        if cached:
+            row = self.discovery_cache["static"]
+            etag = self._validated_header(row.get("etag"))
+            modified = self._validated_header(row.get("modified"))
+            if etag:
+                headers["If-None-Match"] = etag
+            elif modified:
+                headers["If-Modified-Since"] = modified
+        sent_condition = "If-None-Match" in headers or "If-Modified-Since" in headers
+        with self._get(canonical, headers=headers, stream=True) as response:
+            if response.status_code not in _REDIRECT:
+                return self._manifest_response(response, tag, filename, cached, sent_condition, canonical=True)
+            cdn = urljoin(canonical, response.headers.get("Location", ""))
+            if _https_host(cdn) not in _CDN_HOSTS:
+                raise ValueError("Unexpected release CDN redirect")
+        with self._get(cdn, headers=headers, stream=True) as response:
+            return self._manifest_response(response, tag, filename, cached, sent_condition, canonical=False)
+
+    def _deadline(self, field):
+        value = self.discovery_cache.get(field)
+        if type(value) in (int, float) and time.time() < value < 2 ** 63:
+            raise UpdateFailure("discover", "Release check temporarily limited; retry later.", value)
+
     def check(self):
-        self.last_check_status='error'
+        self.last_check_status = "error"
+        self.last_check_kind = None
         self._cancelled()
         if not self.channel_available:
-            self.last_check_status='unavailable';return None
-        with requests.get(self.api_url, headers={"User-Agent": "NekoriEmojy-Updater", "Accept": "application/vnd.github+json"}, timeout=(8, 15)) as response:
-            if getattr(response,'status_code',200)==404:
-                self.last_check_status='unpublished';return None
-            response.raise_for_status()
-            release = response.json()
-        if not release:
-            self.last_check_status='unpublished';return None
-        self._cancelled()
-        if release.get("draft") or release.get("prerelease"):
-            raise ValueError("No stable release available")
-        latest = release["tag_name"]
-        if version_key(latest) <= version_key(current_version(self.root)):
-            self.last_check_status='current'
+            self.last_check_status = "unavailable"
             return None
-        assets = [a for a in release.get("assets", []) if a["name"] == self.asset_name.format(version=latest.lstrip("v")) and a.get("state") == "uploaded"]
-        if not assets and self.asset_name.startswith('NekoriEmojy'):
-            self.last_check_status='available'
-            return {'version':latest.lstrip('v'),'notes':release.get('body') or '',
-                    'date':release.get('published_at',''),'size':0,'manual_only':True}
+        self._ensure_cache_source()
+        try:
+            self._deadline("static_retry_at")
+            tag = self._resolve_latest()
+            current = version_key(current_version(self.root))
+            legacy = version_key(tag) <= LAST_LEGACY
+            descriptor = self._fetch_manifest(tag, LATEST_ASSET)
+            if descriptor is None and legacy:
+                descriptor = self._fetch_manifest(tag, LEGACY_ASSET)
+                if descriptor is None:
+                    self.discovery_cache.pop("static_retry_at", None)
+                    return self._check_legacy_api(tag, current)
+            if descriptor is None:
+                raise UpdateFailure("discover", "The stable release manifest is temporarily unavailable.")
+            self.discovery_cache.pop("static_retry_at", None)
+            if version_key(tag) <= current:
+                self.last_check_status = "current"
+                return None
+            self.last_check_status = "available"
+            return release_details(descriptor)
+        except UpdateFailure as error:
+            self.last_check_kind = error.kind
+            raise
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+            self.last_check_kind = "discover"
+            raise UpdateFailure("discover", "The stable release information could not be verified.") from error
+
+    def _check_legacy_api(self, tag, current):
+        self._deadline("rest_retry_at")
+        with self._get(self.api_url, headers={"User-Agent": _USER_AGENT, "Accept": "application/vnd.github+json"}) as response:
+            if response.status_code != 200:
+                self._limit_failure(response, rest=True)
+            release = response.json()
+        self._cancelled()
+        if not release or release.get("draft") or release.get("prerelease") or release.get("tag_name") != tag:
+            raise UpdateFailure("discover", "The stable release changed while checking. Try again later.")
+        self.discovery_cache.pop("rest_retry_at", None)
+        if version_key(tag) <= current:
+            self.last_check_status = "current"
+            return None
+        version = tag[1:]
+        filename = self.asset_name.format(version=version)
+        assets = [a for a in release.get("assets", []) if a["name"] == filename and a.get("state") == "uploaded"]
+        if not assets and self.asset_name.startswith("NekoriEmojy"):
+            self.last_check_status = "available"
+            return dict(version=version, notes=release.get("body") or "", date=release.get("published_at", ""),
+                        size=0, manual_only=True)
         if len(assets) != 1:
-            raise ValueError("Release does not contain " + self.asset_name)
+            raise UpdateFailure("asset", "The stable release does not contain a usable update package.")
         asset = assets[0]
         digest = asset.get("digest") or ""
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            raise ValueError("Release asset has no SHA-256 digest; use the release page")
-        url = asset["browser_download_url"]
-        if not url.startswith(self.releases_url + "/download/"):
-            raise ValueError("Unexpected release download URL")
-        if not 0 < asset["size"] <= MAX_DOWNLOAD:
-            raise ValueError("Invalid release size")
-        self.last_check_status='available'
-        return {"version": latest.lstrip("v"), "notes": release.get("body") or "", "date": release.get("published_at", ""),
-                "size": asset["size"], "url": url, "sha256": digest[7:]}
+        url = self._release_url(tag, filename)
+        if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or asset["browser_download_url"] != url or type(asset["size"]) is not int
+                or not 0 < asset["size"] <= MAX_DOWNLOAD):
+            raise UpdateFailure("asset", "The stable release package could not be verified.")
+        self.last_check_status = "available"
+        return dict(version=version, notes=release.get("body") or "", date=release.get("published_at", ""),
+                    size=asset["size"], url=url, sha256=digest[7:])
 
     def ready(self):
         # Local inspection only; called when the user opens the update dialog.
@@ -124,6 +355,38 @@ class UpdateService:
         return item
 
     def download(self, release, progress):
+        try:
+            return self._download(release, progress)
+        except UpdateFailure:
+            raise
+        except requests.RequestException as error:
+            raise UpdateFailure("download", "The update download failed; try again.") from error
+        except OSError as error:
+            raise UpdateFailure("download", "The update package could not be saved or opened.") from error
+        except (ValueError, zipfile.BadZipFile) as error:
+            raise UpdateFailure("verify", "The update package could not be verified.") from error
+
+    @contextmanager
+    def _download_response(self, release):
+        version = release["version"]
+        version_key(version)
+        canonical = self._release_url("v" + version, self.asset_name.format(version=version))
+        if release["url"] != canonical or _https_host(canonical) != "github.com":
+            raise UpdateFailure("verify", "The update package URL could not be verified.")
+        headers = {"User-Agent": _USER_AGENT}
+        with self._get(canonical, headers=headers, stream=True) as response:
+            if response.status_code not in _REDIRECT:
+                yield response
+                return
+            cdn = urljoin(canonical, response.headers.get("Location", ""))
+            if _https_host(cdn) not in _CDN_HOSTS:
+                raise UpdateFailure("verify", "The update CDN redirect could not be verified.")
+        with self._get(cdn, headers=headers, stream=True) as response:
+            if response.status_code in _REDIRECT:
+                raise UpdateFailure("verify", "The update CDN returned an unexpected redirect.")
+            yield response
+
+    def _download(self, release, progress):
         self._cancelled()
         local = read_manifest(self.root)
         work = self.workspace
@@ -136,10 +399,12 @@ class UpdateService:
             if shutil.disk_usage(work).free < release["size"] * 2:
                 raise OSError("Insufficient disk space")
             received = 0
-            with requests.get(release["url"], stream=True, timeout=(8, 15), headers={"User-Agent": "NekoriEmojy-Updater"}) as response:
-                response.raise_for_status()
-                if not response.url.startswith("https://"):
-                    raise ValueError("Insecure download redirect")
+            with self._download_response(release) as response:
+                if response.status_code == 404:
+                    raise UpdateFailure("asset", "The update package is not currently available.")
+                if response.status_code != 200:
+                    response.raise_for_status()
+                    raise UpdateFailure("download", "The update server returned an unexpected response.")
                 with archive.open("wb") as output:
                     for block in response.iter_content(256 * 1024):
                         self._cancelled()

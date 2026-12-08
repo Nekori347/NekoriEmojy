@@ -568,7 +568,10 @@ class CaptionFeedback(QObject):
         self.material.setGeometry(area)
         self.material.setVisible(bool(self.primary or extent) and self.window.isVisible())
         self.material.raise_();h.strip.raise_();self.panel.raise_();self.controls.raise_()
-        if self.overlay in h.named_tasks:self.cover.present(self.overlay,h.named_tasks[self.overlay])
+        if self.overlay in h.named_tasks:
+            self.cover.present(self.overlay,h.named_tasks[self.overlay])
+            if self.cover.isVisible() and not self.window.isMinimized():
+                h.notice_presented(self.overlay)
         else:self.cover.hide();self.cover.key=None
         self.material.update();self.ear.update()
 

@@ -375,12 +375,8 @@ class MainWindow(NekoriWindow):
         self.stacked_widget.setCurrentWidget(self.gallery_interface)
         browsing = browse_focus.prepare(self)
         self._restore_main_visibility()
-        if not browsing:
-            self.activateWindow()
-            self.raise_()
         self._reapply_window_flags_after_show()
-        if browsing:
-            browse_focus.raise_without_activation(self)
+        browse_focus.present(self, activate=not browsing)
 
     def show_about(self):
         self.setting_interface._select_page(4)
@@ -609,11 +605,6 @@ class MainWindow(NekoriWindow):
             self.hide_window_group()
         else:
             self.show_gallery(refresh=False)
-            
-            if not getattr(self, "_mouse_browsing", False):
-                self.activateWindow()
-                self.raise_()
-                user32.SetForegroundWindow(ctypes.c_void_p(int(self.winId())))
             self._restore_owned_from_tray()
             
     def _owned_window_depth(self, window):
@@ -678,7 +669,7 @@ class MainWindow(NekoriWindow):
         native_material(self);sync_native_clip(self)
         return True
 
-    def apply_window_flags(self):
+    def apply_window_flags(self, *, present=False):
         """
         使用 user32.SetWindowPos 动态修改置顶状态，
         避免使用 self.setWindowFlag 导致重新创建窗口句柄而破坏无边框缩放特性。
@@ -689,28 +680,12 @@ class MainWindow(NekoriWindow):
                 return False
 
             always_on_top = bool(self.config.get("always_on_top", True))
-            HWND_TOPMOST = ctypes.c_void_p(-1)
-            HWND_NOTOPMOST = ctypes.c_void_p(-2)
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_NOACTIVATE = 0x0010
-            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-
             self.apply_taskbar_icon(hwnd)
-            insert_after = HWND_TOPMOST if always_on_top else HWND_NOTOPMOST
-            current_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x8)
-            result = True if current_topmost == always_on_top else user32.SetWindowPos(
-                hwnd, insert_after, 0, 0, 0, 0, flags)
-            # Independent non-modal windows must follow the owner's topmost
-            # band, including delayed flag reapplication after Main.show().
-            for name in ('settings_window', 'qq_window', 'tg_window', '_similarity_window'):
-                auxiliary = getattr(self, name, None)
-                if auxiliary is not None and auxiliary.isVisible():
-                    auxiliary_hwnd = int(auxiliary.winId())
-                    if bool(user32.GetWindowLongW(auxiliary_hwnd, -20) & 0x8) != always_on_top:
-                        user32.SetWindowPos(auxiliary_hwnd, insert_after, 0, 0, 0, 0, flags)
+            browse_focus.synchronize_browsing_style(self)
+            result = browse_focus.synchronize_topmost(self, always_on_top, present=present)
+            self._sync_effective_topmost(browse_focus.topmost_state(self))
             if not result:
-                print(f"[WARNING] SetWindowPos failed, error={ctypes.get_last_error()}")
+                print("[WARNING] Main window topmost state did not synchronize")
             return bool(result)
         except (AttributeError, TypeError, ValueError, OSError) as error:
             print(f"[WARNING] Failed to apply window topmost state: {error}")
@@ -760,27 +735,51 @@ class MainWindow(NekoriWindow):
         button.setAccessibleName(button.toolTip())
 
     def set_main_topmost(self, enabled):
-        """Single commit path for the caption and settings controls."""
-        old = bool(self.config.get('always_on_top', True))
+        """Commit the verified HWND band through either user control."""
+        key = 'always_on_top'
+        old_preference = bool(self.config.config.get(key, True))
+        old_band = browse_focus.topmost_state(self)
         enabled = bool(enabled)
-        try:
-            self.config.update({'always_on_top': enabled})
-        except (RuntimeError, OSError) as error:
-            self.config.config['always_on_top'] = old
-            self.setting_interface.sync_external_preference('always_on_top', old)
-            self.setting_interface.show_error(t('保存失败'), str(error))
+        if old_band is None or not browse_focus.synchronize_topmost(self, enabled, present=True):
+            actual = browse_focus.topmost_state(self)
+            if old_band is not None and actual is not None and actual != old_band:
+                browse_focus.synchronize_topmost(self, old_band)
+            self._sync_effective_topmost(browse_focus.topmost_state(self))
+            self.setting_interface.show_error(t('主窗口始终置顶'), t('操作未完成'))
             return False
-        self.on_settings_changed('always_on_top')
+        try:
+            self.config.update({key: enabled})
+        except (RuntimeError, OSError):
+            self.config.config[key] = old_preference
+            browse_focus.synchronize_topmost(self, old_band)
+            self._sync_effective_topmost(browse_focus.topmost_state(self))
+            self.setting_interface.show_error(t('保存失败'), t('操作未完成'))
+            return False
+        self._sync_effective_topmost(browse_focus.topmost_state(self))
         return True
 
+    def _sync_effective_topmost(self, actual):
+        if actual is None:
+            actual = getattr(self, '_last_observed_topmost', bool(self.config.config.get('always_on_top', True)))
+        else:
+            self._last_observed_topmost = actual
+            # Owned tools follow the actual main window layer. The quick panel
+            # is independent and keeps its own fixed layer.
+            for name in ('settings_window', 'qq_window', 'tg_window', '_similarity_window'):
+                auxiliary = getattr(self, name, None)
+                if auxiliary is not None and auxiliary.isVisible():
+                    browse_focus.synchronize_topmost(auxiliary, actual)
+        self.titleBar.pinButton.setPinned(actual)
+        self.setting_interface.sync_external_preference('always_on_top', actual)
+
     def _sync_main_topmost(self):
-        value = bool(self.config.get('always_on_top', True))
-        self.titleBar.pinButton.setPinned(value)
-        self.setting_interface.sync_external_preference('always_on_top', value)
-        self.apply_window_flags()
+        self.apply_window_flags(present=True)
 
     def _toggle_main_topmost(self):
-        self.set_main_topmost(not self.config.get('always_on_top', True))
+        current = browse_focus.topmost_state(self)
+        if current is None:
+            current = getattr(self, '_last_observed_topmost', self.config.get('always_on_top', True))
+        self.set_main_topmost(not current)
 
     def _cycle_theme_mode(self):
         modes = ('system', 'light', 'dark')
@@ -826,9 +825,11 @@ class MainWindow(NekoriWindow):
     def on_settings_changed(self, changed_key=""):
         """当设置界面修改了配置时被调用，按需局部刷新"""
         if changed_key == browse_focus.KEY:
-            if not self.config.get(browse_focus.KEY, False):
-                browse_focus.set_browsing(self, False)
-                browse_focus.set_browsing(self.quick_panel, False)
+            # Applying the preference affects the existing HWNDs immediately;
+            # never require a tray reopen to start honoring the user's choice.
+            browse_focus.prepare(self)
+            if self.quick_panel.isVisible():
+                browse_focus.prepare(self.quick_panel)
             return
         if changed_key == 'library_path':
             return  # LibrarySwitch already installed the new projection.
@@ -927,7 +928,7 @@ class MainWindow(NekoriWindow):
 
     def nativeEvent(self, eventType, message):
         """监听 Windows 底层消息，处理睡眠唤醒后快捷键失效的问题，以及系统主题切换"""
-        activation = browse_focus.mouse_activation(self, message)
+        activation = browse_focus.native_input(self, message)
         if activation is not None:
             return activation
         try:
@@ -949,6 +950,10 @@ class MainWindow(NekoriWindow):
             if msg.message == 0x0218:
                 # PBT_APMRESUMEAUTOMATIC = 0x0012 (系统自动唤醒)
                 # PBT_APMRESUMESUSPEND = 0x0007 (系统唤醒并恢复交互)
+                if msg.wParam == 0x0012:
+                    center = getattr(QApplication.instance(), '_nekori_update_center', None)
+                    if center is not None:
+                        center.wake()
                 if msg.wParam == 0x0012 or msg.wParam == 0x0007:
                     # 延迟重新绑定快捷键，确保系统钩子机制已完全恢复
                     QTimer.singleShot(2000, self.bind_global_hotkey)

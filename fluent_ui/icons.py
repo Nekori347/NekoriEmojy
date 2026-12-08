@@ -58,6 +58,7 @@ class Icon(FluentIconBase, Enum):
     GITHUB = 'brand-github'
     HEART = 'heart'
     HISTORY = 'recent-history'
+    FLAME = 'flame'
     HELP = 'help-circle'
     INFO = 'info-circle'
     EYE = 'eye'
