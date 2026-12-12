@@ -98,7 +98,7 @@ class Clipboard:
 @pytest.mark.parametrize('scenario, expected', [
     ('sent', SendResult.SENT),
     ('fallback', SendResult.COPIED_ONLY),
-    ('unchanged', SendResult.COPIED_ONLY),
+    ('unchanged', SendResult.CANCELLED),
     ('failed', SendResult.COPY_FAILED),
 ])
 def test_effective_send_once(storage, tmp_path, scenario, expected):

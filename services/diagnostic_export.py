@@ -127,11 +127,11 @@ def export_automatic_report(candidate, protected=(), cancel=None):
     windows_hang=query_fault(lookup, event_id=1002)
     gui_sample=any(e['kind']=='python' and 'gui_unresponsive_sample pid=' in e['text']
                    for e in candidate['evidence'])
-    # native_stack_available is the legacy field for fatal Python traceback text.
+    # A fatal Python traceback is not a native instruction stack.
     metadata=dict(native_fault=native_fault,windows_hang=windows_hang,gui_hang_python_sample=gui_sample,
                   fatal_python_stack_available=native,symbolized_native_stack_available=False,schema=1,session_id=session['id'],version=session['version'],started_at=session['started_at'],
                   assessment=candidate['assessment'],evidence_kind=candidate['evidence_kind'],
-                  native_stack_available=native,native_writer_complete=candidate.get('native_complete',False),
+                  native_stack_available=False,native_writer_complete=candidate.get('native_complete',False),
                   session_environment=session.get('environment',{}),
                   report_environment=dict(python=platform.python_version(),system=platform.system(),qt=_qt_version()),
                   candidate_sha256=_candidate_digest(candidate))

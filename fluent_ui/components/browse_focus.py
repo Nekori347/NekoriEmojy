@@ -149,6 +149,9 @@ def claim_text_input(editor, event):
     window = editor.window()
     if not getattr(window, "_mouse_browsing", False):
         return
+    sender = getattr(window, 'send_target_service', None)
+    if sender is not None:
+        sender.capture_before_edit()
     set_browsing(window, False)
     if not window._mouse_browsing and not window.isActiveWindow():
         window.activateWindow()
@@ -174,7 +177,12 @@ def native_input(window, message):
         # Observe the press (including a native caption) without consuming it.
         _present_from_click(window)
         return None
-    if msg.message != 0x21 or not getattr(window, "_mouse_browsing", False):
+    if msg.message != 0x21:  # WM_MOUSEACTIVATE
+        return None
+    if not getattr(window, "_mouse_browsing", False):
+        sender = getattr(window, 'send_target_service', None)
+        if sender is not None:
+            sender.capture_before_activation()
         return None
     # Let Qt choose the actual receiver before text clicks can request focus.
     # Early activation can reveal a tool button and redirect the original press.

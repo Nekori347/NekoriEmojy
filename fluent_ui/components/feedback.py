@@ -392,7 +392,7 @@ class FeedbackHost(QObject):
 
     def dismiss(self):
         if hasattr(self,'_caption_ui'):
-            if self._caption_ui.overlay:self.remove_task(self._caption_ui.overlay)
+            if self._caption_ui.overlay:self.dismiss_task(self._caption_ui.overlay)
             return
         if self.task_active:
             return
@@ -446,13 +446,13 @@ class FeedbackHost(QObject):
         return False
 
 
-    def upsert_task(self,key,title,*,current=0,total=0,state='running',content='',kind='import',cancel=None,resume=None,details='',action_text=None,phase='',caption=None,count_text=None):
+    def upsert_task(self,key,title,*,current=0,total=0,state='running',content='',kind='import',cancel=None,resume=None,details='',action_text=None,phase='',caption=None,count_text=None,dismiss=None,announce=True,dismissible=True,abandon=None):
         """Update the existing job identity; presentation never starts or cancels work."""
         if self._dismissed_task_states.get(key)==state and state not in {'running','waiting'}:return
         if state in {'running','waiting'}:self._dismissed_task_states.pop(key,None)
         previous=self.named_tasks.get(key)
         value=dict(title=clean_message(title),current=current,total=total,state=state,content=clean_message(content),kind=kind,cancel=cancel,resume=resume,details=str(details),action_text=action_text)
-        value['phase']=phase
+        value.update(phase=phase,dismiss=dismiss,announce=announce,dismissible=dismissible,abandon=abandon)
         value['caption']=caption
         value['count_text']=count_text
         if previous==value:return
@@ -479,10 +479,17 @@ class FeedbackHost(QObject):
         editor.setPlainText(job.get('content','')+'\n'+job.get('details',''));dialog.add_widget(editor)
         dialog.add_button('关闭',on_click=dialog.accept);dialog.resize(620,360);dialog.setModal(False);dialog.show();self.details_window=dialog
 
+    def dismiss_task(self,key):
+        job=self.named_tasks.get(key,{})
+        if not job.get('dismissible',True):return
+        callback=job.get('dismiss')
+        if callback and callback() is False:return
+        self.remove_task(key)
+
     def remove_task(self,key):
         self._notice_callbacks.pop(key,None)
         job=self.named_tasks.get(key)
-        if job:self._dismissed_task_states[key]=job['state']
+        if job and job.get('dismissible',True):self._dismissed_task_states[key]=job['state']
         item=self._named_widgets.pop(key,None)
         if item:item[0].hide();item[0].deleteLater()
         self.named_tasks.pop(key,None)

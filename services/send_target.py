@@ -13,6 +13,7 @@ class SendResult(str, Enum):
     SENT = 'SENT'
     COPIED_ONLY = 'COPIED_ONLY'
     COPY_FAILED = 'COPY_FAILED'
+    CANCELLED = 'CANCELLED'
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -86,11 +87,26 @@ class WindowsTargetAPI:
         return any(self.native.GetAsyncKeyState(key)&0x8000
                    for key in (0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0x5B,0x5C))
 
-    def keyboard_ready(self, hwnd):
-        if self.foreground()!=hwnd:return False
-        info=GUITHREADINFO();info.cbSize=ctypes.sizeof(info)
-        return bool(self.native.GetGUIThreadInfo(0,ctypes.byref(info)) and info.hwndFocus
-                    and self.native.GetAncestor(info.hwndFocus,2)==hwnd)
+    def input_focus(self, hwnd):
+        """Identify the receiving window, without assuming a native Edit control."""
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if (not self.native.GetGUIThreadInfo(0, ctypes.byref(info))
+                or not info.hwndFocus or info.hwndActive != hwnd
+                or info.hwndMenuOwner or info.hwndMoveSize):
+            return None
+        focus = info.hwndFocus
+        # Hosted controls need not have the host's PID. They must belong to
+        # its actual window tree. Also accept an owned same-process popup.
+        root = self.native.GetAncestor(focus, 2)
+        pid = self.process_id(focus)
+        if not pid or pid == os.getpid():
+            return None
+        if root != hwnd:
+            if (not root or pid != self.process_id(hwnd)
+                    or self.native.GetAncestor(root, 3) != hwnd):
+                return None
+        return int(focus), pid
 
 
 class PasteInjector:
@@ -142,9 +158,9 @@ class _SendRequest:
     done: bool = False
     clipboard_ticket: object = None
     preparation_ticket: object = None
-    observed_hwnd: int | None = None
     copied: bool = False
-    prepared_async: bool = False
+    focus: tuple | None = None
+    restore_from: int | None = None
     activation_attempted: bool = False
     resource_id: str | None = None
     used_at: int | None = None
@@ -176,6 +192,7 @@ class SendTargetService(QObject):
         self.schedule = schedule or (lambda callback: QTimer.singleShot(10, self, callback))
         self.last_external_hwnd = None
         self._target_pid = None
+        self._target_focus = None
         self.last_outcome = None
         from concurrent.futures import ThreadPoolExecutor
         self._history = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Recent sends')
@@ -198,29 +215,97 @@ class SendTargetService(QObject):
         return bool(pid and pid!=os.getpid() and (expected_pid is None or pid==expected_pid)
                     and name and name not in self.SHELL_CLASSES)
 
+    def _input_focus(self, hwnd):
+        probe = getattr(type(self.api), 'input_focus', None)
+        if probe is not None:
+            return probe(self.api, hwnd)
+        ready = getattr(type(self.api), 'keyboard_ready', None)
+        if ready is None or ready(self.api, hwnd):
+            return hwnd, self.api.process_id(hwnd)
+        return None
+
+    def _forget(self):
+        self.last_external_hwnd = self._target_pid = self._target_focus = None
+
+    def _own(self, hwnd):
+        return bool(hwnd and self.api.is_window(hwnd) and self.api.process_id(hwnd) == os.getpid())
+
     def remember(self, hwnd):
-        if self.valid(hwnd):
-            self.last_external_hwnd=int(hwnd);self._target_pid=self.api.process_id(hwnd)
-            return True
+        if not self.valid(hwnd):
+            return False
+        pid = self.api.process_id(hwnd)
+        focus = self._input_focus(hwnd) if hwnd == self.api.foreground() else None
+        if not self.valid(hwnd, pid):
+            return False
+        # A foreground thread can briefly lose its focus child during activation.
+        # Keep a known child only for the very same window and process.
+        if not focus and (hwnd, pid) == (self.last_external_hwnd, self._target_pid):
+            focus = self._target_focus
+        self.last_external_hwnd, self._target_pid, self._target_focus = int(hwnd), pid, focus
+        return True
+
+    def capture_foreground(self):
+        return self.remember(self.api.foreground())
+
+    def capture_before_activation(self):
+        """WM_MOUSEACTIVATE runs before Qt takes the foreground from the other app."""
+        try:
+            hwnd = self.api.foreground()
+            if self._own(hwnd):
+                return  # Moving between our own surfaces preserves the same interaction.
+            if self.remember(hwnd) and self.api.foreground() == hwnd:
+                return
+        except (OSError, RuntimeError):
+            pass
+        self._forget()
+
+    def capture_before_edit(self):
+        # Editing deliberately takes activation from the external application.
+        # A failed capture here must not fall back to an earlier interaction.
+        self._forget()
+        try:
+            hwnd = self.api.foreground()
+            if self.remember(hwnd) and self._target_focus and self.api.foreground() == hwnd:
+                return True
+        except (OSError, RuntimeError):
+            pass
+        self._forget()
         return False
 
-    def capture_foreground(self):return self.remember(self.api.foreground())
+    def _bind_target(self, request):
+        hwnd = self.api.foreground()
+        if self._own(hwnd):
+            request.restore_from = hwnd
+        elif not self.remember(hwnd):
+            self._forget()
+            return
+        # A valid external window is already bound. Its focus may settle after
+        # image preparation; _attempt may wait but cannot follow another window.
+        request.hwnd, request.pid = self.last_external_hwnd, self._target_pid
+        request.focus = self._target_focus
 
     def send(self,path,clipboard,storage,completed,recent_limit=30):
         # Freeze the intended external window before file conversion can yield.
         if self._closed:
             completed(SendResult.COPY_FAILED)
             return None
-        observed=None
-        try:observed=self.api.foreground();self.remember(observed)
-        except (OSError,RuntimeError):pass
-        request=_SendRequest(uuid.uuid4().hex,path,clipboard,storage,completed,recent_limit,
-            self.last_external_hwnd,self._target_pid,time.perf_counter())
-        request.observed_hwnd=observed
+        request = _SendRequest(uuid.uuid4().hex, path, clipboard, storage, completed,
+                               recent_limit, None, None, time.perf_counter())
+        try:
+            self._bind_target(request)
+        except (OSError, RuntimeError):
+            self._forget()
         if isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
             request.backup_pressure = storage.index.backup_activity
             request.backup_pressure.operation(request.identity,'正在发送表情',True)
         self._queue.append(request)
+        try:
+            if callable(getattr(type(clipboard), 'delivery_revision', None)):
+                request.preparation_ticket = clipboard.delivery_revision()
+        except (OSError, RuntimeError):
+            self._queue.pop()
+            self._finish(request, SendResult.COPY_FAILED, 'clipboard_failed')
+            return request.identity
         if self._active is None:self._start_next()
         return request.identity
 
@@ -231,9 +316,6 @@ class SendTargetService(QObject):
         try:
             prepare=getattr(type(request.clipboard),'prepare_image_async',None)
             if callable(prepare):
-                request.prepared_async=True
-                getter=getattr(type(request.clipboard),'delivery_revision',None)
-                if callable(getter):request.preparation_ticket=request.clipboard.delivery_revision()
                 request.clipboard.prepare_image_async(request.path,
                     lambda data,error:self._prepared(request,data,error), availability=_SendAvailability(request))
             else:
@@ -253,7 +335,7 @@ class SendTargetService(QObject):
                 matches=getattr(type(request.clipboard),'delivery_matches',None)
                 same=request.clipboard.delivery_matches(request.preparation_ticket) if callable(matches) else request.clipboard.delivery_revision()==request.preparation_ticket
                 if not same:
-                    self._finish(request,SendResult.COPIED_ONLY,'clipboard_changed');return
+                    self._finish(request,SendResult.CANCELLED,'clipboard_changed');return
             if data is None and not error:
                 self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
             if error or not request.clipboard.publish_prepared(data):
@@ -267,52 +349,94 @@ class SendTargetService(QObject):
         request.used_at = time.time_ns()
         getter=getattr(type(request.clipboard),'delivery_revision',None)
         if callable(getter):request.clipboard_ticket=request.clipboard.delivery_revision()
-        try:
-            if not self.valid(request.hwnd,request.pid):
-                if self.last_external_hwnd==request.hwnd:self.last_external_hwnd=self._target_pid=None
-                self._finish(request,SendResult.COPIED_ONLY,'no_target');return
-            if request.prepared_async and self.api.foreground() not in (request.observed_hwnd,request.hwnd):
-                self._finish(request,SendResult.COPIED_ONLY,'foreground_changed');return
-        except (OSError,RuntimeError) as error:
-            self._finish(request,SendResult.COPIED_ONLY,'activation_failed',str(error));return
+        # Advance only requests waiting on our own publication, never a user's edit.
+        for queued in self._queue:
+            if queued.clipboard is request.clipboard and queued.preparation_ticket == request.preparation_ticket:
+                queued.preparation_ticket = request.clipboard_ticket
         self._attempt(request)
 
-    def _attempt(self,request,remaining=150):
-        if request.done or self._closed:return
+    @staticmethod
+    def _still_owned(request):
+        ticket = request.clipboard_ticket
+        if ticket is None:
+            return True
+        matches = getattr(type(request.clipboard), 'delivery_matches', None)
+        return (matches(request.clipboard, ticket) if matches else
+                request.clipboard.delivery_revision() == ticket)
+
+    def _attempt(self, request, remaining=150):
+        if request.done or self._closed:
+            return
+
+        def fallback(reason):
+            self._finish(request, SendResult.COPIED_ONLY, reason)
+
         try:
-            if not self.valid(request.hwnd,request.pid):
-                self._finish(request,SendResult.COPIED_ONLY,'target_changed');return
-            modifiers=getattr(type(self.api),'modifiers_pressed',None)
-            held=bool(modifiers(self.api)) if callable(modifiers) else False
-            reason='modifiers_held' if held else 'activation_timeout'
-            if not held and not request.activation_attempted:
-                request.activation_attempted=True
-                if self.api.foreground() != request.hwnd:
-                    self.api.acquire_foreground(request.hwnd)
-            focus=getattr(type(self.api),'keyboard_ready',None)
-            ready=bool(focus(self.api,request.hwnd)) if callable(focus) else True
-            if not held and self.api.foreground()==request.hwnd and ready:
-                if not self.valid(request.hwnd,request.pid) or self.api.foreground()!=request.hwnd:
-                    self._finish(request,SendResult.COPIED_ONLY,'foreground_changed');return
-                ticket=request.clipboard_ticket
-                if ticket is not None:
-                    matches=getattr(type(request.clipboard),'delivery_matches',None)
-                    same=request.clipboard.delivery_matches(ticket) if callable(matches) else request.clipboard.delivery_revision()==ticket
-                    if not same:
-                        self._finish(request,SendResult.COPIED_ONLY,'clipboard_changed');return
-                if self.injector.paste():
-                    from services.send_sound import completed_sound
-                    config=getattr(request.storage,'config',None)
-                    if config is not None:completed_sound(config,'send')
-                    self._finish(request,SendResult.SENT,'input_submitted')
-                else:
-                    self._finish(request,SendResult.COPIED_ONLY,'input_failed',str(getattr(self.injector,'last_error','')))
-            else:
-                if not held and self.api.foreground()==request.hwnd:reason='focus_unavailable'
-                if remaining:self.schedule(lambda:self._attempt(request,remaining-1))
-                else:self._finish(request,SendResult.COPIED_ONLY,reason)
-        except (OSError,RuntimeError,ValueError) as error:
-            self._finish(request,SendResult.COPIED_ONLY,'input_failed',str(error))
+            if not self._still_owned(request):
+                return fallback('clipboard_changed')
+            if not self.valid(request.hwnd, request.pid):
+                if (self.last_external_hwnd, self._target_pid) == (request.hwnd, request.pid):
+                    self._forget()
+                return fallback('target_changed' if request.activation_attempted else 'no_target')
+            current = self.api.foreground()
+            if current == request.hwnd:
+                # Once the target is foreground, this request cannot pull it back.
+                request.restore_from = None
+            elif not current and request.activation_attempted and request.restore_from and remaining:
+                # Windows can report no foreground briefly during SetForegroundWindow.
+                self.schedule(lambda: self._attempt(request, remaining - 1))
+                return
+            elif not request.restore_from or current != request.restore_from or not self._own(current):
+                return fallback('foreground_changed')
+
+            modifiers = getattr(type(self.api), 'modifiers_pressed', None)
+            held = bool(modifiers and modifiers(self.api))
+            if current != request.hwnd and not held and not request.activation_attempted:
+                request.activation_attempted = True
+                if self.api.foreground() != request.restore_from or not self._own(request.restore_from):
+                    return fallback('foreground_changed')
+                self.api.acquire_foreground(request.hwnd)
+                current = self.api.foreground()
+                if current == request.hwnd:
+                    request.restore_from = None
+                elif current and current != request.restore_from:
+                    return fallback('foreground_changed')
+
+            focus = self._input_focus(current) if current == request.hwnd else None
+            if focus:
+                if request.focus and request.focus != focus:
+                    return fallback('focus_changed')
+                request.focus = focus
+            if held or not focus:
+                if remaining:
+                    self.schedule(lambda: self._attempt(request, remaining - 1))
+                    return
+                return fallback('modifiers_held' if held else
+                                'focus_unavailable' if current == request.hwnd else 'activation_timeout')
+
+            if not self._still_owned(request):
+                return fallback('clipboard_changed')
+            if not self.valid(request.hwnd, request.pid) or self.api.foreground() != request.hwnd:
+                return fallback('foreground_changed')
+            final_focus = self._input_focus(request.hwnd)
+            if not final_focus and remaining:
+                self.schedule(lambda: self._attempt(request, remaining - 1))
+                return
+            if final_focus != request.focus:
+                return fallback('focus_changed' if final_focus else 'focus_unavailable')
+            if modifiers and modifiers(self.api):
+                return fallback('modifiers_held')
+            if not self.injector.paste():
+                self._finish(request, SendResult.COPIED_ONLY, 'input_failed',
+                             str(getattr(self.injector, 'last_error', '')))
+                return
+            from services.send_sound import completed_sound
+            config = getattr(request.storage, 'config', None)
+            if config is not None:
+                completed_sound(config, 'send')
+            self._finish(request, SendResult.SENT, 'input_submitted')
+        except (OSError, RuntimeError, ValueError) as error:
+            self._finish(request, SendResult.COPIED_ONLY, 'input_failed', str(error))
 
     @property
     def busy(self):
@@ -345,14 +469,12 @@ class SendTargetService(QObject):
             (time.perf_counter()-request.started)*1000,details)
         self.last_outcome=outcome
         from services import crash_evidence as evidence
-        evidence.breadcrumb('send_result',request=outcome.request_id,result=result.value,reason=reason,hwnd=outcome.hwnd,pid=outcome.pid,elapsed_ms=round(outcome.elapsed_ms,2))
-        logging.getLogger('nekori.crash_evidence').info('send_result %s',outcome)
-        log=logging.getLogger('nekori.send')
-        log.log(logging.INFO if result==SendResult.SENT else logging.WARNING,
-            'request=%s result=%s reason=%s hwnd=%s pid=%s elapsed_ms=%.2f details=%s',
-            outcome.request_id,result.value,reason,outcome.hwnd,outcome.pid,outcome.elapsed_ms,details)
+        route = 'restore' if request.activation_attempted else 'direct' if request.hwnd else 'copy'
+        evidence.record_operation('send_result', route, reason, state=result.value,
+                                  duration_ms=round(outcome.elapsed_ms))
         try:request.completed(result)
-        except Exception:log.exception('request=%s completion receiver failed',request.identity)
+        except Exception:
+            logging.getLogger('nekori.send').exception('Send completion receiver failed')
         finally:
             if self._active is request:self._active=None
             if self._queue and not self._closed:QTimer.singleShot(0,self,self._start_next)

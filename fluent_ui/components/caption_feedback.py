@@ -266,7 +266,7 @@ class CaptionFeedback(QObject):
         if job['state'] in ACTIVE:
             self.pending=deque(k for k in self.pending if k!=key)
             if self.overlay==key:self.overlay=None;self.deadline.stop();self.next_overlay()
-        if job['state'] not in ACTIVE and (previous is None or previous['state']!=job['state']):
+        if job.get('announce',True) and job['state'] not in ACTIVE and (previous is None or previous['state']!=job['state']):
             if self.overlay!=key and key not in self.pending:self.pending.append(key)
             self.next_overlay()
         self.refresh()
@@ -282,7 +282,7 @@ class CaptionFeedback(QObject):
         if self.overlay is not None:return
         while self.pending:
             key=self.pending.popleft();job=self.host.named_tasks.get(key)
-            if job and job['state'] not in ACTIVE:
+            if job and job.get('announce',True) and job['state'] not in ACTIVE:
                 self.overlay=key
                 self.deadline.start(5500 if job['state'] in RETAINED else 3500 if job['state']=='success' else 2600,key)
                 break
@@ -412,10 +412,10 @@ class CaptionFeedback(QObject):
 
 
     @staticmethod
-    def _action_box(parent,info,primary,close):
+    def _action_box(parent,info,primary,close,abandon=None):
         box=QWidget(parent);layout=QHBoxLayout(box)
         layout.setContentsMargins(0,0,0,0);layout.setSpacing(6)
-        box.members=(info,primary,close);box.order=()
+        box.members=(info,primary,close) if abandon is None else (info,primary,abandon,close);box.order=()
         for widget in box.members:
             widget.setParent(box)
             policy=widget.sizePolicy();policy.setRetainSizeWhenHidden(False);widget.setSizePolicy(policy)
@@ -423,9 +423,8 @@ class CaptionFeedback(QObject):
 
     @staticmethod
     def _place_actions(box,right,center):
-        info,primary,close=box.members
-        # Details precede the task action; dismissal always stays far right.
-        order=(info,primary,close)
+        # Details precede task actions; dismissal always stays far right.
+        order=box.members
         layout=box.layout()
         if order!=box.order:
             for widget in box.members:layout.removeWidget(widget)
@@ -482,9 +481,11 @@ class CaptionFeedback(QObject):
             action=PushButton(row);action.setFixedHeight(22);line.addWidget(action)
             detail=TransparentToolButton(Icon.INFO,row);detail.setFixedSize(20,20);line.addWidget(detail)
             close=TransparentToolButton(Icon.CLOSE,row);close.setFixedSize(20,20);line.addWidget(close)
-            row.operations=self._action_box(row,detail,action,close)
-            close.clicked.connect(lambda:h.remove_task(key));action.clicked.connect(lambda:h._task_action(key));detail.clicked.connect(lambda:h._task_details(key))
-            for widget in (action,detail,close):widget.installEventFilter(self)
+            row.abandon=PushButton(row);row.abandon.setFixedHeight(22)
+            row.abandon.clicked.connect(lambda:self._abandon_task(key))
+            row.operations=self._action_box(row,detail,action,close,row.abandon)
+            close.clicked.connect(lambda:h.dismiss_task(key));action.clicked.connect(lambda:h._task_action(key));detail.clicked.connect(lambda:h._task_details(key))
+            for widget in (action,detail,row.abandon,close):widget.installEventFilter(self)
             h._named_widgets[key]=(row,icon,label,progress,count,action,detail,close)
             self.rows_layout.addWidget(row)
         row,icon,label,bar,count,action,detail,close=h._named_widgets[key]
@@ -499,8 +500,16 @@ class CaptionFeedback(QObject):
         action.setVisible(bool(job['cancel'] if active else job['resume']))
         action.setText(job['action_text'] or t('取消' if job['state']=='waiting' else '停止' if active else '继续'))
         self._sync_action_role(action,job)
-        detail.setVisible(bool(job['details']));detail.setToolTip(t('查看详情'));close.setVisible(not active)
+        row.abandon.setText(t('放弃任务'))
+        row.abandon.setFixedWidth(max(52,row.abandon.fontMetrics().horizontalAdvance(row.abandon.text())+16))
+        row.abandon.setVisible(not active and bool(job.get('abandon')))
+        detail.setVisible(bool(job['details']));detail.setToolTip(t('查看详情'));close.setVisible(not active and job.get('dismissible',True))
         row.setFixedHeight(34 if active else 56)
+
+    def _abandon_task(self,key):
+        job=self.host.named_tasks.get(key,{})
+        callback=job.get('abandon')
+        if job.get('state')=='interrupted' and callback:callback()
 
     def show_current_details(self,key=None):
         key=key or self.overlay or self.primary

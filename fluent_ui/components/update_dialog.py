@@ -4,7 +4,7 @@ import gc
 import threading
 import time
 
-from PySide6.QtCore import QEvent, QThread, Qt, Signal, QUrl, QTimer
+from PySide6.QtCore import QEvent, QThread, Qt, Signal, Slot, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QTextBrowser,
@@ -14,6 +14,7 @@ from fluent_ui.components.softframe import SoftframeProgress as ProgressBar
 from fluent_ui.components.controls import TextEdit
 from fluent_ui.components.controls import PrimaryPushButton, PushButton
 
+from services.crash_evidence import record_operation
 from services.i18n import t
 from services.update_service import Cancelled, RELEASES_URL, UpdateService, UpdateFailure, current_version
 from services.update_protocol import MANIFEST
@@ -22,6 +23,14 @@ from fluent_ui.visual import colors
 
 class UpdateWorker(QThread):
     progress = Signal(int)
+    settled = Signal()
+
+    @classmethod
+    def create(cls, operation, parent, *, kind):
+        record_operation('update_worker', kind, 'create')
+        worker = cls(operation, parent, kind=kind)
+        record_operation('update_worker', kind, 'ready')
+        return worker
 
     def __init__(self, operation, parent, *, kind="discover"):
         super().__init__(parent)
@@ -31,8 +40,28 @@ class UpdateWorker(QThread):
         self.result = None
         self.error = None
         self.cancelled = False
+        self._kind = kind
+        self._settled = False
+        self.finished.connect(self._settle, Qt.QueuedConnection)
+
+    @Slot()
+    def _settle(self):
+        # This object lives on the GUI thread. Windows may still be executing
+        # thread-local destructors when QThread.finished is first delivered.
+        if self._settled:
+            return
+        if not self.wait(0):
+            QTimer.singleShot(20, self, self._settle)
+            return
+        self._settled = True
+        record_operation('update_worker', self._kind, 'joined')
+        try:
+            self.settled.emit()
+        finally:
+            self.deleteLater()
 
     def run(self):
+        record_operation('update_worker', self._kind, 'started')
         try:
             self.result = self.operation(self.progress.emit)
         except Cancelled:
@@ -166,7 +195,7 @@ class UpdateDialog(dialogs.NekoriDialog):
         self.check_button.setEnabled(False)
         self.action_button.setEnabled(False)
         self.cancel_button.setVisible(cancellable or self.installing)
-        self.worker = UpdateWorker(operation, self, kind=kind)
+        self.worker = UpdateWorker.create(operation, self, kind=kind)
         self.worker.progress.connect(self.progress.setValue)
 
         def complete():
@@ -184,8 +213,7 @@ class UpdateDialog(dialogs.NekoriDialog):
                 self._error(worker.error, worker.failure_kind)
             else:
                 finished(worker.result)
-            worker.deleteLater()
-        self.worker.finished.connect(complete)
+        self.worker.settled.connect(complete)
         self.worker.start()
 
     def _error(self, error, kind='discover'):
