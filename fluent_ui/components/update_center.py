@@ -267,15 +267,14 @@ class UpdateCenter(QObject):
         self._give_discovery_cache(service)
         service.cancel.clear()
         self.auto_service = service
-        self.auto_worker = UpdateWorker(lambda _: service.check(), self, kind='discover')
-        self.auto_worker.finished.connect(self._complete_check)
+        self.auto_worker = UpdateWorker.create(lambda _: service.check(), self, kind='discover')
+        self.auto_worker.settled.connect(self._complete_check)
         self.set_check_state('checking')
         self.auto_worker.start()
 
     def _complete_check(self):
         worker, service = self.auto_worker, self.auto_service
         self.auto_worker = self.auto_service = None
-        worker.deleteLater()
         if self._source(service) != self._channel:
             self.check_finished.emit('cancelled', None, '')
             self._check_if_due()
@@ -369,7 +368,7 @@ class UpdateCenter(QObject):
     def _running_workers(self):
         pairs = [(self.auto_worker, self.auto_service)]
         pairs.extend((dialog.worker, dialog.service) for dialog in self.dialogs.values())
-        return [(worker, service) for worker, service in pairs if worker is not None and worker.isRunning()]
+        return [(worker, service) for worker, service in pairs if worker is not None]  # retained through queued join + result handoff
 
     def cancel_running_workers(self):
         running = self._running_workers()

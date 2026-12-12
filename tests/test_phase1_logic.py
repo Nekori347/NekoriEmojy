@@ -368,6 +368,9 @@ def test_main_and_quick_share_send_and_only_sent_hides(gallery, storage, tmp_pat
     assert quick.send_target_service is gallery.send_target_service
     assert gallery.last_send_result == quick.last_send_result == outcome
     assert hide.call_count == hide_quick.call_count == (1 if outcome == SendResult.SENT else 0)
+    # History is intentionally persisted after the completion callback.
+    if outcome != SendResult.COPY_FAILED:
+        service._history_tail.result(timeout=5)
     assert recent.call_count == (0 if outcome == SendResult.COPY_FAILED else 2)
     assert quick.feedback_host is not gallery.feedback_host
     if outcome == SendResult.COPIED_ONLY:

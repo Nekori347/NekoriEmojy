@@ -168,8 +168,14 @@ class ImportQueue(QObject):
             source=request.source_kind if request.source_kind!='unknown' else self._source_kind(request.sources)
             request.source_kind=source
             record_import(request.id,'worker_create',source=source,recovery=bool(request.phase))
-            worker=self.worker=ImportThread(request.sources,self.storage,request.target.parent_node,
-                delete_after=request.delete_after,insert_position=position,parent=self)
+            try:
+                worker=self.worker=ImportThread(request.sources,self.storage,request.target.parent_node,
+                    delete_after=request.delete_after,insert_position=position,parent=self)
+            except Exception:
+                # A Python exception here leaves no worker to emit finished/destroyed.
+                self.current=None
+                self._launch_failed(request,header,'worker_create')
+                continue
             record_import(request.id,'worker_ready',source=source,recovery=bool(request.phase))
             worker.job_id=request.id;worker.duplicate_resolver=lambda old,new:self._ask_duplicate(request,old,new)
             worker.duplicate_batch_resolver=lambda candidates:self._ask_batch(request,candidates)
@@ -187,7 +193,38 @@ class ImportQueue(QObject):
             if not hasattr(app, '_active_import_queues'):
                 app._active_import_queues=set()
             app._active_import_queues.add(self)
-            self.changed.emit(request.id);worker.start(QThread.LowPriority);return
+            self.changed.emit(request.id)
+            try:
+                worker.start(QThread.LowPriority)
+            except Exception:
+                # A wrapper can fail after native launch. Never dispose a live
+                # worker or commit its result twice; finished still owns it.
+                if worker.isRunning() or worker.isFinished():
+                    return
+            else:
+                if worker.isRunning() or worker.isFinished():
+                    return
+            # Native start can also return without creating a thread. Keep the
+            # normal destroyed -> advance boundary even for a never-started worker.
+            self._launch_failed(request,header,'worker_ready')
+            worker.deleteLater()
+            return
+
+    def _launch_failed(self,request,header,stage):
+        from services.crash_evidence import record_import
+        record_import(request.id,stage,'unexpected',source=request.source_kind)
+        # No import ran. Keep the checkpoint and let the user retry local files.
+        request.state='interrupted'
+        if header.get('unsupported'):
+            request.state='waiting_source'
+            request.phase='此任务需要重新提供来源，不能安全重放'
+            request.sources.clear()
+        elif header.get('delete_after'):
+            request.phase='删除来源任务需人工核对，不能自动重放'
+        else:
+            request.phase='发现未完成任务，请确认后继续'
+        if self.worker is None:
+            self.changed.emit(request.id)
 
     def _progress(self,request,done,total):
         request.done=done;request.total=total;self.changed.emit(request.id)

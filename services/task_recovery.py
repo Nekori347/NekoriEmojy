@@ -33,6 +33,16 @@ class ImportCheckpoint:
             return [(r[0], json.loads(r[1])) for r in db.execute(
                 "SELECT task_id,payload FROM task_checkpoints WHERE unit_id='' AND kind='import'")]
 
+    @staticmethod
+    def dismissed_notifications(index):
+        return {task_id for task_id, value in ImportCheckpoint.discover(index)
+                if value.get('notification_dismissed')}
+
+    def dismiss_notification(self, dismissed=True):
+        # A UI acknowledgement is not abandonment; keep the manifest and units.
+        with self.index.connect(search=False) as db:
+            write_checkpoint(db, (self.id, ''), notification_dismissed=dismissed)
+
     def create(self, sources, target, before, delete_after):
         value = dict(sources=[str(Path(s).absolute()) for s in sources], parent=target.parent_node, before=before,
                      position=0 if target.insert_position is None else target.insert_position,

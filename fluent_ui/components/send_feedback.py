@@ -13,7 +13,7 @@ def show_send_feedback(host,result,outcome=None):
         host.toast(t('已提交粘贴操作'),t('请在目标窗口确认接收结果。'),kind='success')
     elif result==SendResult.COPY_FAILED:
         host.notice(t('复制失败'),t('无法将表情写入剪贴板'),error=True,details=details)
-    elif outcome and outcome.reason=='clipboard_changed':
+    elif result==SendResult.CANCELLED or (outcome and outcome.reason=='clipboard_changed'):
         host.notice(t('发送已停止'),t('剪贴板内容已变化，未向目标窗口粘贴。'),error=True,details=details)
     elif outcome and outcome.reason not in ('no_target',):
         host.notice(t('自动粘贴未完成'),t('表情已复制，可手动粘贴。'),error=True,details=details)

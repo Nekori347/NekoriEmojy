@@ -418,13 +418,27 @@ def refresh_candidate(candidate):
 def breadcrumb(event, **fields):
     """Internal event codes and scalar counts only; never accept user text."""
     if event not in {'startup','shutdown','window_show','window_hide','window_state',
-                     'window_environment','task_state','exception'}:return
+                     'window_environment','task_state','exception','send_result','update_worker'}:return
     safe = {key:value for key,value in fields.items()
             if key in {'count','duration_ms','events','kind','state','phase','role'}
             and (isinstance(value,(int,float,bool)) or
                  (isinstance(value,str) and re.fullmatch(r'[A-Za-z_]{1,32}',value)))}
     with _context_lock:
         _recent.append(dict(time=round(time.monotonic(),3),event=event,**safe))
+
+
+def record_operation(event, kind, phase, *, state='none', duration_ms=0):
+    """Record only compact internal codes. Never include handles, paths or user data."""
+    if event not in ('update_worker', 'send_result'):
+        return
+    if not all(isinstance(code, str) and re.fullmatch(r'[A-Za-z_]{1,32}', code)
+               for code in (kind, phase, state)):
+        return
+    breadcrumb(event, kind=kind, phase=phase, state=state, duration_ms=duration_ms)
+    if _installed:
+        logging.getLogger('nekori.crash_evidence').info(
+            '%s kind=%s phase=%s state=%s elapsed_ms=%d pid=%s session=%s',
+            event, kind, phase, state, duration_ms, os.getpid(), _session['id'] if _session else 'none')
 
 
 def context_snapshot():

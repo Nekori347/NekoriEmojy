@@ -984,6 +984,8 @@ class GalleryInterface(QWidget):
         self.ocr.changed.connect(self._schedule_task_refresh)
         self.imports.files_finished.connect(self._queued_files_finished)
         self.imports.resources_committed.connect(self._queued_resources_committed)
+        from services.task_recovery import ImportCheckpoint
+        self._dismissed_recovery_notices=ImportCheckpoint.dismissed_notifications(self.storage.index)
         self.imports.restore(self)
         self._delete_worker = None
         QApplication.instance().aboutToQuit.connect(self._wait_for_deletion)
@@ -3122,7 +3124,12 @@ class GalleryInterface(QWidget):
 
     def _sync_background_tasks(self):
         host=self.feedback_host
+        deferred=[]
         for key,request in tuple(self.imports.requests.items()):
+            if key in self._dismissed_recovery_notices and request.state in {'interrupted','waiting_source'}:
+                deferred.append(key)
+                if key in host.named_tasks:host.remove_task(key)
+                continue
             job=self.ocr.jobs.get(key,{})
             state=request.state;details='\n'.join(request.errors)
             caption=None
@@ -3146,7 +3153,7 @@ class GalleryInterface(QWidget):
                 outcome='error' if state=='failed' else 'cancelled' if state=='cancelled' else 'partial' if request.failed else 'success'
                 done=request.done;total=request.total
             if getattr(request,'kept',0):summary+=' · '+t('其中保留独立条目 {count} 张').format(count=request.kept)
-            if request.kind=='migration' and state not in {'recognizing','decision','finalizing'}:
+            if request.kind=='migration' and state not in {'recognizing','decision','finalizing','interrupted','waiting_source','ocr_interrupted'}:
                 title=t('等待 Suzu 迁移') if state=='waiting' else t('正在 Suzu 迁移') if state=='running' else (t('Suzu 迁移部分完成') if request.failed else t('Suzu 迁移完成')) if state=='completed' else t('Suzu 迁移失败') if state=='failed' else t('Suzu 迁移已停止')
                 if state in {'waiting','running'}:
                     # The task title is the only persistent text bound to this
@@ -3169,7 +3176,16 @@ class GalleryInterface(QWidget):
                 cancel=lambda k=key:self.imports.cancel(k),details=details.strip(),
                 resume=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._recovery_options(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
                 action_text=t('查看恢复选项') if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
+                abandon=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._confirm_abandon_recovery(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
+                dismiss=(lambda k=key:self._dismiss_import_recovery(k)) if state in {'interrupted','waiting_source'} else None,
                 phase=request.phase if request.phase in {'恢复分类关系','整理资源顺序','完成迁移收尾'} else state)
+        group='deferred_import_recovery'
+        if deferred:
+            host.upsert_task(group,t('未完成任务'),content=str(len(deferred)),state='info',
+                kind='import',resume=self._deferred_import_recovery,action_text=t('查看恢复选项'),
+                announce=False,dismissible=False)
+        elif group in host.named_tasks:
+            host.remove_task(group)
         for key,job in tuple(self.ocr.jobs.items()):
             if key in self.imports.requests:continue
             if job['state'] in {'completed','cancelled'} and key not in self.ocr.session_jobs:continue
@@ -3184,7 +3200,88 @@ class GalleryInterface(QWidget):
                 resume=lambda k=key:self._recovery_options(k,'ocr')
                 if job.get('error'):content+='\n'+str(job['error'])
             host.upsert_task(key,title,current=done,total=job.get('total',0),state=outcome,content=content,kind='ocr',
-                cancel=lambda k=key:self.ocr.cancel(job_id=k),resume=resume,details=job.get('error',''),phase=state)
+                cancel=lambda k=key:self.ocr.cancel(job_id=k),resume=resume,details=job.get('error',''),phase=state,
+                abandon=(lambda k=key:self._confirm_abandon_recovery(k,'ocr')) if state in {'interrupted','waiting_source'} else None)
+
+    def _dismiss_import_recovery(self,key):
+        import sqlite3
+        from services.task_recovery import ImportCheckpoint
+        try:
+            ImportCheckpoint(self.storage,key).dismiss_notification()
+        except (OSError,sqlite3.Error,ValueError):
+            self.show_error(t('保存设置失败'))
+            return False
+        self._dismissed_recovery_notices.add(key)
+        self._schedule_task_refresh()
+        return True
+
+    def _deferred_import_recovery(self):
+        from fluent_ui.components.dialogs import NekoriDialog
+        from PySide6.QtWidgets import QListWidget
+        from pathlib import Path
+        keys=[key for key,request in self.imports.requests.items()
+              if key in self._dismissed_recovery_notices and request.state in {'interrupted','waiting_source'}]
+        if not keys:return
+        dialog=NekoriDialog(self.window(),t('未完成任务'))
+        listing=QListWidget(dialog)
+        listing.setMinimumHeight(126)
+        for index,key in enumerate(keys,1):
+            request=self.imports.requests[key]
+            filename=Path(request.sources[0]).name if request.sources else t('发现未完成导入任务')
+            listing.addItem(f'{index}. {filename} · {request.done}/{request.total}')
+        listing.setCurrentRow(0)
+        dialog.add_widget(listing)
+        def open_task(*_):
+            row=listing.currentRow()
+            if 0<=row<len(keys):
+                dialog.accept()
+                self._recovery_options(keys[row],'import')
+        listing.itemDoubleClicked.connect(open_task)
+        dialog.add_button('查看恢复选项',on_click=open_task)
+        def abandon_selected():
+            row=listing.currentRow()
+            if not 0<=row<len(keys) or not self._confirm_abandon_recovery(keys[row],'import',dialog):return
+            keys.pop(row);listing.takeItem(row)
+            for index in range(listing.count()):
+                item=listing.item(index)
+                item.setText(f'{index+1}. '+item.text().split('. ',1)[1])
+            if not keys:dialog.accept()
+        dialog.add_button('放弃任务',role='danger',on_click=abandon_selected)
+        dialog.add_button('关闭',on_click=dialog.reject)
+        dialog.setModal(False)
+        dialog.show()
+        self._deferred_recovery_dialog=dialog
+
+    def _confirm_abandon_recovery(self,key,kind,parent=None):
+        import sqlite3
+        from fluent_ui.components.dialogs import NekoriDialog
+        service=self.imports if kind=='import' else self.ocr
+        def pending():
+            if kind=='import':
+                request=self.imports.requests.get(key)
+                state=request.state if request else None
+            else:
+                state=self.ocr.jobs.get(key,{}).get('state')
+            return state in {'interrupted','waiting_source'}
+        if not pending():return False
+        dialog=NekoriDialog(parent or self.window(),t('放弃任务'))
+        dialog.add_hint('放弃后将不再继续此任务，已完成的内容和源文件会保留。')
+        keep=dialog.add_button('保留任务',on_click=dialog.reject)
+        drop=dialog.add_button('放弃任务',role='danger',on_click=dialog.accept)
+        drop.setAutoDefault(False)
+        keep.setDefault(True);keep.setFocus()
+        confirmed=dialog.exec()==dialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if not confirmed or not pending():return False
+        try:
+            service.abandon(key)
+        except (RuntimeError,OSError,sqlite3.Error,ValueError) as exc:
+            self.show_error(t(str(exc)))
+            return False
+        self._dismissed_recovery_notices.discard(key)
+        self._sync_background_tasks()
+        if key in self.feedback_host.named_tasks:self.feedback_host.remove_task(key)
+        return True
 
     def _recovery_options(self,key,kind):
         from fluent_ui.components.dialogs import NekoriDialog
@@ -3199,10 +3296,19 @@ class GalleryInterface(QWidget):
             try:service.resume(key)
             except RuntimeError as exc:
                 label.setText(t(str(exc)));return
+            if kind=='import' and key in self._dismissed_recovery_notices:
+                import sqlite3
+                from services.task_recovery import ImportCheckpoint
+                try:ImportCheckpoint(self.storage,key).dismiss_notification(False)
+                except (OSError,sqlite3.Error,ValueError):
+                    self.show_error(t('保存设置失败'))
+                self._dismissed_recovery_notices.discard(key)
             dialog.accept()
         dialog.add_button('继续任务',on_click=resume,enabled=not reason)
         dialog.add_button('暂不继续',on_click=dialog.reject)
-        dialog.add_button('放弃任务',role='danger',on_click=lambda:(service.abandon(key),dialog.accept()))
+        def abandon():
+            if self._confirm_abandon_recovery(key,kind,dialog):dialog.accept()
+        dialog.add_button('放弃任务',role='danger',on_click=abandon)
         dialog.setModal(False);dialog.setWindowModality(Qt.NonModal)
         dialog.show();self._recovery_dialog=dialog
 

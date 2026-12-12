@@ -509,7 +509,7 @@ class QuickPanel(QWidget):
         self.feedback_host = local
         self.last_send_result = result
         self.send_finished.emit(result)
-        if result != SendResult.COPY_FAILED:
+        if result in (SendResult.SENT, SendResult.COPIED_ONLY):
             self._cached_query = self._cached_results = None
         if result == SendResult.SENT:
             local.dismiss()
@@ -545,7 +545,10 @@ class QuickPanel(QWidget):
         self._activation_guard = False
 
     def show_at_cursor(self, *, search_text=None):
-        self.send_target_service.capture_foreground()
+        if search_text is not None and self.config.get(browse_focus.KEY, False):
+            self.send_target_service.capture_before_edit()
+        else:
+            self.send_target_service.capture_foreground()
         # 每次唤醒时读取最新的宽高配置
         w = self.config.get("quick_panel_width", 360)
         h = self.config.get("quick_panel_height", 480)

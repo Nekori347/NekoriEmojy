@@ -324,3 +324,12 @@ def test_orphaned_owned_staging_is_bounded_unknown_files_preserved(isolated):
     exports.generate_pending_reports()
     assert not list(folder.glob('.session-*.zip.part'))
     assert unknown.read_bytes()==b'private'
+
+def test_fatal_python_traceback_is_not_reported_as_native_stack(isolated):
+    candidate=seed('Windows fatal exception: access violation\nCurrent thread 0x0000:\n  File "demo.py", line 1')
+    exports.generate_pending_reports()
+    with zipfile.ZipFile(exports.report_path(candidate['session']['id'])) as archive:
+        report=json.loads(archive.read('report.json'))
+        assert report['fatal_python_stack_available'] is True
+        assert report['native_stack_available'] is False
+        assert report['symbolized_native_stack_available'] is False
