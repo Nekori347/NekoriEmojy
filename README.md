@@ -1,6 +1,6 @@
 [简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-# NekoriEmojy
+# <img src="docs/media/nekoriemojy-logo.png" alt="" width="34" height="34"> NekoriEmojy
 
 一个用于 Windows 的本地表情管理工具。
 
