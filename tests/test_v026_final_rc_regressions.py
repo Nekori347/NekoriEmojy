@@ -52,16 +52,16 @@ def test_recent_changes_preserve_other_projections_and_position(case, monkeypatc
     assert gallery.entry_model.snapshots[recent] == (None, position)
     assert gallery._view_signature() == normal
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[1::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[1::-1])
 
     gallery.toggle_recent_view(False)
     quick._on_card_clicked(paths[2])
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[2::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[2::-1])
     normal_contents = gallery.entry_model.snapshots[normal]
     brief_position = gallery._position()
     storage.add_recent_image(paths[3])
-    assert [r['path'] for r in gallery._entries] == paths[::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[::-1])
     assert gallery.entry_model.snapshots[normal] is normal_contents
     assert gallery._position()[1] == brief_position[1]
 
@@ -69,7 +69,7 @@ def test_recent_changes_preserve_other_projections_and_position(case, monkeypatc
     config.set('recent_limit', 2)
     window.on_settings_changed('recent_limit')
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[3:1:-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[3:1:-1])
 
 
 @pytest.mark.parametrize('was_animated', [False, True])

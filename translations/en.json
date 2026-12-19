@@ -1,4 +1,9 @@
 {
+  "表情已变更，未执行粘贴。请重新选择。": "The selected emote changed. Nothing was pasted. Choose it again.",
+  "表情库已切换，未执行粘贴。请重新选择。": "The library changed. Nothing was pasted. Choose the emote again.",
+  "未执行粘贴，请重新选择。": "Nothing was pasted. Choose the emote again.",
+  "无法刷新表情，仍可使用当前列表。": "Could not refresh emotes. The current list is still available.",
+  "无法加载表情": "Could not load emotes",
   "常用表情": "Frequently used",
   "暂无常用表情": "No frequently used emotes yet",
   "正在读取常用表情…": "Loading frequently used emotes…",

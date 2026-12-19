@@ -835,6 +835,7 @@ class GalleryInterface(QWidget):
     representative_changed = Signal(str)
     location_read = Signal(object, object)
     frequent_read = Signal(object, object)
+    recent_read = Signal(object, object)
 
     def __init__(self, storage_service, clipboard_service, config_service, parent=None, *, send_target_service=None, defer_background=False):
         super().__init__(parent=parent)
@@ -845,6 +846,10 @@ class GalleryInterface(QWidget):
         self._frequent_entries = None
         self._frequent_future = None
         self._frequent_again = False
+        self._recent_paths = ()
+        self._recent_future = None
+        self._recent_again = False
+        self.recent_read.connect(self._apply_recent_read, Qt.QueuedConnection)
         self.frequent_read.connect(self._apply_frequent_read, Qt.QueuedConnection)
         self.location_read.connect(self._apply_location_read, Qt.QueuedConnection)
         QApplication.instance().aboutToQuit.connect(self.stop_location_reads)
@@ -1380,7 +1385,9 @@ class GalleryInterface(QWidget):
         node_id = node_id or ALL_RESOURCES
         if node_id != ROOT and node_id not in self.sidebar.tree._node_records:
             node_id = ALL_RESOURCES
-        if not force and node_id == self.current_node and self.content_scope_node() == node_id and self._view_state_is_default() and self.scroll_area.isEnabled():
+        if (not force and node_id == self.current_node and self.content_scope_node() == node_id
+                and self._view_state_is_default() and self.scroll_area.isEnabled()
+                and self._view_signature_at_build == self._view_signature()):
             self.finish_selection()
             return
         if node_id != self.current_node:
@@ -1416,6 +1423,7 @@ class GalleryInterface(QWidget):
 
     def _execute_search(self):
         self._request_frequent_read()
+        self._request_recent_read()
         self.refresh_content()
 
     def _ocr_text_changed(self,rid):
@@ -1448,7 +1456,7 @@ class GalleryInterface(QWidget):
             if self._resource_lens == 'frequent':
                 return [entry for entry in self._frequent_entries or () if matches(entry)]
             entries = {e['path']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
-            return [dict(entries[path], _parent=ROOT, _depth=0) for path in self.storage.get_recent_images()
+            return [dict(entries[path], _parent=ROOT, _depth=0) for path in self._recent_paths
                     if path in entries and matches(entries[path])]
         def collect(parent, depth):
             result = []
@@ -1565,12 +1573,57 @@ class GalleryInterface(QWidget):
             self._frequent_entries = None
             self.entry_model.invalidate_projections(lens='frequent')
             self._request_frequent_read()
+        elif lens == 'recent':
+            self.entry_model.invalidate_projections(lens='recent')
+            self._request_recent_read()
         self.refresh_content()
 
     def _recent_changed(self):
         self.entry_model.invalidate_projections(lens='recent')
-        if self._recent_view and not self.search_keyword.strip():
-            self.refresh_content(reason='recent')
+        self._request_recent_read()
+
+    def _request_recent_read(self):
+        if not self._recent_view or self.search_keyword.strip() or self._location_executor is None:
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_recent_read = True
+            return
+        if self._recent_future is not None:
+            self._recent_again = True
+            return
+        self._recent_again = False
+        index = self.storage.index
+        limit = self.config.get('recent_limit', 30)
+        future = self._location_executor.submit(self.storage.get_recent_images, limit)
+        self._recent_future = future
+        future.add_done_callback(lambda done: self.recent_read.emit((index, limit), done))
+
+    def _apply_recent_read(self, scope, future):
+        if future is not self._recent_future:
+            return
+        self._recent_future = None
+        index, limit = scope
+        if index is not self.storage.index or not self._recent_view or self.search_keyword.strip():
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_recent_read = True
+            return
+        if limit != self.config.get('recent_limit', 30):
+            self._request_recent_read()
+            return
+        try:
+            paths = tuple(future.result())
+        except Exception as error:
+            if not future.cancelled():
+                self.show_error(t('无法访问资源库'), str(error))
+        else:
+            if paths != self._recent_paths:
+                self._recent_paths = paths
+                self.entry_model.invalidate_projections(lens='recent')
+                self.refresh_content(reason='recent')
+        finally:
+            if self._recent_again:
+                self._request_recent_read()
 
     def _usage_changed(self):
         self.entry_model.invalidate_projections(lens='frequent')
@@ -1645,10 +1698,14 @@ class GalleryInterface(QWidget):
         executor, self._location_executor = self._location_executor, None
         self._location_future = None
         self._frequent_future = None
+        self._recent_future = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
 
     def resume_library_reads(self):
+        if getattr(self, '_deferred_recent_read', False):
+            self._deferred_recent_read = False
+            self._request_recent_read()
         if getattr(self, '_deferred_frequent_read', False):
             self._deferred_frequent_read = False
             self._request_frequent_read()
@@ -1667,11 +1724,12 @@ class GalleryInterface(QWidget):
             return
         if self._location_future is not None:
             self._location_future.cancel()
-        self.preview_controller.cancel()
-        self.scroll_area.setEnabled(False)
-        self.command_bar.setEnabled(False)
-        self.tag_panel.setEnabled(False)
         signature = self._view_signature()
+        # A same-scope read may refresh data without disabling the current view.
+        # Leave a different scope inert until the requested location is known.
+        if signature != self._view_signature_at_build:
+            self.preview_controller.cancel()
+            self._set_location_interactive(False)
         revision = self.storage.index.search_revision
         future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
                     self.content_scope_node(), frozenset(self._expanded_nodes), dict(self.entry_model.direct))
@@ -1693,10 +1751,26 @@ class GalleryInterface(QWidget):
         try:
             direct, counts, tag_usage = future.result()
         except Exception as error:
-            self.show_error(t('无法访问资源库'), str(error))
+            if signature != self._view_signature_at_build:
+                # Do not make an old category's cards interactive in the newly
+                # selected location. Clear that stale projection and allow retry.
+                self.clear_gallery()
+                self._entries = []
+                self._view_signature_at_build = None
+                self._reconcile_selection()
+                self._layout_position((None, 0))
+                self._update_placeholder()
+            self._set_location_interactive(True)
+            if not future.cancelled():
+                self.show_error(t('无法访问资源库'), str(error))
             return
         self.entry_model.direct.update(direct)
         self.refresh_content(location_anchor=anchor, prepared=(counts, tag_usage))
+
+    def _set_location_interactive(self, enabled):
+        self.scroll_area.setEnabled(enabled)
+        self.command_bar.setEnabled(enabled)
+        self.tag_panel.setEnabled(enabled)
 
     def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, prepared=None):
         """Rebuild the entry list; `anchor` keeps one entry fixed on screen.
@@ -1707,9 +1781,7 @@ class GalleryInterface(QWidget):
         if self._location_future is not None:
             self._location_future.cancel()
             self._location_future = None
-        self.scroll_area.setEnabled(True)
-        self.command_bar.setEnabled(True)
-        self.tag_panel.setEnabled(True)
+        self._set_location_interactive(True)
         nodes = self.sidebar.tree._node_records
         if self.current_node != ROOT and self.current_node not in nodes:
             self.current_node = ROOT
@@ -2089,8 +2161,9 @@ class GalleryInterface(QWidget):
         if key==Qt.Key_Home:bar.setValue(bar.minimum())
         elif key==Qt.Key_End:bar.setValue(bar.maximum())
         elif self.mode=='normal' and self.config.get('gallery_click_action','select')=='select' and len(self.selected_keys)==1:
-            paths=self.get_selected_paths()
-            if len(paths)==1:self.use_resource(paths[0])
+            entries = self._selected_entries()
+            if len(entries) == 1 and entries[0]['kind'] == 'resource':
+                self._activate_resource_entry(entries[0])
 
     def consume_escape(self):
         if self.mode == 'manage' or self.selected_keys or self.tag_panel.flow.selected():
@@ -2260,13 +2333,15 @@ class GalleryInterface(QWidget):
             card = EmojiCard(entry['path'], size=size, frame=frame, load_image=False,
                              availability=self.storage.availability,status=entry.get('status'))
             card.entry_id = entry['id']
+            card.entry_index = self.storage.index
             card.drag_payload_provider = lambda path, w=card: self._drag_from_entry(w.content_entry, path)
             card.drag_sources_provider = self._resource_sources
             card.drag_identity_provider = self._resource_drag_snapshot
             card.recycle_requested.connect(self._recycle_drag_completed)
             card.customContextMenuRequested.connect(lambda pos, w=card: self.show_context_menu(w, pos))
-            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(w.content_entry, mods))
-            card.activated.connect(self.use_resource)
+            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(w.content_entry, mods, index=w.entry_index))
+            card.double_clicked.connect(lambda key, mods, w=card: self._resource_double_clicked(w.content_entry, mods, w.entry_index))
+            card.activated.connect(lambda key, w=card: self._activate_resource_entry(w.content_entry, index=w.entry_index))
             card.drag_started.connect(self._show_drag_cancel)
             card._drag_cleanup=self._hide_drag_cancel
             card.drag_finished.connect(self._hide_drag_cancel)
@@ -2448,8 +2523,12 @@ class GalleryInterface(QWidget):
             if hasattr(self, 'btn_back_top'):
                 self._update_back_top()
             self._schedule_responsive_layout()
-        if obj == self.scroll_area.viewport() and event.type() == event.Type.Wheel:
-            if QApplication.keyboardModifiers() & Qt.ControlModifier:
+        if event.type() == QEvent.Wheel and (obj == self.scroll_area.viewport()
+                or getattr(obj, 'property', lambda *_: False)('galleryDropSurface')):
+            for card in self.renderer.active.values():
+                if isinstance(card, EmojiCard):
+                    card.cancel_pointer_press()
+            if obj == self.scroll_area.viewport() and QApplication.keyboardModifiers() & Qt.ControlModifier:
                 delta = event.angleDelta().y()
                 step = 10 if delta > 0 else -10
                 current = self.config.get("thumbnail_size", 120)
@@ -2462,7 +2541,7 @@ class GalleryInterface(QWidget):
     # ==================================================================
     # Activation
     # ==================================================================
-    def on_image_clicked(self, image_path, modifiers=Qt.NoModifier):
+    def on_image_clicked(self, image_path, modifiers=Qt.NoModifier, *, expected=None):
         self.setFocus(Qt.MouseFocusReason)
         if (self.mode != 'manage' and len(self.selected_keys) <= 1
                 and modifiers == Qt.NoModifier
@@ -2473,9 +2552,22 @@ class GalleryInterface(QWidget):
             if self.selected_keys:
                 self._drop_selection_only()
             self._selection_parents.pop(image_path,None)
-            self.use_resource(image_path)
+            self.use_resource(image_path, expected=expected)
             return
         self._select_key(image_path,modifiers)
+
+    def _activate_resource_entry(self, entry, *, index=None):
+        if len(self.selected_keys) <= 1:
+            self.use_resource(entry['path'], expected=(entry['id'], self.storage.index if index is None else index))
+
+    def _resource_double_clicked(self, entry, modifiers, index):
+        if self.mode == 'manage':
+            return
+        if self.config.get('gallery_click_action', 'select') == 'send' or modifiers:
+            self._entry_clicked(entry, modifiers, index=index)
+        else:
+            # Select mode: first release selected the card, second release sends once.
+            self._activate_resource_entry(entry, index=index)
 
     def _select_key(self,key,modifiers):
         self._explicit_selection=bool(modifiers & (Qt.ControlModifier|Qt.ShiftModifier)) or self.mode=='manage'
@@ -2492,15 +2584,16 @@ class GalleryInterface(QWidget):
             self._select_single(key)
         self._last_clicked_key=key
 
-    def _send_to_clipboard(self, image_path):
+    def _send_to_clipboard(self, image_path, *, expected=None):
         def completed(result):
             outcome = getattr(self.send_target_service, 'last_outcome', None)
             if result == SendResult.COPY_FAILED and getattr(outcome, 'reason', None) == 'resource_missing':
                 self._handle_missing_click(image_path)
             else:
                 self._on_send_finished(result)
+        guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
         self.send_target_service.send(image_path, self.clipboard, self.storage,
-                                      completed, self.config.get('recent_limit', 30))
+                                      completed, self.config.get('recent_limit', 30), **guard)
 
     def _on_send_finished(self, result):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)
@@ -2930,7 +3023,8 @@ class GalleryInterface(QWidget):
         single = len(paths) == 1
         context = self._action_context(paths, revalidate=True)
         if self.mode == 'normal' and ActionPolicy.enabled('send', context):
-            action(FIF.SEND, '发送表情', lambda: self.use_resource(path))
+            expected = widget.entry_id, self.storage.index
+            action(FIF.SEND, '发送表情', lambda: self.use_resource(path, expected=expected))
             menu.addSeparator()
         from fluent_ui.components.category_menu import CategoryTargetMenu
         nodes = self.storage.index.nodes()
@@ -4156,13 +4250,15 @@ class GalleryInterface(QWidget):
         self.refresh_content(anchor=anchor, first_key=node_id)
         self._save_view_state()
 
-    def _entry_clicked(self, entry, modifiers):
+    def _entry_clicked(self, entry, modifiers, *, index=None):
+        if index is not None and index is not self.storage.index:
+            return
         key = self._entry_key(entry)
         self._selection_parents[key] = entry['_parent']
         if entry['kind'] == 'node':
             self._select_key(key, modifiers)
         else:
-            self.on_image_clicked(key, modifiers)
+            self.on_image_clicked(key, modifiers, expected=(entry['id'], self.storage.index))
 
     def _select_single(self, key):
         changed=self.selected_keys ^ {key}
@@ -4172,12 +4268,15 @@ class GalleryInterface(QWidget):
         self._last_clicked_key=key
         self._commit_selection_visuals(changed)
 
-    def use_resource(self, path):
-        if self.mode == 'manage':
+    def use_resource(self, path, *, expected=None):
+        if (self.mode == 'manage' or getattr(self.storage, '_library_switching', False)
+                or expected is not None and expected[1] is not self.storage.index):
             return
-        # The sender confirms the leaf at the real action boundary, on its
-        # existing preparation worker. Do not make GUI wait on the same disk.
-        self._send_to_clipboard(path)
+        # The sender rechecks the gesture's identity on the preparation worker.
+        if expected is None:
+            self._send_to_clipboard(path)
+        else:
+            self._send_to_clipboard(path, expected=expected)
 
     def _sort_for_node(self, node_id):
         return self._content_sorts.get(node_id, 'recent_added' if node_id == ROOT else 'manual')

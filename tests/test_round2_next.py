@@ -19,11 +19,15 @@ def test_single_notice_has_persistent_expand_entry(surface):
 
 
 def test_drag_end_drops_transient_hover_not_multi_selection(gallery, monkeypatch):
+    from test_phase2_interaction import wait_until
     g,storage,parent,children,paths=gallery
+    assert wait_until(lambda: g._location_future is None and
+                      any(hasattr(c, 'image_path') for c in g._all_card_widgets))
     card=next(c for c in g._all_card_widgets if hasattr(c,'image_path'))
     g.selected_keys=set(paths[:2]);g._commit_selection_visuals()
     card.set_hovered(True)
-    card._drag_start_pos=__import__('PySide6.QtCore',fromlist=['QPoint']).QPoint(1,1)
+    QApplication.sendEvent(card, QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(1, 1), QPointF(1, 1),
+                                                Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
     monkeypatch.setattr('services.external_drag.execute_resource_drag',lambda drag:False)
     event=QMouseEvent(QMouseEvent.MouseMove,QPointF(40,30),QPointF(40,30),Qt.NoButton,Qt.LeftButton,Qt.NoModifier)
     QApplication.sendEvent(card,event)
@@ -71,8 +75,10 @@ def test_progress_press_reaches_window_move(surface, monkeypatch):
 
 def test_tab_double_click_enters_category_once(gallery):
     from PySide6.QtTest import QTest
+    from test_phase2_interaction import wait_until
     g,s,parent,children,paths=gallery
     tabs=g.category_tabs
+    assert wait_until(lambda: g._location_future is None and children[0] in g._tab_nodes)
     index=g._tab_nodes.index(children[0])
     calls=[];original=g.set_node
     g.set_node=lambda node:(calls.append(node),original(node))[-1]
@@ -157,6 +163,11 @@ def test_only_successful_send_plays_once(surface,monkeypatch,outcome):
     service.send(surface.paths[0],clipboard,surface.storage,result.append)
     while pending:pending.pop(0)()
     assert result==[{'sent':SendResult.SENT,'copy':SendResult.COPIED_ONLY,'failed':SendResult.COPY_FAILED}[outcome]]
+    from PySide6.QtCore import QTimer
+    from test_phase2_interaction import wait_until
+    delivered = []
+    QTimer.singleShot(0, lambda: delivered.append(True))
+    assert wait_until(lambda: delivered and (outcome != 'sent' or play.call_count >= 1))
     assert play.call_count==int(outcome=='sent')
 
 

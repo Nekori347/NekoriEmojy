@@ -43,9 +43,10 @@ def test_geometry_hit_updates_only_old_and_new_hover(monkeypatch):
     assert owner._hover_card is None
     clicks, activations = [], []
     first.clicked.connect(lambda *args: clicks.append(args))
-    first.activated.connect(activations.append)
+    first.double_clicked.connect(lambda path, _: activations.append(path))
     QTest.mouseClick(first, Qt.LeftButton)
     QTest.mouseDClick(first, Qt.LeftButton)
+    QTest.mouseRelease(first, Qt.LeftButton)
     assert clicks and activations == ['first.png'] and first.is_selected
     owner.deleteLater()
     app.processEvents()

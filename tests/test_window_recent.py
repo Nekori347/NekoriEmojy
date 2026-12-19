@@ -1,6 +1,6 @@
 """Shared Recent projection and stop-notice regression on disposable data."""
 from PySide6.QtCore import Qt
-from test_phase2_interaction import surface,settle
+from test_phase2_interaction import surface,settle,wait_until
 from test_l1_l3_interaction import settings
 
 
@@ -10,17 +10,18 @@ def test_recent_shared_updates_and_returns_to_category_context(surface):
     g.toggle_recent_view(True);settle(s.app)
     assert not g._entries and g.placeholder.text()=='暂无最近使用的表情'
     s.storage.add_recent_image(s.paths[0]);s.storage.add_recent_image(s.paths[1]);settle(s.app)
-    assert [e['path'] for e in g._entries]==s.storage.get_recent_images()==[s.paths[1],s.paths[0]]
+    assert wait_until(lambda: g._recent_future is None and [e['path'] for e in g._entries]==[s.paths[1],s.paths[0]])
+    assert s.storage.get_recent_images()==[s.paths[1],s.paths[0]]
     from fluent_ui.components.quick_panel import QuickPanel
     q=QuickPanel(s.storage,s.clipboard,s.config)
     q.show();q._perform_search(force=True);settle(s.app)
-    assert list(q._cached_results)==s.storage.get_recent_images()
+    assert wait_until(lambda: q._cached_results is not None and list(q._cached_results)==[s.paths[1],s.paths[0]])
     s.storage.add_recent_image(s.paths[0]);settle(s.app)
-    assert list(q._cached_results)==[e['path'] for e in g._entries]==[s.paths[0],s.paths[1]]
+    assert wait_until(lambda: q._cached_results is not None and list(q._cached_results)==[e['path'] for e in g._entries]==[s.paths[0],s.paths[1]])
     q.search_box.setText('beta');q._perform_search(force=True);settle(s.app)
     assert q.search_box.text()=='beta'
     q.search_box.clear();q._perform_search(force=True);settle(s.app)
-    assert list(q._cached_results)==s.storage.get_recent_images()
+    assert wait_until(lambda: q._cached_results is not None and list(q._cached_results)==[s.paths[0],s.paths[1]])
     from PySide6.QtTest import QTest
     QTest.mouseClick(g.category_tabs,Qt.LeftButton,pos=g.category_tabs.tabRect(g.category_tabs.currentIndex()).center());settle(s.app)
     assert g.current_node==node and [e['id'] for e in g._entries]==[e['id'] for e in original]

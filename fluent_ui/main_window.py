@@ -63,13 +63,14 @@ class MainWindow(NekoriWindow):
     无侧边栏的极简主窗口架构。
     使用 qframelesswindow 提供云母特效和自定义标题栏。
     """
-    def __init__(self, storage_service, clipboard_service, config_service):
+    def __init__(self, storage_service, clipboard_service, config_service, *, paste_publish_hold_ms=400):
         super().__init__()
         self.storage = storage_service
         self.clipboard = clipboard_service
         self.config = config_service
         from services.send_target import SendTargetService
-        self.send_target_service = SendTargetService(self)
+        self.send_target_service = SendTargetService(
+            self, experimental_publish_hold_ms=paste_publish_hold_ms)
         QApplication.instance().send_target_service = self.send_target_service
         from fluent_ui import visual
         visual.theme.configure(self.config)

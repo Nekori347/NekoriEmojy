@@ -168,7 +168,8 @@ class EmojiCard(QLabel):
     Fluent风格的图片组件，用于在网格中展示缩略图并支持点击事件和拖拽排序
     """
     clicked = Signal(str, Qt.KeyboardModifiers)  # 点击信号，传递图片路径和键盘修饰键状态
-    activated = Signal(str)
+    activated = Signal(str)  # A deliberate keyboard action.
+    double_clicked = Signal(str, Qt.KeyboardModifiers)
     delete_requested = Signal(object, str) # 请求删除的信号: (Widget实例, 路径)
     selection_changed = Signal(str, bool)  # 选中状态改变信号: (路径, 是否选中)
 
@@ -183,6 +184,9 @@ class EmojiCard(QLabel):
         self.image_path = image_path
         self.setFocusPolicy(Qt.StrongFocus)
         self._drag_start_pos = None
+        self._pressed_resource = None
+        self._pressed_modifiers = Qt.NoModifier
+        self._double_press = False
         self._is_dragging = False
         self.current_size = size
         self.frame = int(frame or 0)
@@ -421,10 +425,29 @@ class EmojiCard(QLabel):
         self.clear()
         super().closeEvent(event)
 
+    def interaction_identity(self):
+        entry = getattr(self, 'content_entry', None) or {}
+        return (getattr(self, 'entry_index', None), getattr(self, 'entry_id', None),
+                self.image_path, entry.get('_parent'))
+
+    def cancel_pointer_press(self):
+        """Retire an uncommitted click without interrupting a native drag."""
+        self._pressed_resource = None
+        self._drag_start_pos = None
+        self._pressed_modifiers = Qt.NoModifier
+        self._double_press = False
+
+    def _begin_pointer_press(self, event, *, double=False):
+        if self._is_dragging:
+            return
+        self._drag_start_pos = event.position().toPoint()
+        self._pressed_resource = self.interaction_identity()
+        self._pressed_modifiers = event.modifiers()
+        self._double_press = double
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._drag_start_pos = event.pos()
-            self._is_dragging = False
+            self._begin_pointer_press(event)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -436,21 +459,25 @@ class EmojiCard(QLabel):
         if not (event.buttons() & Qt.LeftButton) or self._drag_start_pos is None:
             return super().mouseMoveEvent(event)
 
-        if (event.pos() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
+        if self._pressed_resource != self.interaction_identity():
+            self.cancel_pointer_press()
+            return super().mouseMoveEvent(event)
+        if (event.position().toPoint() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
             return super().mouseMoveEvent(event)
 
+        self.cancel_pointer_press()
         self._is_dragging = True
         payload = [self.image_path]
         if self.drag_payload_provider is not None:
             resolved = self.drag_payload_provider(self.image_path)
             if resolved is None:
-                self._drag_start_pos=None
-                return  # keep _is_dragging until release, so this never sends
+                self._is_dragging = False
+                return  # The gesture was consumed, never reinterpret it as a click.
             payload = list(resolved)
 
         snapshot = self.drag_identity_provider(payload) if self.drag_identity_provider else None
         if self.drag_identity_provider and snapshot is None:
-            self._drag_start_pos = None
+            self._is_dragging = False
             return
         from services.external_drag import ResourceDragMimeData, execute_resource_drag
         drag = QDrag(self)
@@ -499,18 +526,22 @@ class EmojiCard(QLabel):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            # OLE cancellation may return before the physical button release.
-            # A completed drag has already cleared its press position, so that
-            # later release cannot become a fresh selection/send click.
-            if not self._is_dragging and self._drag_start_pos is not None:
-                modifiers = QApplication.keyboardModifiers()
-                if self.is_selectable and not modifiers:
+            target = self._pressed_resource
+            valid = (not self._is_dragging and target is not None
+                     and target == self.interaction_identity()
+                     and self.rect().contains(event.position().toPoint()))
+            # Releasing Ctrl/Shift before the mouse must not turn a selection
+            # gesture into a send. Reset before invoking callbacks that can relayout.
+            modifiers = self._pressed_modifiers | event.modifiers()
+            double = self._double_press
+            self.cancel_pointer_press()
+            if valid:
+                if double:
+                    self.double_clicked.emit(target[2], modifiers)
+                elif self.is_selectable and not modifiers:
                     self.set_selected(not self.is_selected)
                 else:
-                    self.clicked.emit(self.image_path, modifiers)
-
-        self._drag_start_pos = None
-        self._is_dragging = False
+                    self.clicked.emit(target[2], modifiers)
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):
@@ -530,14 +561,17 @@ class EmojiCard(QLabel):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.activated.emit(self.image_path)
+            # Native Qt uses DoubleClick as the second press of the pair.
+            # It is not a release, and may still turn into a drag.
+            self._begin_pointer_press(event, double=True)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self.activated.emit(self.image_path)
+            if not event.isAutoRepeat() and not (event.modifiers() & ~Qt.KeypadModifier):
+                self.activated.emit(self.image_path)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -547,5 +581,6 @@ class EmojiCard(QLabel):
         super().leaveEvent(event)
 
     def hideEvent(self,event):
+        self.cancel_pointer_press()
         self.set_hovered(False)
         super().hideEvent(event)

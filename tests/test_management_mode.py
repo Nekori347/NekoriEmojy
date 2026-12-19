@@ -30,8 +30,15 @@ def management(tmp_path,monkeypatch):
         paths.append(storage.save_file(str(source),target=ImportTarget(parent))[0])
     view=GalleryInterface(storage,ClipboardService(config),config)
     view.resize(1100,760);view.show();view.set_node(parent)
-    loop=QEventLoop();QTimer.singleShot(350,loop.quit);loop.exec();view.renderer.sync()
-    sent=[];monkeypatch.setattr(view,'_send_to_clipboard',sent.append)
+    from test_phase2_interaction import wait_until
+    def parent_ready():
+        if view._location_future is not None or not view.scroll_area.isEnabled():
+            return False
+        mounted = {c.image_path for c in view._all_card_widgets if hasattr(c, 'image_path')
+                   and c.content_entry['_parent'] == parent and c.isVisible()}
+        return all(path in mounted for path in paths)
+    assert wait_until(parent_ready), 'management fixture did not render the requested category'
+    sent=[];monkeypatch.setattr(view,'_send_to_clipboard',lambda path, **_:sent.append(path))
     yield view,storage,parent,dest,paths,sent
     view.focus_timer.stop();view.preview_controller.cancel();view.imports.shutdown();view.ocr.close();view.hide();view.deleteLater();app.processEvents()
 
@@ -52,7 +59,9 @@ def test_management_click_overrides_send_and_restores_setting(management):
     assert set(view.get_selected_paths())=={paths[1]}
     click_resource(view,paths[3],Qt.ShiftModifier)
     assert len(view.get_selected_paths())>=2 and sent==[paths[0]]
-    QTest.mouseDClick(first,Qt.LeftButton);assert sent==[paths[0]]
+    QTest.mouseDClick(first,Qt.LeftButton)
+    QTest.mouseRelease(first,Qt.LeftButton)
+    assert sent==[paths[0]]
     QTest.mouseClick(view.btn_exit_mode,Qt.LeftButton)
     click_resource(view,paths[0]);assert sent==[paths[0],paths[0]]
     view.config.set('gallery_click_action','select')

@@ -41,7 +41,7 @@ def test_mixed_gestures_projection_all_and_true_blank(surface,monkeypatch):
 
 def test_send_and_mixed_operation_boundaries(surface,monkeypatch):
     s=surface;g=s.g;sent=[];s.config.set('gallery_click_action','send')
-    monkeypatch.setattr(g,'_send_to_clipboard',sent.append)
+    monkeypatch.setattr(g,'_send_to_clipboard',lambda path, **_:sent.append(path))
     click(s,s.paths[0]);assert sent==[s.paths[0]]
     click(s,s.child);click(s,s.paths[1],Qt.ControlModifier)
     assert len(g.selected_keys)==2

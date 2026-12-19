@@ -32,6 +32,8 @@ class QuickPanel(QWidget):
         self.storage = storage_service
         self._search_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='QuickPanel search')
         self._search_future = None
+        self._search_key = None
+        self._search_again = False
         self.search_finished.connect(self._finish_search, Qt.QueuedConnection)
         backfill = getattr(self.storage, 'animation_backfill', None)
         if backfill is not None:
@@ -214,7 +216,6 @@ class QuickPanel(QWidget):
             self._ocr_search_timer.start()
 
     def _on_search_text_changed(self, text):
-        self.grid_container.setEnabled(False)
         self.search_timer.start(150)
 
     def _update_i18n_texts(self, lang):
@@ -237,90 +238,116 @@ class QuickPanel(QWidget):
         from services.i18n import t
         keyword = self.search_box.text().strip()
         limit = self.config.get("recent_limit", 30)
-        query_key = (keyword, limit, self.storage.index.search_revision)
-        
+        index = self.storage.index
+        query_key = (index, keyword, limit, index.search_revision)
         if not force and query_key == self._cached_query and self._cached_results is not None:
-            self.grid_container.setEnabled(True)
             return
-        
         if self._search_executor is None:
             return
         if self._search_future is not None:
+            if self._search_key == query_key:
+                self._search_again |= force
+                return
             self._search_future.cancel()
         future = (self._search_executor.submit(self.storage.search_records, keyword, limit=30) if keyword
                   else self._search_executor.submit(self.storage.recent_records, limit))
         self._search_future = future
-        self.grid_container.setEnabled(False)
+        self._search_key = query_key
+        self._search_again = False
         future.add_done_callback(lambda completed: self.search_finished.emit(query_key, completed))
 
     def _finish_search(self, query_key, future):
         if self._search_executor is None or future is not self._search_future:
             return
         self._search_future = None
-        if getattr(self.storage,'_library_switching',False):
-            self._deferred_library_read=True
+        again, self._search_again = self._search_again, False
+        self._search_key = None
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_library_read = True
             return
-        keyword, limit, revision = query_key
-        if keyword != self.search_box.text().strip() or limit != self.config.get('recent_limit', 30):
-            self._perform_search(force=True)
+        index, keyword, limit, revision = query_key
+        if index is not self.storage.index:
             return
-        if revision != self.storage.index.search_revision:
+        if (keyword != self.search_box.text().strip() or limit != self.config.get('recent_limit', 30)
+                or revision != index.search_revision):
             self._perform_search(force=True)
             return
         try:
             records = future.result()
-        except Exception as error:
+            results = tuple(index.absolute_path(record) for record in records)
+        except Exception:
             self._cached_query = None
-            self.empty_label.setText(str(error))
-            self.empty_label.show()
-            self.grid_layout.addWidget(self.empty_label, 0, 0)
-            return
-        self.grid_container.setEnabled(True)
-        results = tuple(self.storage.index.absolute_path(record) for record in records)
-        self._cached_query = query_key
-        self._cached_results = results
+            if not future.cancelled() and self.isVisible():
+                # A refresh error is not a new (empty) result set.
+                if self._all_card_widgets:
+                    self.feedback_host.toast(t('无法刷新表情，仍可使用当前列表。'))
+                else:
+                    self.empty_label.setText(t('无法加载表情'))
+                    self.grid_layout.addWidget(self.empty_label, 0, 0)
+                    self.empty_label.show()
+        else:
+            self._cached_query, self._cached_results = query_key, results
+            self._apply_search_results(index, keyword, results, records)
+        finally:
+            if again:
+                self._perform_search(force=True)
 
-        self.preview_controller.cancel()
-        while self.grid_layout.count():
-            self.grid_layout.takeAt(0)
-        # A hidden panel can have cards which have not entered the layout yet.
-        for card in self._all_card_widgets:
-            card.close()
-            card.deleteLater()
-        self._all_card_widgets.clear()
-
-        if not results:
-            self.empty_label.setText(t("没有找到匹配的表情") if keyword else t("暂无最近使用的表情"))
-            self.empty_label.show()
+    def _apply_search_results(self, index, keyword, results, records):
+        # Retain a renderer for the same resource. Ordinary recent persistence
+        # often supplies exactly the same list, including the card being clicked.
+        old = self._all_card_widgets
+        previous = {(c.entry_index, c.entry_id, c.image_path): (n, c) for n, c in enumerate(old)}
+        cards = []
+        size = self.config.get('quick_panel_thumbnail_size', 72)
+        for n, (path, record) in enumerate(zip(results, records)):
+            frame = self.storage.representative_frame(record)
+            crop = self.storage.representative_crop(record)
+            animated = index.animation_attribute(record) is True
+            existing = previous.pop((index, record['id'], path), None)
+            if existing is not None:
+                old_position, card = existing
+                if old_position != n:
+                    card.cancel_pointer_press()
+                card.set_representative(frame, crop, load_image=False)
+                state = 'missing' if record['status'] == 'missing' else 'normal'
+                if card.property('state') != state:
+                    card.setProperty('state', state)
+                    card.setToolTip(t('表情文件缺失') if state == 'missing' else '')
+                    card.update_style()
+                if card._animated != animated:
+                    card._animated = animated
+                    card.update()
+            else:
+                card = EmojiCard(path, size=size, parent=self.grid_container, frame=frame, crop=crop,
+                                 animated=animated, library_id=os.path.normcase(str(index.root)),
+                                 availability=self.storage.availability, status=record['status'], load_image=False)
+                card.entry_id, card.entry_index = record['id'], index
+                card.installEventFilter(self)
+                def send_card(path, _modifiers=None, *, w=card):
+                    self._on_card_clicked(path, expected=(w.entry_id, w.entry_index))
+                card.clicked.connect(send_card)
+                card.double_clicked.connect(send_card)
+                card.activated.connect(send_card)
+                card.hover_started.connect(lambda path, w=card: self._on_card_hover_started(w, path))
+                card.hover_ended.connect(lambda w=card: self._on_card_hover_ended(w))
+            cards.append(card)
+        if cards != old:
+            self.preview_controller.cancel()
+            for _, removed in previous.values():
+                removed.cancel_pointer_press()
+                self.grid_layout.removeWidget(removed)
+                removed.close()
+                removed.deleteLater()
+            self._all_card_widgets = cards
+            if cards and self.isVisible():
+                self._trigger_responsive_layout(force=True)
+        if cards:
+            self.grid_layout.removeWidget(self.empty_label)
+            self.empty_label.hide()
+        else:
+            self.empty_label.setText(t('没有找到匹配的表情') if keyword else t('暂无最近使用的表情'))
             self.grid_layout.addWidget(self.empty_label, 0, 0)
-            return
-            
-        self.empty_label.hide()
-                
-        card_size = self.config.get("quick_panel_thumbnail_size", 72)
-        
-        # 填充新结果
-        for path, record in zip(results, records):
-            # 初始化时不加载图片，交给懒加载处理
-            card = EmojiCard(path, size=card_size, parent=self.grid_container,
-                             frame=self.storage.representative_frame(record), crop=self.storage.representative_crop(record),
-                             animated=self.storage.index.animation_attribute(record or {}), library_id=os.path.normcase(str(self.storage.index.root)),
-                             availability=self.storage.availability, status=record['status'], load_image=False)
-            card.entry_id = record['id']
-            
-            card.clicked.connect(self._on_card_clicked)
-            card.hover_started.connect(
-                lambda path, card=card: self._on_card_hover_started(card, path)
-            )
-            card.hover_ended.connect(
-                lambda card=card: self._on_card_hover_ended(card)
-            )
-            self._all_card_widgets.append(card)
-            
-        # 如果窗口已经可见（用户在搜索框中输入），则立即触发布局
-        # 如果窗口不可见（刚唤醒），则等待 show_at_cursor 中的延迟触发
-        if self.isVisible():
-            self._trigger_responsive_layout(force=True)
+            self.empty_label.show()
 
     def _representative_changed(self, path):
         cards = [card for card in self._all_card_widgets
@@ -480,8 +507,10 @@ class QuickPanel(QWidget):
                         self._activation_guard_timer.start(180)
                         event.ignore()
                 return True
-        if obj == self.scroll_area.viewport() and event.type() == event.Type.Wheel:
-            if QApplication.keyboardModifiers() & Qt.ControlModifier:
+        if event.type() == QEvent.Wheel and (obj == self.scroll_area.viewport() or isinstance(obj, EmojiCard)):
+            for card in self._all_card_widgets:
+                card.cancel_pointer_press()
+            if obj == self.scroll_area.viewport() and QApplication.keyboardModifiers() & Qt.ControlModifier:
                 delta = event.angleDelta().y()
                 step = 6 if delta > 0 else -6
                 
@@ -495,12 +524,17 @@ class QuickPanel(QWidget):
                 return True
         return super().eventFilter(obj, event)
 
-    def _on_card_clicked(self, path, modifiers=None):
+    def _on_card_clicked(self, path, modifiers=None, *, expected=None):
+        if getattr(self.storage, '_library_switching', False):
+            return
+        if expected is not None and expected[1] is not self.storage.index:
+            return
         # Ignore acquisition-induced focus loss until the send result is known.
         self._activation_guard = True
         self._activation_guard_timer.stop()
+        guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
         self.send_target_service.send(path, self.clipboard, self.storage,
-                                      self._on_send_finished, self.config.get('recent_limit', 30))
+                                      self._on_send_finished, self.config.get('recent_limit', 30), **guard)
 
     def _on_send_finished(self, result):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)

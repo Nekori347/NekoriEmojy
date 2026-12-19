@@ -151,7 +151,9 @@ def test_subtree_duplicates_tags_and_sort_survive_scope_changes(surface):
 
 def test_keyword_scope_is_not_silently_restricted_to_recent_items(surface):
     s=surface;g=s.g;s.storage.add_recent_image(s.paths[0],60)
-    g.toggle_recent_view(True);assert len(g._entries)==1
+    g.toggle_recent_view(True)
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda: g._recent_future is None and len(g._entries)==1)
     g.search_box.setText('child');g._search_timer.stop();g._execute_search()
     assert len(g._entries)==1 and g._entries[0]['path']==s.paths[3]
     g.btn_search_scope.click();assert len(g._entries)==1
