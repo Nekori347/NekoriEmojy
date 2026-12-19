@@ -487,3 +487,33 @@ def test_external_replacement_after_verified_publication_never_relabels_foreign_
     assert not t.seen
     assert t.kept == [a]
     assert t.port.mimeData().text() == 'external-after-publish'
+
+
+@pytest.mark.parametrize('ending', ['sent', 'copy_refused', 'close'])
+def test_send_binding_watcher_leaves_no_catalog_state_after_request(transaction, monkeypatch, ending):
+    t = transaction
+    path = t.path('a')
+    index, rid = install_real_catalog(t, path)
+    pending = []
+    # Keep the request's callback alive after completion to model a retained Qt callback.
+    original = t.clipboard._queue_preparation
+
+    def capture(prepare, complete):
+        pending.append(complete)
+        if ending != 'close':
+            original(prepare, complete)
+
+    monkeypatch.setattr(t.clipboard, '_queue_preparation', capture)
+    t.port.reject_next = ending == 'copy_refused'
+    t.service.send(path, t.clipboard, t.storage,
+                   lambda result: t.outcomes.append((result, t.service.last_outcome.reason)),
+                   expected_resource_id=rid, expected_library=index)
+    assert list(index._bindings) == [rid]
+    if ending == 'close':
+        t.service.cancel_requests()
+        pending[0](None, '')  # late callback cannot revive a closed request
+        assert not t.outcomes and not t.seen
+    else:
+        t.until(lambda: bool(t.outcomes) and not t.service.busy)
+        assert t.outcomes[0][0] == (SendResult.SENT if ending == 'sent' else SendResult.COPY_FAILED)
+    assert pending and not index._bindings

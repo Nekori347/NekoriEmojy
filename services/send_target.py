@@ -179,8 +179,7 @@ class _SendRequest:
     availability: object = None
     preparation_failure: str = ''
     enqueued_at: float = 0
-    resource_binding: object = None
-    captured_binding: tuple | None = None
+    resource_binding: tuple | None = None
     held_for_previous: bool = False
     held_payload_checked: bool = False
     payload_identity: tuple | None = None
@@ -194,8 +193,8 @@ def _library_current(request):
 
 
 def _binding_current(request):
-    binding = request.resource_binding
-    return binding is None or binding.unchanged(request.captured_binding)
+    watch = request.resource_binding
+    return watch is None or watch[0].unchanged(watch[1])
 
 
 class _SendAvailability:
@@ -368,8 +367,8 @@ class SendTargetService(QObject):
             return request.identity
         binding = getattr(type(request.expected_library), 'watch_resource_binding', None)
         if request.expected_resource_id is not None and callable(binding):
-            request.resource_binding = binding(request.expected_library, request.expected_resource_id)
-            request.captured_binding = request.resource_binding.state
+            watch = binding(request.expected_library, request.expected_resource_id)
+            request.resource_binding = watch, watch.state
         try:
             self._bind_target(request)
         except (OSError, RuntimeError):
@@ -674,6 +673,7 @@ class SendTargetService(QObject):
     def _finish(self,request,result,reason,details=''):
         if request.done:return
         request.done=True
+        request.resource_binding = None
         if self._active is request:
             self._active = None
         if self._queue and not self._closed:
@@ -710,6 +710,7 @@ class SendTargetService(QObject):
         for request in ([self._active] if self._active else [])+list(self._queue):
             self._record_copy(request)
             request.done=True
+            request.resource_binding = None
             pressure=getattr(request,'backup_pressure',None)
             if pressure is not None:pressure.operation(request.identity,'正在发送表情',False)
         self._queue.clear();self._active=None
