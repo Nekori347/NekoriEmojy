@@ -9,7 +9,7 @@ from PySide6.QtGui import QEnterEvent,QMouseEvent,QHelpEvent,QColor
 from PySide6.QtWidgets import QApplication,QLabel,QDialog
 from PySide6.QtTest import QTest
 from qfluentwidgets import Theme,setTheme,Action
-from test_phase2_interaction import surface,settle,card
+from test_phase2_interaction import surface,settle,card,wait_until
 from test_l1_l3_interaction import settings
 from test_softframe_compact import painted
 from fluent_ui import visual
@@ -133,8 +133,10 @@ def test_animated_preview_invalidates_the_entire_scaled_surface(surface):
         def eventFilter(self,obj,event):
             if event.type()==QEvent.Paint:self.regions.append(event.region().boundingRect())
             return False
-    spy=PaintRegions();label.installEventFilter(spy);QTest.qWait(360)
-    assert len(spy.regions)>=3 and all(r==label.rect() for r in spy.regions)
+    spy=PaintRegions();label.installEventFilter(spy)
+    # Verify damage regions across actual paints, not exact Qt timer cadence under load.
+    assert wait_until(lambda: len(spy.regions) >= 3, timeout=2)
+    assert all(r==label.rect() for r in spy.regions)
     pix=popup.current_movie.currentPixmap()
     assert not pix.isNull() and abs(pix.width()/pix.height()-1.5)<.03
     popup.hide_preview();popup.deleteLater();settle(surface.app)
