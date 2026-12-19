@@ -58,9 +58,10 @@ def test_new_ocr_result_updates_active_gallery_without_rebuild(surface,monkeypat
     g.search_keyword='放弃';g.refresh_content(reason='search')
     assert not [r for r in g._entries if r['kind']=='resource']
     rebuild=Mock(wraps=g.refresh_content);monkeypatch.setattr(g,'refresh_content',rebuild)
-    g.ocr.edit(rid,'放棄')
-    QTest.qWait(750);settle(s.app)
-    assert path in [r['path'] for r in g._entries if r['kind']=='resource']
+    receipt=g.ocr.edit(rid,'放棄')
+    wait(s.app,receipt.done)
+    assert receipt.exception() is None
+    wait(s.app,lambda:path in [r['path'] for r in g._entries if r['kind']=='resource'])
     rebuild.assert_not_called()
 
 
