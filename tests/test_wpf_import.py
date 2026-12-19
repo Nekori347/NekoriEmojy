@@ -4,11 +4,20 @@ from pathlib import Path
 from PIL import Image
 import pytest
 from PySide6.QtWidgets import QApplication,QWidget
-from PySide6.QtTest import QTest
+from time import monotonic, sleep
 from services.config import ConfigService
 from services.storage import StorageService
 from services.resource_import import ImportTarget
 from fluent_ui.views.gallery_view import ImportThread
+
+
+def wait_for(app, predicate):
+    # Give the Python import worker time to run as well as pumping Qt signals.
+    deadline=monotonic()+5
+    while not predicate() and monotonic()<deadline:
+        app.processEvents()
+        sleep(.005)
+    assert predicate()
 
 
 def image(path,color):
@@ -79,15 +88,11 @@ def test_queue_one_waiting_batch_then_cancel_keeps_completed_imports(tmp_path,mo
         shown.append(dialog);original(dialog)
     monkeypatch.setattr(DuplicateBatchDialog,'show',show)
     rid=queue.submit([image(tmp_path/'copy.png','red'),image(tmp_path/'new.png','blue')],ImportTarget(node),owner)
-    for _ in range(500):
-        QTest.qWait(10)
-        if shown:break
+    wait_for(app,lambda:bool(shown))
     assert len(shown)==1 and queue.requests[rid].state=='decision'
     assert len(storage.index.content(node))==1
     queue.cancel(rid)
-    for _ in range(500):
-        QTest.qWait(10)
-        if queue.worker is None:break
+    wait_for(app,lambda:queue.worker is None)
     assert queue.worker is None and queue.requests[rid].state=='cancelled'
     assert len(storage.index.content(node))==1
     queue.shutdown();owner.deleteLater();queue.deleteLater();app.processEvents()
@@ -108,9 +113,12 @@ def test_task_identity_survives_decision_refresh_and_completion(tmp_path,monkeyp
     host=FeedbackHost(owner);queue=ImportQueue(storage,app)
     if automatic:
         queue.ocr=SimpleNamespace(available=True,jobs={})
-        queue.ocr.enqueue=lambda ids,job_id,**kwargs:queue.ocr.jobs.update({job_id:dict(state='running',total=len(ids),done=0)})
+        def enqueue(ids,job_id,**kwargs):
+            queue.ocr.jobs[job_id]=dict(state='running',total=len(ids),done=0)
+            return job_id
+        queue.ocr.enqueue=enqueue
         queue.ocr.cancel=lambda **kwargs:None
-    view=SimpleNamespace(imports=queue,ocr=queue.ocr,feedback_host=host)
+    view=SimpleNamespace(imports=queue,ocr=queue.ocr,feedback_host=host,_dismissed_recovery_notices=set())
     states=[];refresh_states=[]
     def sync(key):
         GalleryInterface._sync_background_tasks(view)
@@ -120,10 +128,8 @@ def test_task_identity_survives_decision_refresh_and_completion(tmp_path,monkeyp
     queue.files_finished.connect(lambda request:refresh_states.append(request.state))
     monkeypatch.setattr(DuplicateBatchDialog,'show',lambda dialog:dialog.select('reuse'))
     rid=queue.submit([source],ImportTarget(),owner)
-    for _ in range(500):
-        QTest.qWait(10)
-        if queue.worker is None and (states[-1]=='success' or (
-                automatic and queue.requests[rid].state=='recognizing')):break
+    wait_for(app,lambda:queue.worker is None and bool(states) and
+             (states[-1]=='success' or (automatic and queue.requests[rid].state=='recognizing')))
     if automatic:
         assert states[-1]=='running' and 'success' not in states
         queue.ocr.jobs[rid]['state']='completed';queue._ocr_changed()
