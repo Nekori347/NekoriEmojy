@@ -24,8 +24,8 @@ def test_sqlite_writer_does_not_freeze_gui_or_claim_early_success(context,tmp_pa
     try:
         assert held.wait(2);clock.start()
         def click():
-            start=time.monotonic();job=svc.enqueue([rid])
-            accepted.append((job,time.monotonic()-start))
+            start=time.perf_counter();job=svc.enqueue([rid])
+            accepted.append((job,time.perf_counter()-start))
         QTimer.singleShot(0,click)
         wait(app,lambda:len(ticks)>=12 and bool(accepted))
         job,elapsed=accepted[0]
