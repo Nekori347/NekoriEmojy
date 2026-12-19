@@ -836,12 +836,17 @@ class GalleryInterface(QWidget):
     location_read = Signal(object, object)
     frequent_read = Signal(object, object)
     recent_read = Signal(object, object)
+    statistics_read = Signal(object, object)
 
     def __init__(self, storage_service, clipboard_service, config_service, parent=None, *, send_target_service=None, defer_background=False):
         super().__init__(parent=parent)
         from concurrent.futures import ThreadPoolExecutor
         self._location_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Gallery read')
-        self._location_future = None
+        # No slow statistics read can delay a later category or Recent read.
+        self._statistics_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Gallery statistics')
+        self._location_future = self._statistics_future = None
+        self._visible_count_context = self._visible_tag_context = None
+        self.statistics_read.connect(self._apply_statistics_read, Qt.QueuedConnection)
         self._resource_lens = None
         self._frequent_entries = None
         self._frequent_future = None
@@ -987,7 +992,6 @@ class GalleryInterface(QWidget):
         self._task_refresh_timer.timeout.connect(self._sync_background_tasks)
         self.imports.changed.connect(self._schedule_task_refresh)
         self.ocr.changed.connect(self._schedule_task_refresh)
-        self.imports.files_finished.connect(self._queued_files_finished)
         self.imports.resources_committed.connect(self._queued_resources_committed)
         from services.task_recovery import ImportCheckpoint
         self._dismissed_recovery_notices=ImportCheckpoint.dismissed_notifications(self.storage.index)
@@ -1699,10 +1703,17 @@ class GalleryInterface(QWidget):
         self._location_future = None
         self._frequent_future = None
         self._recent_future = None
+        statistics, self._statistics_executor = self._statistics_executor, None
+        self._statistics_future = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
+        if statistics is not None:
+            statistics.shutdown(wait=True, cancel_futures=True)
 
     def resume_library_reads(self):
+        if getattr(self, '_deferred_statistics_read', False):
+            self._deferred_statistics_read = False
+            self._request_context_statistics()
         if getattr(self, '_deferred_recent_read', False):
             self._deferred_recent_read = False
             self._request_recent_read()
@@ -1730,11 +1741,13 @@ class GalleryInterface(QWidget):
         if signature != self._view_signature_at_build:
             self.preview_controller.cancel()
             self._set_location_interactive(False)
-        revision = self.storage.index.search_revision
+        index = self.storage.index
+        revision = index.search_revision
         future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
-                    self.content_scope_node(), frozenset(self._expanded_nodes), dict(self.entry_model.direct))
+                     self.content_scope_node(), frozenset(self._expanded_nodes),
+                     self.entry_model.location_cache(index, revision))
         self._location_future = future
-        state = (signature, revision, location_anchor)
+        state = (index, signature, revision, location_anchor)
         future.add_done_callback(lambda done: self.location_read.emit(state, done))
 
     def _apply_location_read(self, state, future):
@@ -1744,12 +1757,13 @@ class GalleryInterface(QWidget):
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
-        signature, revision, anchor = state
-        if signature != self._view_signature() or revision != self.storage.index.search_revision:
-            self._load_location(location_anchor=anchor)
+        index, signature, revision, anchor = state
+        current = self._view_signature()
+        if index is not self.storage.index or signature != current or revision != index.search_revision:
+            self._load_location(location_anchor=anchor if index is self.storage.index and signature == current else None)
             return
         try:
-            direct, counts, tag_usage = future.result()
+            direct = future.result()
         except Exception as error:
             if signature != self._view_signature_at_build:
                 # Do not make an old category's cards interactive in the newly
@@ -1764,15 +1778,15 @@ class GalleryInterface(QWidget):
             if not future.cancelled():
                 self.show_error(t('无法访问资源库'), str(error))
             return
-        self.entry_model.direct.update(direct)
-        self.refresh_content(location_anchor=anchor, prepared=(counts, tag_usage))
+        self.entry_model.accept_location(index, revision, direct)
+        self.refresh_content(location_anchor=anchor, fresh_rows=True)
 
     def _set_location_interactive(self, enabled):
         self.scroll_area.setEnabled(enabled)
         self.command_bar.setEnabled(enabled)
         self.tag_panel.setEnabled(enabled)
 
-    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, prepared=None):
+    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, fresh_rows=False):
         """Rebuild the entry list; `anchor` keeps one entry fixed on screen.
 
         `first_key` names the entry that changed: everything from its row on is
@@ -1808,7 +1822,7 @@ class GalleryInterface(QWidget):
             self.entry_model.invalidate()
         snapshot = self.entry_model.snapshots.get(signature) if old != signature else None
         self._display_mode = 'search' if self.search_keyword.strip() else ('resources' if self.content_scope_node() == ROOT else 'mixed')
-        if snapshot is not None and snapshot[0] is not None:
+        if not fresh_rows and snapshot is not None and snapshot[0] is not None:
             self._entries = list(snapshot[0])
         else:
             self._entries = self._collect_entries()
@@ -1825,7 +1839,7 @@ class GalleryInterface(QWidget):
         self._reconcile_selection()
         self._view_signature_at_build = signature
         self._layout_position(position or (None, 0), first=self._first_index(first_key))
-        self._rebuild_context_strip(nodes=nodes, prepared=prepared)
+        self._rebuild_context_strip(nodes=nodes)
         self._sync_command_bar()
         self._update_placeholder()
 
@@ -1911,7 +1925,7 @@ class GalleryInterface(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _rebuild_context_strip(self, *, nodes=None, prepared=None):
+    def _rebuild_context_strip(self, *, nodes=None):
         self._clear_layout(self.chip_layout)
         path = ([dict(id=ROOT, name=t('全部表情'))] if self.current_node == ROOT
                 else [n for n in self.storage.node_path(self.current_node,nodes=nodes) if n['id'] != ROOT])
@@ -1927,11 +1941,6 @@ class GalleryInterface(QWidget):
             self.location_rail.set_counts(t('表情 {count} 张').format(count=len(self._entries)))
         else:
             self.location_rail.set_path(path, return_node)
-            location_entries = self.entry_model.entries_of(self.current_node)
-            resources = (prepared[0] if prepared else self.storage.subtree_resource_counts()).get(self.current_node,0)
-            children = 0 if self.current_node == ROOT else sum(e['kind'] == 'node' for e in location_entries)
-            self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
-                                       t('{value_0} 个子分类').format(value_0=children))
         for field, label in (('no_tag', '无标签'), ('unclassified', '未分类'),
                              ('is_gif', '动图'), ('is_static', '静态表情'), ('missing', '找不到文件的表情')):
             if getattr(self.filter_state, field):
@@ -1941,7 +1950,72 @@ class GalleryInterface(QWidget):
         title = path[-1]["name"] if path else self.current_category
         self._rebuild_category_tabs(title, nodes=nodes)
         self.chip_layout.addStretch()
-        self._rebuild_tag_panel(usage=prepared[1] if prepared else None)
+        self._request_context_statistics()
+
+    def _context_statistics_key(self):
+        index = self.storage.index
+        scope = None if (self._resource_lens or self.search_keyword.strip()
+                         or self.filter_state.is_active()) else self.content_scope_node()
+        return index, index.search_revision, scope, not bool(self._resource_lens)
+
+    def _request_context_statistics(self):
+        if self._statistics_executor is None or self._view_signature_at_build != self._view_signature():
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_statistics_read = True
+            return
+        key = self._context_statistics_key()
+        index, revision, scope, need_counts = key
+        seed = self.entry_model.statistics_seed(index, revision, scope)
+        self._present_context_statistics(key, seed)
+        if seed.ready(scope, need_counts) or self._statistics_future is not None:
+            return
+        future = self._statistics_executor.submit(self.entry_model.read_statistics, scope, need_counts, seed)
+        self._statistics_future = future
+        future.add_done_callback(lambda done: self.statistics_read.emit(key, done))
+
+    def _apply_statistics_read(self, key, future):
+        if future is not self._statistics_future:
+            return
+        self._statistics_future = None
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_statistics_read = True
+            return
+        index, revision, scope, _ = key
+        if index is self.storage.index and revision == index.search_revision:
+            try:
+                data = future.result()
+            except Exception:
+                # This is auxiliary display only; an error cannot disable the
+                # projection or erase the last valid same-location statistics.
+                if key == self._context_statistics_key():
+                    return
+            else:
+                # From a different, now hidden location we can still reuse the
+                # same-revision library totals; scope tags stay bound to their key.
+                self.entry_model.accept_statistics(index, revision, scope, data)
+        # Recompute the desired key now, not when the older query was queued.
+        self._request_context_statistics()
+
+    def _present_context_statistics(self, key, data):
+        index, _, scope, need_counts = key
+        count_context = index, self.current_node, self._resource_lens
+        if need_counts and (data.counts is not None or self._visible_count_context != count_context):
+            resources = '…' if data.counts is None else data.counts.get(self.current_node, 0)
+            nodes = self.sidebar.tree._node_records.values()
+            children = 0 if self.current_node == ROOT else sum(n['parent_id'] == self.current_node for n in nodes)
+            self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
+                                          t('{value_0} 个子分类').format(value_0=children))
+        self._visible_count_context = count_context
+        tag_context = index, scope, self._view_signature_at_build if scope is None else None
+        if data.global_tags is not None and (scope is None or data.scope_tags is not None):
+            tags = (self.storage.count_tags(e['resource']['tags'] for e in self._entries
+                                           if e['kind'] == 'resource') if scope is None else data.scope_tags)
+            self._rebuild_tag_panel(usage=(tags, data.global_tags))
+        elif self._visible_tag_context != tag_context:
+            # Don't let the last location's tags act on the new category.
+            self._show_tag_items([])
+        self._visible_tag_context = tag_context
 
     def _rebuild_tag_panel(self, *, usage=None):
         """Project the tags of the effective location onto the panel.
@@ -1952,14 +2026,13 @@ class GalleryInterface(QWidget):
         """
         if not hasattr(self, 'tag_panel'):
             return
-        if self._resource_lens or self.search_keyword.strip() or self.filter_state.is_active():
-            # The result set already carries its tag text; counting it needs no
-            # query at all.
-            texts = [e['resource']['tags'] for e in self._entries
-                     if e['kind'] == 'resource']
-            items = self.tag_model.project(tag_texts=texts)
-        else:
-            items = self.tag_model.project(node_id=self.content_scope_node(), usage=usage)
+        if usage is None:
+            self._request_context_statistics()
+            return
+        items = self.tag_model.project(usage=usage)
+        self._show_tag_items(items)
+
+    def _show_tag_items(self, items):
         # Active filters remain controllable even if another filter empties the
         # result set. Their chips disappear only when the tag/scope is removed.
         from fluent_ui.components.tag_model import TagItem
@@ -2835,7 +2908,6 @@ class GalleryInterface(QWidget):
             return
         result = worker.result
         if result['removed_paths']:
-            self.renderer.loader.invalidate(result['removed_paths'])
             self._queued_resources_committed(result['removed_paths'], result['affected_parents'])
         if result['failed']:
             self.feedback_host.notice(t('部分删除失败'),
@@ -3206,12 +3278,10 @@ class GalleryInterface(QWidget):
         from services.resource_import import ImportTarget
         return self.imports.submit(paths,ImportTarget(node_id or ALL_RESOURCES,insert_position),self,source_kind=source_kind)
 
-    def _queued_files_finished(self,request):
-        self.renderer.loader.invalidate(request.paths)
-        parents={ROOT,request.target.parent_node}
-        self._queued_resources_committed(request.paths,None if request.operation else parents)
-
     def _queued_resources_committed(self,paths,parents):
+        # The queue flushes committed resources at one boundary, including
+        # terminal-only and replacement results. Task completion is not another refresh.
+        self.renderer.loader.invalidate(paths)
         nodes=self.storage.index.nodes();counts=self.storage.node_counts()
         self.sidebar.sync_nodes(nodes,counts)
         self.refresh_content_incremental(reason='queued_import',paths=set(paths),parents=parents,nodes=nodes,counts=counts)

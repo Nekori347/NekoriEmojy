@@ -45,7 +45,10 @@ def test_import_counts_retain_tree_rows_icons_and_collapsed_selection(management
     monkeypatch.setattr(storage,'category_labels',unexpected)
     assert view.sidebar._as_node_id(child)==child
     storage.index.add_membership(storage._resource_id(paths[0]),child)
-    view._queued_files_finished(SimpleNamespace(paths=[paths[0]],target=SimpleNamespace(parent_node=child),operation=None))
+    from test_phase2_interaction import wait_until
+    from services.library_index import ROOT
+    view.imports.resources_committed.emit({paths[0]},{ROOT,child})
+    assert wait_until(lambda: view._location_future is None and any(e.get('path')==paths[0] for e in view._entries))
     assert tree._find_item(parent) is row and tree._find_item(child) is selected
     assert not row.isExpanded() and tree.current_node_id==child and view.current_node==child
     assert tree.verticalScrollBar().value()==scroll and selected.text(1)=='1'
@@ -153,7 +156,10 @@ def test_directory_nodes_publish_after_commit_before_child_file(management,monke
     while view.imports.worker is not None and time.monotonic()<deadline:QTest.qWait(10)
     assert view.imports.requests[rid].saved==1
     view.set_node(nodes['Nested']['id'])
-    assert len(view._entries)==1 and view._entries[0]['name']=='child.png'
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda: view._location_future is None and view.scroll_area.isEnabled()
+                      and len(view._entries) == 1 and view._entries[0]['name'] == 'child.png')
+    assert view._entries[0]['_parent'] == nodes['Nested']['id']
 
 
 def test_incremental_context_uses_snapshot_and_keeps_unchanged_tab_motion(management,monkeypatch):

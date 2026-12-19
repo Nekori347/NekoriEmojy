@@ -7,6 +7,12 @@ from PySide6.QtWidgets import QApplication
 from services.resource_import import ImportTarget
 from services.ocr_service import ocr_service
 from services.i18n import t
+from services.library_index import ROOT
+
+
+# A bounded cadence, not a debounce: long jobs keep publishing visible
+# updates; a quick job flushes immediately at its existing finish boundary.
+_COMMIT_REFRESH_MS = 180
 
 
 @dataclass
@@ -51,8 +57,7 @@ class ImportQueue(QObject):
         self._settle_timer=QTimer(self);self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._settle_worker)
         self._committed_paths=set();self._committed_parents=set()
-        # Merge commits already queued for this GUI turn. No fixed wait or
-        # per-file full refresh: the consumer patches the existing projection.
+        self._job_commit_paths=set();self._job_commit_parents=set()
         self._refresh_timer=QTimer(self);self._refresh_timer.setSingleShot(True)
         self._refresh_timer.timeout.connect(self._flush_committed)
         self.duplicate_requested.connect(self._show_duplicate)
@@ -151,6 +156,7 @@ class ImportQueue(QObject):
             if request.state=='cancelled':continue
             from fluent_ui.views.gallery_view import ImportThread
             request.state='running';self.current=request.id
+            self._job_commit_paths.clear();self._job_commit_parents.clear()
             position=request.target.insert_position
             if request.before is not None:
                 position=next((i for i,e in enumerate(self.storage.index.content(request.target.parent_node))
@@ -186,7 +192,7 @@ class ImportQueue(QObject):
                 worker.recovery=recovery
             worker.progress.connect(lambda done,total,r=request:self._progress(r,done,total))
             worker.stage.connect(lambda message,r=request:self._stage(r,message))
-            worker.committed.connect(self._committed)
+            worker.committed.connect(self._committed, Qt.QueuedConnection)
             worker.finished.connect(self._thread_finished, Qt.QueuedConnection)
             worker.destroyed.connect(self._worker_destroyed)
             app=self.parent()
@@ -232,16 +238,20 @@ class ImportQueue(QObject):
     def _stage(self,request,message):
         request.phase=message;self.changed.emit(request.id)
 
+    @Slot(object, object)
     def _committed(self,paths,parents):
         self._committed_paths.update(paths);self._committed_parents.update(parents)
-        if not self._refresh_timer.isActive():self._refresh_timer.start(0)
+        self._job_commit_paths.update(paths);self._job_commit_parents.update(parents)
+        if not self._refresh_timer.isActive():self._refresh_timer.start(_COMMIT_REFRESH_MS)
 
-    def _flush_committed(self):
+    @Slot()
+    def _flush_committed(self, *, all_parents=False):
         self._refresh_timer.stop()
-        if not self._committed_parents:return
+        if not all_parents and not (self._committed_paths or self._committed_parents):
+            return
         paths=self._committed_paths;parents=self._committed_parents
         self._committed_paths=set();self._committed_parents=set()
-        self.resources_committed.emit(paths,parents)
+        self.resources_committed.emit(paths, None if all_parents else parents)
 
     @Slot()
     def _thread_finished(self):
@@ -305,12 +315,21 @@ class ImportQueue(QObject):
         return job
 
     def _finished(self,worker,request,saved,duplicates,failed):
-        self._flush_committed()
         request.saved=saved;request.duplicates=duplicates;request.failed=failed
         request.kept=worker.kept_count
         request.paths=list(dict.fromkeys(worker.result_paths));request.errors=list(worker.errors)
         request.result=worker.result
         request.skipped=worker.cancelled_count
+        # Recovery may include units accepted on an earlier run, and custom
+        # operations don't use the normal commit stream. Reconcile those once,
+        # alongside the tail already waiting for the GUI.
+        missing = set(request.paths) - self._job_commit_paths
+        if missing:
+            self._committed_paths.update(missing)
+            self._committed_parents.update(self._job_commit_parents)
+            self._committed_parents.update((ROOT, request.target.parent_node))
+        self._flush_committed(all_parents=request.operation is not None)
+        self._job_commit_paths.clear();self._job_commit_parents.clear()
         terminal='cancelled' if worker.cancel_event.is_set() else 'failed' if failed and not (saved or duplicates) else 'completed'
         if worker.recovery_waiting:terminal='waiting_source';request.phase=worker.recovery_waiting
         elif self._closing and worker.cancel_event.is_set():terminal='interrupted'
@@ -369,6 +388,7 @@ class ImportQueue(QObject):
         key,request,old,new=payload
         if key not in self._decisions or request.state=='cancelled':return
         from fluent_ui.components.duplicate_dialog import DuplicateDialog
+        self._flush_committed()
         def decide(choice):
             item=self._decisions.get(key)
             if item:item[2][0]=choice;item[1].set()
@@ -393,6 +413,9 @@ class ImportQueue(QObject):
         request.state='decision';request.conflicts=len(candidates);self.changed.emit(request.id)
         request.saved,request.duplicates,request.failed=self.worker.staged_counts
         request.paths=list(dict.fromkeys(self.worker.result_paths))
+        # The already accepted items should be available when the user is
+        # asked about the remaining duplicates, even inside one timer window.
+        self._flush_committed()
         self.files_finished.emit(request)
         def decide(choices):
             item=self._decisions.get(key)

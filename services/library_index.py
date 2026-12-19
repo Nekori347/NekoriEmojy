@@ -15,6 +15,9 @@ from pathlib import Path
 
 ROOT = "__library__"
 SCHEMA_VERSION = 3
+# Storage keys are not UI ordinals. Leave room between committed entries so a
+# sequential import can fill one ordinal gap without moving the entire suffix.
+_POSITION_GAP = 1024
 _DAY_NS = 86_400 * 1_000_000_000
 
 
@@ -325,33 +328,36 @@ class LibraryIndex:
         exists = db.execute(f'SELECT 1 FROM content WHERE parent_id=? AND {column}=?',
                             (parent, item)).fetchone()
         if exists:
-            # Repositioning an existing entry still uses the canonical mixed
-            # stream, including child nodes and resources.
-            entries = cls._entries(db, parent)
-            entries.remove((kind, item))
-            slot = len(entries) if position is None else max(0, min(position, len(entries)))
-            entries.insert(slot, (kind, item))
-            cls._write_order(db, parent, entries)
-            return
+            # A move's ordinal is in the mixed stream without the moving
+            # item. Leave every other membership in place.
+            db.execute(f'DELETE FROM content WHERE parent_id=? AND {column}=?', (parent, item))
         if position is None:
-            slot = db.execute('SELECT COALESCE(MAX(position)+1,0) FROM content WHERE parent_id=?',
-                              (parent,)).fetchone()[0]
+            slot = db.execute('SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                              (_POSITION_GAP, parent)).fetchone()[0]
         elif position <= 0:
-            slot = db.execute('SELECT COALESCE(MIN(position)-1,0) FROM content WHERE parent_id=?',
-                              (parent,)).fetchone()[0]
+            slot = db.execute('SELECT COALESCE(MIN(position)-?,0) FROM content WHERE parent_id=?',
+                              (_POSITION_GAP, parent)).fetchone()[0]
         else:
-            next_row = db.execute('SELECT position FROM content WHERE parent_id=? '
-                                  'ORDER BY position LIMIT 1 OFFSET ?', (parent, position)).fetchone()
-            if next_row is None:
-                slot = db.execute('SELECT COALESCE(MAX(position)+1,0) FROM content WHERE parent_id=?',
-                                  (parent,)).fetchone()[0]
+            neighbors = db.execute('SELECT position FROM content WHERE parent_id=? '
+                                   'ORDER BY position LIMIT 2 OFFSET ?', (parent, position-1)).fetchall()
+            if len(neighbors) < 2:
+                slot = db.execute('SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                                  (_POSITION_GAP, parent)).fetchone()[0]
             else:
-                previous = db.execute('SELECT position FROM content WHERE parent_id=? '
-                                      'ORDER BY position LIMIT 1 OFFSET ?', (parent, position-1)).fetchone()[0]
+                previous, following = (row[0] for row in neighbors)
                 slot = previous + 1
-                if slot >= next_row[0]:
-                    db.execute('UPDATE content SET position=position+1 WHERE parent_id=? AND position>=?',
-                               (parent, next_row[0]))
+                if slot >= following:
+                    # An old dense catalog can need a one-time shift for an
+                    # interior gap. Reserve a batch of slots, not one.
+                    tail = db.execute('SELECT COUNT(*) FROM content WHERE parent_id=? AND position>=?',
+                                      (parent, following)).fetchone()[0]
+                    if position < tail:
+                        db.execute('UPDATE content SET position=position-? WHERE parent_id=? AND position<=?',
+                                   (_POSITION_GAP, parent, previous))
+                        slot -= _POSITION_GAP
+                    else:
+                        db.execute('UPDATE content SET position=position+? WHERE parent_id=? AND position>=?',
+                                   (_POSITION_GAP, parent, following))
         db.execute('INSERT INTO content VALUES (?,?,?,?)',
                    (parent, item if kind == 'resource' else None,
                     item if kind == 'node' else None, slot))
@@ -392,13 +398,13 @@ class LibraryIndex:
             if mark_new and getattr(self, 'track_new_resources', lambda: True)():
                 db.execute('INSERT INTO resource_unseen VALUES (?)', (resource_id,))
             db.execute("UPDATE library_meta SET value=? WHERE key='next_resource_seq'", (str(max(next_seq, seq + 1)),))
-            self._insert(db, ROOT, "resource", resource_id, 0)
-            if target is not None:
-                if target.parent_node != ROOT:
-                    self._insert(db, target.parent_node, 'resource', resource_id,
-                                 0 if target.insert_position is None else target.insert_position)
-                elif target.insert_position is not None:
-                    self._insert(db, ROOT, 'resource', resource_id, target.insert_position)
+            root_position = (target.insert_position if target is not None
+                             and target.parent_node == ROOT and target.insert_position is not None
+                             else 0)
+            self._insert(db, ROOT, "resource", resource_id, root_position)
+            if target is not None and target.parent_node != ROOT:
+                self._insert(db, target.parent_node, 'resource', resource_id,
+                             0 if target.insert_position is None else target.insert_position)
             if checkpoint:
                 from services.task_recovery import write_checkpoint
                 write_checkpoint(db, checkpoint, state='done', resource=resource_id, duplicate=duplicate, kept=kept)
@@ -563,9 +569,14 @@ class LibraryIndex:
             # Library on every one-card move.
             positions={('resource' if row['resource_id'] else 'node',row['resource_id'] or row['node_id']):row['position']
                        for row in db.execute('SELECT resource_id,node_id,position FROM content WHERE parent_id=?',(parent_id,))}
+            slots=sorted(positions.values())
+            if len(set(slots)) != len(slots):
+                # Repair legacy tied keys before relying on them to express
+                # a complete permutation.
+                slots=[i*_POSITION_GAP for i in range(len(entries))]
             for kind,column in [('resource','resource_id'),('node','node_id')]:
-                updates=[(index,parent_id,item) for index,(entry_kind,item) in enumerate(entries)
-                         if entry_kind==kind and positions[(entry_kind,item)]!=index]
+                updates=[(slot,parent_id,item) for slot,(entry_kind,item) in zip(slots,entries)
+                         if entry_kind==kind and positions[(entry_kind,item)]!=slot]
                 db.executemany('UPDATE content SET position=? WHERE parent_id=? AND '+column+'=?',updates)
             return entries!=current
 

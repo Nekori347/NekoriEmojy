@@ -3,7 +3,6 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication
-from PySide6.QtTest import QTest
 
 def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monkeypatch):
     from services.config import ConfigService
@@ -28,8 +27,11 @@ def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monke
         image.fill(QColor(i, 100, 90)); image.save(str(source))
         paths.append(storage.save_file(str(source), target=ImportTarget(node))[0])
     view = GalleryInterface(storage, ClipboardService(config), config)
-    view.resize(1000, 740); view.show(); view.set_node(node); QTest.qWait(80)
+    view.resize(1000, 740); view.show(); view.set_node(node)
     try:
+        from test_phase2_interaction import wait_until
+        assert wait_until(lambda: view._location_future is None and view.scroll_area.isEnabled()
+                          and sum(e['kind'] == 'resource' for e in view._entries) == len(paths))
         visible = [e for e in view._entries if e['kind'] == 'resource']
         anchor = visible[7]
         moving = visible[1]
