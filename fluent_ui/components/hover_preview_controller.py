@@ -1,4 +1,5 @@
 import ctypes
+import os
 import sys
 import time
 from ctypes import wintypes
@@ -27,6 +28,20 @@ def _native_window_under_cursor():
         return None
     hwnd = user32.WindowFromPoint(point)
     return user32.GetAncestor(hwnd, 2) if hwnd else None  # GA_ROOT
+
+
+class CatalogPreviewSource:
+    """Read file identity and saved OCR consistently for library-backed preview surfaces."""
+
+    def get_preview_info(self, image_path):
+        index = self.storage.index
+        name = os.path.basename(image_path)
+        try:
+            relative = index.relative_path(image_path)
+        except ValueError:
+            relative = name
+        record = index.resource(image_path) or {}
+        return {'name': name, 'path': relative, 'ocr_text': record.get('ocr_text', '')}
 
 
 class HoverPreviewController(QObject):

@@ -28,7 +28,7 @@ from fluent_ui.components.node_card import NodeCard, NODE_MIME, RESOURCE_MIME
 from fluent_ui.components.gallery_model import occurrence_id
 from fluent_ui.components.library_tree import LibraryTree, ALL_RESOURCES, HOVER_EXPAND_MS
 from fluent_ui.components.hover_preview import HoverPreviewPopup
-from fluent_ui.components.hover_preview_controller import HoverPreviewController
+from fluent_ui.components.hover_preview_controller import CatalogPreviewSource, HoverPreviewController
 from fluent_ui.components.keycap_label import KeycapLabel
 from fluent_ui.components import dialogs
 from fluent_ui.components.drop_contract import (
@@ -821,7 +821,7 @@ class CategorySidebar(Surface):
         menu.exec(global_pos)
 
 
-class GalleryInterface(QWidget):
+class GalleryInterface(QWidget, CatalogPreviewSource):
     """Library view: left node tree + right mixed content grid."""
 
     setting_requested = Signal()
@@ -4135,16 +4135,6 @@ class GalleryInterface(QWidget):
         categories = self.storage.get_categories_by_image(image_path)
         keywords = self.storage.get_image_keywords(image_path)
         return ", ".join(categories), keywords or ""
-
-    def get_preview_info(self, image_path):
-        """File identity for the preview, shown there instead of as a tooltip."""
-        try:
-            relative = self.storage.index.relative_path(image_path)
-        except ValueError:
-            relative = os.path.basename(image_path)
-        record=self.storage.index.resource(image_path) or {}
-        return {'name': os.path.basename(image_path), 'path': relative,
-                'ocr_text':record.get('ocr_text','')}
 
     def apply_preview_position(self):
         """Fixed preview overlays the gallery workspace; floating stays a tool window.

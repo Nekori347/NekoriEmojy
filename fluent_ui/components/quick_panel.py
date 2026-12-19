@@ -11,12 +11,12 @@ from qfluentwidgets import ScrollArea, isDarkTheme, BodyLabel
 
 from fluent_ui.components.emoji_card import EmojiCard
 from fluent_ui.components.hover_preview import HoverPreviewPopup
-from fluent_ui.components.hover_preview_controller import HoverPreviewController
+from fluent_ui.components.hover_preview_controller import CatalogPreviewSource, HoverPreviewController
 from services.send_target import SendTargetService, SendResult
 
 user32 = ctypes.windll.user32
 
-class QuickPanel(QWidget):
+class QuickPanel(QWidget, CatalogPreviewSource):
     send_finished = Signal(object)
     search_finished = Signal(object, object)
 
