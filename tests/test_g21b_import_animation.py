@@ -103,9 +103,15 @@ def test_mixed_keep_replace_reuse_keeps_each_resources_animation_and_ocr_order(s
     monkeypatch.setattr(q,'_ask_batch',choose)
     monkeypatch.setattr(type(q.ocr),'available',property(lambda self:True))
     s.config.config['ocr_auto']=True
+    real_enqueue=q.ocr.enqueue
+    # Keep the durable handoff real without starting the recognizer. A stub
+    # that returns without committing OCR ownership may not retire the import.
+    monkeypatch.setattr(q.ocr,'_ensure_thread',lambda:None)
     def enqueue(ids,**kwargs):
         assert all(s.storage.index.resource(rid) for rid in ids)
+        receipt=real_enqueue(ids,**kwargs)
         ocr.append((ids,kwargs))
+        return receipt
     monkeypatch.setattr(q.ocr,'enqueue',enqueue)
     before=len(s.storage.index.resources())
     job=q.submit([s.paths[0],s.paths[1],s.paths[4]],ImportTarget(s.other),s.g)
