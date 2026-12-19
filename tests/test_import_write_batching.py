@@ -254,7 +254,7 @@ def test_predecision_accepted_items_are_projected_before_duplicate_dialog(queue_
         owner.deleteLater()
 
 
-def test_two_gui_turns_publish_at_one_tick_while_running_then_flush_tail(queue_lab,tmp_path,monkeypatch):
+def test_first_resource_immediate_then_timer_batches_and_final_flush(queue_lab,tmp_path,monkeypatch):
     from threading import Event
     from PIL import Image
     from services.resource_import import ResourceImporter
@@ -290,23 +290,23 @@ def test_two_gui_turns_publish_at_one_tick_while_running_then_flush_tail(queue_l
     try:
         wait(ready[0].is_set)
         app.processEvents()
-        assert queue._refresh_timer.isActive() and order==[]
+        assert not queue._refresh_timer.isActive() and received==[({accepted[0]},{ROOT})]
         released[0].set()
 
         wait(ready[1].is_set)
         app.processEvents()
-        assert queue._refresh_timer.isActive() and order==[]
+        assert queue._refresh_timer.isActive() and order==['delta']
         assert queue.requests[rid].state=='running'
         queue._refresh_timer.timeout.emit()
-        assert received==[(set(accepted[:2]),{ROOT})] and order==['delta']
+        assert received==[({p},{ROOT}) for p in accepted[:2]] and order==['delta','delta']
         released[1].set()
 
         wait(ready[2].is_set)
         app.processEvents()
-        assert order==['delta'] and queue._refresh_timer.isActive()
+        assert order==['delta','delta'] and queue._refresh_timer.isActive()
         released[2].set()
         wait(lambda:queue.worker is None and queue.requests[rid].state=='completed')
-        assert order==['delta','delta','done']
+        assert order==['delta','delta','delta','done']
         assert received[-1]==({accepted[2]},{ROOT})
     finally:
         for event in released:

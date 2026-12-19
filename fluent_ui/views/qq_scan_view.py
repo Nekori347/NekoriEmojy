@@ -136,6 +136,9 @@ class QQPreviewWorker(QThread):
         if not self.isInterruptionRequested():
             self.ready.emit(self.generation,self.start_index,self.start_index+len(self.paths),records)
 
+from services.library_index import ROOT
+
+
 class QQImportWorker(QThread):
     """后台异步入库线程：执行 APNG 转码、Marketface 提取、StorageService 保存与分类"""
     progress = Signal(int, int, str, bool)  # done, total, filename, is_duplicated
@@ -152,6 +155,7 @@ class QQImportWorker(QThread):
         self._is_cancelled = False
         self.result=None
         self.errors=[]
+        self.publish = None
 
     def cancel(self):
         self._is_cancelled = True
@@ -163,14 +167,22 @@ class QQImportWorker(QThread):
         fail_count = 0
 
         try:
-            self.storage.add_category(self.category_name)
+            # Bind exactly once, including creation, in one catalog transaction.
+            target = self.storage.index.create_node(self.category_name, reuse=True)
         except Exception as e:
             self.failed.emit(str(e))
             return
 
+        target_lost = False
         for idx, src_file in enumerate(self.file_paths):
             cancelled=getattr(getattr(self.storage,'import_context',None),'cancelled',None)
             if self._is_cancelled or (cancelled and cancelled()):
+                break
+
+            if self.storage.index.node(target) is None:
+                target_lost = True
+                fail_count += 1
+                self.errors.append(t('目标分类已改变，无法安全继续'))
                 break
 
             if not src_file or not os.path.exists(src_file):
@@ -191,7 +203,29 @@ class QQImportWorker(QThread):
 
                 dest_path, is_duplicated = self.storage.save_file(target_file_to_save)
                 if dest_path:
-                    self.storage.add_image_to_category(dest_path, self.category_name)
+                    # Root save is real even if the bound destination was deleted
+                    # while saving. Never resolve the original label a second time.
+                    resource_id = self.storage.import_context.registered_id
+                    if self._is_cancelled or (cancelled and cancelled()):
+                        if self.publish:
+                            self.publish([dest_path], {ROOT})
+                        break
+                    try:
+                        self.storage.index.add_membership(resource_id, target)
+                    except Exception:
+                        if self.storage.index.node(target) is not None:
+                            raise
+                        target_lost = True
+                        fail_count += 1
+                        self.errors.append(t('目标分类已改变，无法安全继续'))
+                        if self.publish:
+                            self.publish([dest_path], {ROOT})
+                        break
+                    if self.publish:
+                        self.publish([dest_path], {ROOT, target})
+                    covers = getattr(self.storage.import_context, 'category_covers', None)
+                    if covers is not None:
+                        covers.offer(target, resource_id, dest_path)
                     if is_duplicated:
                         dup_count += 1
                     imported_count += 1
@@ -210,7 +244,7 @@ class QQImportWorker(QThread):
                 self.errors.append(str(src_file)+': '+str(exc))
                 self.log_msg.emit(f"⚠️ 处理 {os.path.basename(src_file)} 异常: {exc}")
 
-        self.result=dict(failed=fail_count)
+        self.result=dict(failed=fail_count,target_lost=target_lost)
         self.finished_all.emit(imported_count, dup_count, fail_count, self.category_name, self._is_cancelled)
 
 
@@ -1465,15 +1499,17 @@ class QQScanInterface(QWidget):
         total_files = len(file_paths)
 
         files=list(file_paths);marketface=self._is_marketface()
-        def operation(progress):
+        def operation(progress,publish):
             worker=QQImportWorker(storage,files,category_name,marketface)
+            worker.publish=publish
             errors=[];worker.failed.connect(errors.append)
             worker.progress.connect(lambda done,total,*_:progress(done,total))
             worker.run()
             if errors:raise RuntimeError('\n'.join(errors))
-            return {'skipped':(worker.result or {}).get('failed',0),'errors':worker.errors}
+            return {'skipped':worker.result['failed'], 'target_lost':worker.result['target_lost'], 'errors':worker.errors}
+        from services.resource_import import ProgressiveImport
         from fluent_ui.components.import_queue import import_queue
-        return import_queue(storage).submit(files,ImportTarget(),self,operation=operation)
+        return import_queue(storage).submit(files,ImportTarget(),self,operation=ProgressiveImport(operation))
 
     def _on_import_progress(self, done, total, filename, is_duplicated):
         dup_text = t("(重复已被合并)") if is_duplicated else ""

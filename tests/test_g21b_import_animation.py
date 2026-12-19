@@ -78,6 +78,7 @@ def test_queue_commits_and_finishes_before_extra_probe_and_updates_both_views(su
         assert any(e['kind']=='resource' and e['id']==rid for e in s.g._entries)
         assert probe_threads[0]!=threading.get_ident()
         s.storage.add_recent_image(accepted);panel._perform_search(force=True)
+        wait_until(lambda:any(c.entry_id==rid and c.isVisibleTo(panel) for c in panel._all_card_widgets))
         card=next(c for c in panel._all_card_widgets if c.entry_id==rid)
         assert not card._animated
         release.set()

@@ -190,6 +190,11 @@ class ImportThread(QThread):
                 if self.trace:self.trace.failure(exc,stage='cleanup')
 
     def run(self):
+        from services.import_covers import ImportCovers
+        covers = ImportCovers(self.storage)
+        from services.resource_import import ProgressiveImport
+        if self.operation is None or isinstance(self.operation, ProgressiveImport):
+            self.storage.import_context.category_covers = covers
         try:self._run_import()
         except Exception as exc:
             if self.trace:self.trace.failure(exc,stage='finalize')
@@ -197,6 +202,10 @@ class ImportThread(QThread):
             saved,duplicates,failed=self.outcome
             self.outcome=(saved,duplicates,failed+int(not self.cancel_event.is_set()))
         finally:
+            try:
+                covers.finish(self.cancel_event.is_set, lambda node: self.committed.emit([], {node}))
+            finally:
+                self.storage.import_context.category_covers = None
             try:self._cleanup_temporaries()
             finally:
                 context=self.storage.import_context
@@ -205,7 +214,7 @@ class ImportThread(QThread):
                     if isinstance(source,ImportBytes):source.data=b'';source.fallback_url=''
                 for name,value in (('job_id',''),('duplicate_resolver',None),('cancelled',None),
                     ('normalized',None),('checkpoint',None),('deferred_duplicates',None),
-                    ('duplicate_choice',''),('committed',None),('import_trace',None),('accepted',None)):
+                    ('duplicate_choice',''),('committed',None),('import_trace',None),('accepted',None),('registered_id',None)):
                     setattr(context,name,value)
         if self.finish_storage is not None:
             try:
@@ -389,20 +398,27 @@ class ImportThread(QThread):
 
     def _run_operation(self,context):
         context.accepted=[];context.skipped=0
-        before={r['id'] for r in self.storage.index.resources()}
+        from services.resource_import import ProgressiveImport
+        progressive = isinstance(self.operation, ProgressiveImport)
+        before=None if progressive else {r['id'] for r in self.storage.index.resources()}
         failed=0
         def progress(done,total,message=''):
             if self.cancel_event.is_set():raise InterruptedError()
             if message:self.stage.emit(str(message))
             self.progress.emit(done,total+1 if total>0 else 0)
-        try:self.result=self.operation(progress)
+        try:
+            if progressive:
+                self.result=self.operation.run(progress, self.committed.emit)
+            else:
+                self.result=self.operation(progress)
         except InterruptedError:pass
         except Exception as exc:
             if not self.cancel_event.is_set():failed=1;self.errors.append(str(exc))
         finally:
             accepted=context.accepted;self.result_paths=list(dict.fromkeys(path for path,_ in accepted))
             self.cancelled_count=context.skipped
-            saved=len({r['id'] for path in self.result_paths if (r:=self.storage.index.resource(path))}-before)
+            saved=(len({path for path,duplicate in accepted if not duplicate}) if progressive else
+                   len({r['id'] for path in self.result_paths if (r:=self.storage.index.resource(path))}-before))
             self.new_resource_count=saved
             duplicates=sum(int(duplicate) for _,duplicate in accepted)
             if isinstance(self.result,dict):

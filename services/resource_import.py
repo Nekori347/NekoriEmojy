@@ -33,6 +33,14 @@ class ImportResult:
     cancelled: int = 0
 
 
+@dataclass(frozen=True)
+class ProgressiveImport:
+    """A custom operation which publishes its own *committed* category relationships.
+    Package import/migration callables retain their existing final reconciliation.
+    """
+    run: object
+
+
 class ImportSkipped(Exception):
     """The user skipped only this item; not an import failure."""
 
@@ -112,10 +120,11 @@ class ResourceImporter:
         import_stage(self.storage.import_context,'store')
         index = self.storage.index
         checkpoint = getattr(self.storage.import_context, 'checkpoint', None)
-        index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
+        resource_id = index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
                        checkpoint=checkpoint, duplicate=duplicate,
                        kept=getattr(self.storage.import_context,'duplicate_choice','')=='keep' and not duplicate,
                        reposition_duplicate=reposition_duplicate)
+        self.storage.import_context.registered_id = resource_id
         return saved, duplicate
 
     def file(self, source, target=ImportTarget(), strict=False, *, library_added_seq=None):
@@ -193,6 +202,15 @@ class ResourceImporter:
         raise ImportDeferred()
 
     def _notify(self,saved,duplicate=False,target=ImportTarget(),*,animated=None):
+        context = self.storage.import_context
+        committed = getattr(context, 'committed', None)
+        accepted = getattr(context, 'accepted', None)
+        if accepted is not None:
+            accepted.append((saved, duplicate))
+        pending = getattr(context, 'deferred_duplicates', None)
+        if pending is not None:
+            pending.accept(target.parent_node, ('resource', context.registered_id))
+        # A resource now exists independently of every optional enrichment.
         # Only this operation's accepted decode result may be persisted here.
         # Missing attributes are scheduled AFTER the normal GUI commit signal.
         import sqlite3
@@ -202,16 +220,15 @@ class ResourceImporter:
             missing = store_import_animation(self.storage, saved, animated)
         except (OSError, ValueError, sqlite3.Error):
             pass  # Keep the saved resource; the same backfill can retry it.
-        self.storage.ensure_category_icon(target.parent_node,saved)
-        pending = getattr(self.storage.import_context, 'deferred_duplicates', None)
-        if pending is not None:
-            record = self.storage.index.resource(saved)
-            if record:
-                pending.accept(target.parent_node, ('resource', record['id']))
-        committed=getattr(self.storage.import_context,'committed',None)
-        if committed:committed([saved],{ROOT,target.parent_node})
-        accepted=getattr(self.storage.import_context,'accepted',None)
-        if accepted is not None:accepted.append((saved,duplicate))
+        # The already-decoded animation bit belongs in the first snapshot;
+        # unknown animations are probed asynchronously, never here.
+        if committed:
+            committed([saved], {ROOT, target.parent_node})
+        covers = getattr(context, 'category_covers', None)
+        if covers is not None:
+            covers.offer(target.parent_node, context.registered_id, saved)
+        else:
+            self.storage.ensure_category_icon(target.parent_node, saved)
         backfill=getattr(self.storage,'animation_backfill',None)
         if missing and backfill is not None:backfill.requested.emit(missing)
         if getattr(self.storage.import_context,'job_id',None):return

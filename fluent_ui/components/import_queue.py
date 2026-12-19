@@ -240,9 +240,13 @@ class ImportQueue(QObject):
 
     @Slot(object, object)
     def _committed(self,paths,parents):
+        first_resource = bool(paths) and not self._job_commit_paths
         self._committed_paths.update(paths);self._committed_parents.update(parents)
         self._job_commit_paths.update(paths);self._job_commit_parents.update(parents)
-        if not self._refresh_timer.isActive():self._refresh_timer.start(_COMMIT_REFRESH_MS)
+        if first_resource:
+            self._flush_committed()  # Directory-only deltas never consume the first resource.
+        elif not self._refresh_timer.isActive():
+            self._refresh_timer.start(_COMMIT_REFRESH_MS)
 
     @Slot()
     def _flush_committed(self, *, all_parents=False):
@@ -328,9 +332,12 @@ class ImportQueue(QObject):
             self._committed_paths.update(missing)
             self._committed_parents.update(self._job_commit_parents)
             self._committed_parents.update((ROOT, request.target.parent_node))
-        self._flush_committed(all_parents=request.operation is not None)
+        from services.resource_import import ProgressiveImport
+        self._flush_committed(all_parents=request.operation is not None and not isinstance(request.operation, ProgressiveImport))
         self._job_commit_paths.clear();self._job_commit_parents.clear()
         terminal='cancelled' if worker.cancel_event.is_set() else 'failed' if failed and not (saved or duplicates) else 'completed'
+        if isinstance(worker.result,dict) and worker.result.get('target_lost'):
+            terminal='failed'  # Partial catalog successes remain in request.paths.
         if worker.recovery_waiting:terminal='waiting_source';request.phase=worker.recovery_waiting
         elif self._closing and worker.cancel_event.is_set():terminal='interrupted'
         request.state='finalizing';self.changed.emit(request.id)

@@ -79,6 +79,8 @@ class StorageService:
         self._sync_index_event.set()
         self._sync_index_building = False
         self._deleted_during_sync_build = set()
+        from weakref import WeakValueDictionary
+        self._cover_intents = WeakValueDictionary()
         self.import_listeners = []
         self.import_context = threading.local()
         self.importer = ResourceImporter(self)
@@ -462,7 +464,10 @@ class StorageService:
             if not node or node.get("icon"):return False
         if value and Path(value).suffix.lower() in IMAGE_SUFFIXES and Path(value).is_file():
             value = self._store_node_icon_file(value, frame=self.representative_frame(value, frame=frame), crop=self.representative_crop(value) if crop is _REPRESENTATIVE_CROP else crop)
-        return self.index.update_node(node_id, icon=value or "", only_if_empty=only_if_empty)
+        changed = self.index.update_node(node_id, icon=value or "", only_if_empty=only_if_empty)
+        if changed and not only_if_empty:
+            self._cover_intents.pop(node_id, None)
+        return changed
 
     def ensure_category_icon(self, node_id, path, *, on_error=None):
         if node_id in (None,ROOT) or not self.config.config.get('auto_category_icons',False):return False
@@ -509,9 +514,9 @@ class StorageService:
                 LEFT JOIN content c ON c.parent_id=scope.id AND c.resource_id IS NOT NULL
                 GROUP BY scope.ancestor""")}
 
-    def _store_node_icon_file(self, source, *, frame=0, crop=None):
+    def _store_node_icon_file(self, source, *, frame=0, crop=None, directory=None):
         import shutil
-        target_dir = Path(self.data_dir) / "category_icons"
+        target_dir = Path(directory) if directory is not None else Path(self.data_dir) / "category_icons"
         target_dir.mkdir(parents=True, exist_ok=True)
         from services.image_frames import is_animated, frame_at
         if is_animated(source) or crop:
