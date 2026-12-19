@@ -18,6 +18,7 @@ from fluent_ui.components.controls import CardWidget
 from fluent_ui.icons import Icon as FIF
 
 import os
+import sqlite3
 import shutil
 import subprocess
 import time
@@ -137,6 +138,38 @@ class QQPreviewWorker(QThread):
             self.ready.emit(self.generation,self.start_index,self.start_index+len(self.paths),records)
 
 from services.library_index import ROOT
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class QQImportDestination:
+    name: str
+    library_id: str
+    node_id: str | None
+
+    @classmethod
+    def capture(cls,index,name):
+        with index.connect(search=False) as db:
+            row=db.execute("""SELECT value,(SELECT id FROM nodes WHERE parent_id=? AND name=?)
+                              FROM library_meta WHERE key='library_id'""",(ROOT,name)).fetchone()
+        if not row:
+            raise ValueError(t('目标图库已改变，无法安全继续'))
+        return cls(name,row[0],row[1])
+
+    def still_present(self,index,node_id):
+        with index.connect(search=False) as db:
+            return bool(db.execute("""SELECT 1 FROM nodes,library_meta
+                                    WHERE id=? AND key='library_id' AND value=?""",
+                                    (node_id,self.library_id)).fetchone())
+
+    def bind(self,index):
+        if self.node_id is not None:
+            if not self.still_present(index,self.node_id):
+                raise ValueError(t('目标分类已改变，无法安全继续'))
+            return self.node_id
+        # Absent when the user submitted: create at execution, never adopt a
+        # same-name category which appeared while this import was waiting.
+        return index.create_node(self.name,expected_library=self.library_id)
 
 
 class QQImportWorker(QThread):
@@ -146,11 +179,12 @@ class QQImportWorker(QThread):
     finished_all = Signal(int, int, int, str, bool)  # imported, duplicated, failed, category_name, was_cancelled
     failed = Signal(str)
 
-    def __init__(self, storage, file_paths, category_name, is_marketface=False, parent=None):
+    def __init__(self, storage, file_paths, destination, is_marketface=False, parent=None):
         super().__init__(parent)
         self.storage = storage
         self.file_paths = file_paths
-        self.category_name = category_name
+        self.destination = destination
+        self.category_name = destination.name
         self.is_marketface = is_marketface
         self._is_cancelled = False
         self.result=None
@@ -167,8 +201,7 @@ class QQImportWorker(QThread):
         fail_count = 0
 
         try:
-            # Bind exactly once, including creation, in one catalog transaction.
-            target = self.storage.index.create_node(self.category_name, reuse=True)
+            target = self.destination.bind(self.storage.index)
         except Exception as e:
             self.failed.emit(str(e))
             return
@@ -179,7 +212,7 @@ class QQImportWorker(QThread):
             if self._is_cancelled or (cancelled and cancelled()):
                 break
 
-            if self.storage.index.node(target) is None:
+            if not self.destination.still_present(self.storage.index,target):
                 target_lost = True
                 fail_count += 1
                 self.errors.append(t('目标分类已改变，无法安全继续'))
@@ -217,7 +250,7 @@ class QQImportWorker(QThread):
                         # failed for a reason other than a deleted destination.
                         if self.publish:
                             self.publish([dest_path], {ROOT})
-                        if self.storage.index.node(target) is not None:
+                        if self.destination.still_present(self.storage.index,target):
                             raise
                         target_lost = True
                         fail_count += 1
@@ -245,6 +278,8 @@ class QQImportWorker(QThread):
                 fail_count += 1
                 self.errors.append(str(src_file)+': '+str(exc))
                 self.log_msg.emit(f"⚠️ 处理 {os.path.basename(src_file)} 异常: {exc}")
+            finally:
+                self.storage.importer.finish_held_animations()
 
         self.result=dict(failed=fail_count,target_lost=target_lost)
         self.finished_all.emit(imported_count, dup_count, fail_count, self.category_name, self._is_cancelled)
@@ -1501,8 +1536,13 @@ class QQScanInterface(QWidget):
         total_files = len(file_paths)
 
         files=list(file_paths);marketface=self._is_marketface()
+        try:
+            destination=QQImportDestination.capture(storage.index,category_name)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            notify(self,t('错误'),str(exc),kind='error')
+            return
         def operation(progress,publish):
-            worker=QQImportWorker(storage,files,category_name,marketface)
+            worker=QQImportWorker(storage,files,destination,marketface)
             worker.publish=publish
             errors=[];worker.failed.connect(errors.append)
             worker.progress.connect(lambda done,total,*_:progress(done,total))

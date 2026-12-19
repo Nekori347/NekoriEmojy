@@ -23,12 +23,14 @@ def probe_animation(path):
         return None
 
 
-def store_import_animation(storage, path, animated=None):
+def store_import_animation(storage, path, animated=None, *, expected_id=None, changed=None):
     """Persist an operation-local decode; return missing identity, never probe."""
     record = storage.index.resource(path)
-    if not record or storage.index.animation_attribute(record) is not None:
+    if not record or (expected_id and record['id'] != expected_id) or storage.index.animation_attribute(record) is not None:
         return None
     if type(animated) is bool and storage.index.set_animation_attribute(record, animated):
+        if changed is not None:
+            changed[record['id']] = animated
         return None
     return record['id']
 

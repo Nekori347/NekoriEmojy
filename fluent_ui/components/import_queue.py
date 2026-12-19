@@ -357,7 +357,9 @@ class ImportQueue(QObject):
             request.errors.append(worker.finalize_error)
             request.phase = worker.finalize_error
             request.state = 'interrupted'
-        elif worker.ocr_job:
+        elif worker.ocr_job and terminal == 'completed':
+            # A committed root image can have independent OCR even though its
+            # QQ destination disappeared. OCR completion must not rewrite this failure.
             request.state = 'recognizing'
             self._ocr_changed()
         if request.state=='completed':request.done=request.total

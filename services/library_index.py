@@ -430,13 +430,16 @@ class LibraryIndex:
             return [dict(r) for r in db.execute("SELECT n.*,c.position FROM nodes n JOIN content c "
                 "ON c.node_id=n.id WHERE n.id!=? ORDER BY c.position", (ROOT,))]
 
-    def create_node(self, name, parent_id=ROOT, icon="", position=None, *, checkpoint=None, reuse=False):
+    def create_node(self, name, parent_id=ROOT, icon="", position=None, *, checkpoint=None, reuse=False, expected_library=None):
         name = name.strip()
         if not name:
             raise ValueError("Node name is required")
         node_id = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if expected_library is not None and not db.execute(
+                    "SELECT 1 FROM library_meta WHERE key='library_id' AND value=?", (expected_library,)).fetchone():
+                raise ValueError('目标图库已改变，无法安全继续')
             existing=db.execute('SELECT id FROM nodes WHERE parent_id=? AND name=?',(parent_id or ROOT,name)).fetchone() if reuse else None
             if existing:
                 node_id=existing[0]

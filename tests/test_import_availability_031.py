@@ -89,7 +89,7 @@ def test_folder_deltas_do_not_consume_first_resource(queue_lab):
     assert not q._refresh_timer.isActive()
 
 
-@pytest.mark.parametrize('change',['renamed','replaced','cancel-after-root','binding-error'])
+@pytest.mark.parametrize('change',['renamed','replaced','cancel-after-root','binding-error','target-lost-with-ocr'])
 def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue_lab,tmp_path,monkeypatch,change):
     _,st,queue,wait=queue_lab
     from fluent_ui.views.qq_scan_view import QQScanInterface
@@ -115,6 +115,15 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
             if len(st.index.content(node))==1: raise OSError('binding unavailable')
             return add(rid,node)
         monkeypatch.setattr(st.index,'add_membership',fail_second)
+    ocr_ids=[]
+    if change=='target-lost-with-ocr':
+        st.config.config['ocr_auto']=True
+        monkeypatch.setattr(type(queue.ocr),'available',property(lambda _:True))
+        def enqueue(ids,**kw):
+            ocr_ids.extend(ids)
+            queue.ocr.jobs[kw['job_id']]={'state':'running'}
+            return kw['job_id']
+        monkeypatch.setattr(queue.ocr,'enqueue',enqueue)
     job=QQScanInterface.import_files_with_progress(fake, files)
     try:
         wait(gate.is_set)
@@ -124,7 +133,7 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
         assert st.index.resource(next(iter(first[0])))['id']==st.index.content(original)[0]['id']
         assert queue.requests[job].state=='running'
         if change=='renamed': st.rename_node(original,'renamed')
-        elif change=='replaced':
+        elif change in ('replaced','target-lost-with-ocr'):
             st.delete_node(original)
             replacement=st.index.create_node('QQ_123_album')
         elif change=='cancel-after-root': queue.cancel(job)
@@ -137,7 +146,12 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
         assert req.state=='completed' and req.saved==3 and not req.failed
         assert len(st.index.content(original))==3
         assert not any(n['name']=='QQ_123_album' for n in st.index.nodes())
-    elif change=='replaced':
+    elif change in ('replaced','target-lost-with-ocr'):
+        if change=='target-lost-with-ocr':
+            assert set(ocr_ids)=={st.index.resource(p)['id'] for p in req.paths}
+            assert req.state=='failed'
+            queue.ocr.jobs[job]={'state':'completed'}
+            queue._ocr_changed()
         assert req.state=='failed' and req.saved==2 and req.failed and req.errors
         assert not st.index.content(replacement)
         assert len(st.index.resources())==2
@@ -204,3 +218,88 @@ def test_finished_cover_uses_actual_member_and_failed_install_keeps_library_clea
     accepted=Path(st.node_icon_path(first))
     assert accepted.is_file() and accepted.read_bytes()==Path(a).read_bytes()
     assert list(accepted.parent.iterdir())==[accepted]
+
+
+
+@pytest.mark.parametrize('kind',['ordinary','qq'])
+def test_slow_known_animation_write_cannot_gate_an_available_resource(queue_lab,tmp_path,monkeypatch,kind):
+    _,st,queue,wait=queue_lab
+    from fluent_ui.views.qq_scan_view import QQScanInterface
+    file=sources(tmp_path,1)[0]
+    gate,release=Event(),Event()
+    real=st.index.set_animation_attribute
+    def held(record,value):
+        gate.set()
+        assert release.wait(12)
+        return real(record,value)
+    monkeypatch.setattr(st.index,'set_animation_attribute',held)
+    receipts=[]
+    queue.resources_committed.connect(lambda p,n:receipts.append((set(p),n)))
+    if kind=='qq':
+        st.desktop_imports=queue
+        dest=st.index.create_node('QQ_123_album')
+        view=SimpleNamespace(_current_worker=None,window=lambda:SimpleNamespace(storage=st),
+            get_selected_qq=lambda:'123',getSelectedFolder=lambda:'album',_is_marketface=lambda:False)
+        job=QQScanInterface.import_files_with_progress(view,[file])
+    else:
+        dest=st.create_node('destination')
+        job=queue.submit([file],ImportTarget(dest),object())
+    try:
+        wait(gate.is_set)
+        wait(lambda:len(receipts)>0)
+        paths,parents=receipts[0]
+        assert parents=={ROOT,dest} and len(paths)==1
+        path=next(iter(paths))
+        record=st.index.resource(path)
+        assert Path(path).is_file() and st.index.content(dest)[0]['id']==record['id']
+        assert st.index.animation_attribute(record) is None
+        assert queue.requests[job].state=='running'
+    finally:release.set()
+    wait(lambda:queue.worker is None)
+    assert st.index.animation_attribute(st.index.resource(path)) is False
+    assert queue.requests[job].state=='completed'
+
+
+
+@pytest.mark.parametrize('change',['rename','same-name-replacement','appeared','initially-absent','switch-before-start'])
+def test_qq_destination_bound_to_submit_while_another_job_owns_queue(queue_lab,tmp_path,monkeypatch,change):
+    _,st,queue,wait=queue_lab
+    from fluent_ui.views.qq_scan_view import QQScanInterface
+    name='QQ_123_album'
+    files=sources(tmp_path,1)
+    original=None if change in ('appeared','initially-absent') else st.index.create_node(name)
+    gate,release=Event(),Event()
+    def predecessor(progress):
+        gate.set()
+        assert release.wait(12)
+    queue.submit([],ImportTarget(ROOT),object(),operation=predecessor)
+    st.desktop_imports=queue
+    view=SimpleNamespace(_current_worker=None,window=lambda:SimpleNamespace(storage=st),
+          get_selected_qq=lambda:'123',getSelectedFolder=lambda:'album',_is_marketface=lambda:False)
+    try:
+        wait(gate.is_set)
+        job=QQScanInterface.import_files_with_progress(view,files)
+        assert queue.requests[job].state=='waiting'
+        if change=='rename':
+            st.rename_node(original,'later name')
+        elif change=='same-name-replacement':
+            st.delete_node(original);replacement=st.create_node(name)
+        elif change=='appeared':
+            replacement=st.create_node(name)
+        elif change=='switch-before-start':
+            with st.index.connect(search=False) as db:
+                db.execute("UPDATE library_meta SET value='new-stand-in' WHERE key='library_id'")
+        elif change=='initially-absent':
+            assert not st.index.nodes()
+    finally:release.set()
+    wait(lambda:queue.worker is None and queue.requests[job].state in {'completed','failed'})
+    req=queue.requests[job]
+    if change in ('rename','initially-absent'):
+        target=original or st.index.nodes()[0]['id']
+        assert req.state=='completed' and req.saved==1 and not req.failed
+        assert len(st.index.content(target))==1
+    else:
+        assert req.state=='failed' and not req.saved and req.failed==1 and req.errors
+        assert not st.index.resources()
+        if change in ('appeared','same-name-replacement'):
+            assert not st.index.content(replacement)

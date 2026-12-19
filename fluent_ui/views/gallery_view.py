@@ -195,6 +195,9 @@ class ImportThread(QThread):
         from services.resource_import import ProgressiveImport
         if self.operation is None or isinstance(self.operation, ProgressiveImport):
             self.storage.import_context.category_covers = covers
+            self.storage.import_context.animation_updates = {}
+        if isinstance(self.operation, ProgressiveImport):
+            self.storage.import_context.held_animations = []
         try:self._run_import()
         except Exception as exc:
             if self.trace:self.trace.failure(exc,stage='finalize')
@@ -203,9 +206,13 @@ class ImportThread(QThread):
             self.outcome=(saved,duplicates,failed+int(not self.cancel_event.is_set()))
         finally:
             try:
+                self.storage.importer.finish_held_animations()
+                self.storage.importer.publish_animation_updates()
                 covers.finish(self.cancel_event.is_set, lambda node: self.committed.emit([], {node}))
             finally:
                 self.storage.import_context.category_covers = None
+                self.storage.import_context.animation_updates = None
+                self.storage.import_context.held_animations = None
             try:self._cleanup_temporaries()
             finally:
                 context=self.storage.import_context

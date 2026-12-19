@@ -210,27 +210,20 @@ class ResourceImporter:
         pending = getattr(context, 'deferred_duplicates', None)
         if pending is not None:
             pending.accept(target.parent_node, ('resource', context.registered_id))
-        # A resource now exists independently of every optional enrichment.
-        # Only this operation's accepted decode result may be persisted here.
-        # Missing attributes are scheduled AFTER the normal GUI commit signal.
-        import sqlite3
-        from services.animation_attributes import store_import_animation
-        missing = saved
-        try:
-            missing = store_import_animation(self.storage, saved, animated)
-        except (OSError, ValueError, sqlite3.Error):
-            pass  # Keep the saved resource; the same backfill can retry it.
-        # The already-decoded animation bit belongs in the first snapshot;
-        # unknown animations are probed asynchronously, never here.
         if committed:
             committed([saved], {ROOT, target.parent_node})
+        # QQ has committed the root, but must bind its real destination before
+        # any optional metadata I/O. It releases this *item* after that boundary.
+        held = getattr(context, 'held_animations', None)
+        if held is not None:
+            held.append((saved, context.registered_id, animated))
+        else:
+            self._store_animation(saved, context.registered_id, animated)
         covers = getattr(context, 'category_covers', None)
         if covers is not None:
             covers.offer(target.parent_node, context.registered_id, saved)
         else:
             self.storage.ensure_category_icon(target.parent_node, saved)
-        backfill=getattr(self.storage,'animation_backfill',None)
-        if missing and backfill is not None:backfill.requested.emit(missing)
         if getattr(self.storage.import_context,'job_id',None):return
         if not self.storage.import_listeners:return
         record=self.storage.index.resource(saved)
@@ -238,6 +231,35 @@ class ResourceImporter:
             for listener in tuple(self.storage.import_listeners):
                 try:listener(record['id'])
                 except Exception as exc:print('[OCR] Import remains successful:',exc)
+
+    def _store_animation(self, saved, resource_id, animated):
+        import sqlite3
+        from services.animation_attributes import store_import_animation
+        changed = getattr(self.storage.import_context, 'animation_updates', None)
+        try:
+            missing = store_import_animation(self.storage, saved, animated, expected_id=resource_id, changed=changed)
+        except (OSError, ValueError, sqlite3.Error):
+            missing = resource_id
+        backfill = getattr(self.storage, 'animation_backfill', None)
+        if missing and backfill is not None:
+            backfill.requested.emit(missing)
+        if changed is not None and len(changed) >= 32:
+            self.publish_animation_updates()
+
+    def finish_held_animations(self):
+        held = getattr(self.storage.import_context, 'held_animations', None)
+        if held:
+            for args in held:
+                self._store_animation(*args)
+            held.clear()
+
+    def publish_animation_updates(self):
+        changed = getattr(self.storage.import_context, 'animation_updates', None)
+        if changed:
+            backfill = getattr(self.storage, 'animation_backfill', None)
+            if backfill is not None:
+                backfill.changed.emit(changed.copy())
+            changed.clear()
 
     def _validate_target(self, target):
         cancelled=getattr(self.storage.import_context,'cancelled',None)
