@@ -213,13 +213,15 @@ class QQImportWorker(QThread):
                     try:
                         self.storage.index.add_membership(resource_id, target)
                     except Exception:
+                        # This item committed only to root, even when binding
+                        # failed for a reason other than a deleted destination.
+                        if self.publish:
+                            self.publish([dest_path], {ROOT})
                         if self.storage.index.node(target) is not None:
                             raise
                         target_lost = True
                         fail_count += 1
                         self.errors.append(t('目标分类已改变，无法安全继续'))
-                        if self.publish:
-                            self.publish([dest_path], {ROOT})
                         break
                     if self.publish:
                         self.publish([dest_path], {ROOT, target})

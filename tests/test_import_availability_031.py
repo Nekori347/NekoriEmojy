@@ -89,7 +89,7 @@ def test_folder_deltas_do_not_consume_first_resource(queue_lab):
     assert not q._refresh_timer.isActive()
 
 
-@pytest.mark.parametrize('change',['renamed','replaced','cancel-after-root'])
+@pytest.mark.parametrize('change',['renamed','replaced','cancel-after-root','binding-error'])
 def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue_lab,tmp_path,monkeypatch,change):
     _,st,queue,wait=queue_lab
     from fluent_ui.views.qq_scan_view import QQScanInterface
@@ -109,6 +109,12 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
             assert release.wait(12)
         return result
     monkeypatch.setattr(st,'save_file',pause)
+    if change=='binding-error':
+        add=st.index.add_membership
+        def fail_second(rid,node):
+            if len(st.index.content(node))==1: raise OSError('binding unavailable')
+            return add(rid,node)
+        monkeypatch.setattr(st.index,'add_membership',fail_second)
     job=QQScanInterface.import_files_with_progress(fake, files)
     try:
         wait(gate.is_set)
@@ -121,7 +127,7 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
         elif change=='replaced':
             st.delete_node(original)
             replacement=st.index.create_node('QQ_123_album')
-        else: queue.cancel(job)
+        elif change=='cancel-after-root': queue.cancel(job)
     finally:release.set()
     wait(lambda:queue.worker is None)
     req=queue.requests[job]
@@ -136,6 +142,9 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
         assert not st.index.content(replacement)
         assert len(st.index.resources())==2
         assert all(replacement not in n for _,n in deltas)
+    elif change=='binding-error':
+        assert req.failed==2 and req.saved==3 and len(st.index.content(original))==1
+        assert all(n=={ROOT} for p,n in deltas if set(req.paths[1:]) & p)
     else:
         assert req.state=='cancelled' and req.saved==2
         assert len(st.index.content(original))==1
@@ -172,3 +181,26 @@ def test_new_card_accepts_click_before_another_file_or_cover_finishes(management
     finally:
         release.set()
         assert wait_until(lambda:view.imports.worker is None,10)
+
+
+
+def test_finished_cover_uses_actual_member_and_failed_install_keeps_library_clean(queue_lab,tmp_path):
+    _,st,_,_=queue_lab
+    from services.import_covers import ImportCovers
+    first,second=st.create_node('First'),st.create_node('Second')
+    a,b=sources(tmp_path,2)
+    a,_=st.save_file(a,target=ImportTarget(first))
+    b,_=st.save_file(b,target=ImportTarget(second))
+    st.config.config['auto_category_icons']=True
+    covers=ImportCovers(st)
+    covers.offer(first,st.index.resource(a)['id'],a)
+    covers.offer(second,st.index.resource(b)['id'],b)
+    with st.index.connect(search=False) as db:
+        db.execute(f"""CREATE TRIGGER reject_icon BEFORE UPDATE OF icon ON nodes
+                      WHEN OLD.id='{second}' BEGIN SELECT RAISE(ABORT,'fixture'); END""")
+    changed=[]
+    covers.finish(lambda:False,changed.append)
+    assert changed==[first] and not st.index.node(second)['icon']
+    accepted=Path(st.node_icon_path(first))
+    assert accepted.is_file() and accepted.read_bytes()==Path(a).read_bytes()
+    assert list(accepted.parent.iterdir())==[accepted]

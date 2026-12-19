@@ -37,7 +37,10 @@ class ImportCovers:
             version = file_version(path)
             if self.library_id is None:
                 with self.index.connect(search=False) as db:
-                    self.library_id = db.execute("SELECT value FROM library_meta WHERE key='library_id'").fetchone()[0]
+                    identity = db.execute("SELECT value FROM library_meta WHERE key='library_id'").fetchone()
+                    if identity is None:
+                        return
+                    self.library_id = identity[0]
             with self.storage.lock:
                 intent = self.storage._cover_intents.setdefault(node, CoverIntent())
             self.pending[node] = (resource, path, version, intent)
