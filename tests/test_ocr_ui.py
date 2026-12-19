@@ -6,6 +6,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPlainTextEdit,QApplication
 from test_phase2_interaction import surface,settle
+from test_ocr_queue import wait
 from test_l1_l3_interaction import settings
 from services.i18n import i18n_engine
 from fluent_ui.components import dialogs
@@ -31,16 +32,18 @@ def test_manual_dialog_and_both_search_scopes_use_ocr(surface,monkeypatch):
     assert not g.ocr.available
     quick=QuickPanel(s.storage,s.clipboard,s.config)
     quick.search_box.setText('放弃');quick._perform_search(force=True)
+    wait(s.app,lambda:quick._cached_results is not None)
     assert path in quick._cached_results
     s.storage.index.edit_ocr_text(rid,'別の文字')
     quick._perform_search()
+    wait(s.app,lambda:quick._search_future is None)
     assert path not in quick._cached_results
     quick.shutdown();quick.close();quick.deleteLater()
 
 
 def test_manual_rerecognition_requires_explicit_overwrite(surface,monkeypatch):
     s=surface;g=s.g;path=s.paths[0];rid=s.storage.index.resource(path)['id']
-    g.ocr.edit(rid,'manual')
+    g.ocr.edit(rid,'manual').result(timeout=3)
     monkeypatch.setattr(type(g.ocr),'available',property(lambda _:True))
     enqueue=Mock();monkeypatch.setattr(g.ocr,'enqueue',enqueue)
     monkeypatch.setattr(dialogs,'confirm',lambda *args,**kwargs:False)

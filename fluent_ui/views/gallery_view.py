@@ -1002,6 +1002,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._ocr_refresh_timer.setSingleShot(True);self._ocr_refresh_timer.setInterval(600)
         self._ocr_refresh_timer.timeout.connect(self._refresh_ocr_results)
         self.ocr.text_changed.connect(self._ocr_text_changed)
+        self.ocr.control_failed.connect(self.show_error)
         from fluent_ui.components.import_queue import import_queue
         self.imports=import_queue(self.storage)
         self._task_refresh_timer=QTimer(self);self._task_refresh_timer.setSingleShot(True);self._task_refresh_timer.setInterval(80)
@@ -3454,14 +3455,21 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         dialog.deleteLater()
         if not confirmed or not pending():return False
         try:
-            service.abandon(key)
+            receipt=service.abandon(key)
+            if kind=='ocr' and receipt is not None:
+                from fluent_ui.components.ocr_controls import on_ocr_commit
+                on_ocr_commit(receipt,self,lambda err: self._forget_abandoned_notice(key) if err is None else None)
+                return True
         except (RuntimeError,OSError,sqlite3.Error,ValueError) as exc:
             self.show_error(t(str(exc)))
             return False
+        self._forget_abandoned_notice(key)
+        return True
+
+    def _forget_abandoned_notice(self,key):
         self._dismissed_recovery_notices.discard(key)
         self._sync_background_tasks()
         if key in self.feedback_host.named_tasks:self.feedback_host.remove_task(key)
-        return True
 
     def _recovery_options(self,key,kind):
         from fluent_ui.components.dialogs import NekoriDialog
@@ -3469,11 +3477,21 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         service=self.imports if kind=='import' else self.ocr
         dialog=NekoriDialog(self.window(),t('未完成任务'))
         label=QLabel(t('继续仅处理未完成部分；放弃不会删除已完成成果。'),dialog)
-        reason=self.imports.recovery_block_reason(key) if kind=='import' else '' if self.ocr._items(key) else '此任务没有可靠的恢复清单'
+        reason=self.imports.recovery_block_reason(key) if kind=='import' else '' if self.ocr.has_checkpoints(key) else '此任务没有可靠的恢复清单'
         if reason:label.setText(t(reason)+'\n'+label.text())
         label.setWordWrap(True);dialog.add_widget(label)
         def resume():
-            try:service.resume(key)
+            try:
+                receipt=service.resume(key)
+                if kind=='ocr' and receipt is not None:
+                    from fluent_ui.components.ocr_controls import on_ocr_commit
+                    dialog.setEnabled(False)
+                    def committed(error):
+                        dialog.setEnabled(True)
+                        if error is None:dialog.accept()
+                        else:label.setText(str(error))
+                    on_ocr_commit(receipt,dialog,committed)
+                    return
             except RuntimeError as exc:
                 label.setText(t(str(exc)));return
             if kind=='import' and key in self._dismissed_recovery_notices:

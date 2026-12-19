@@ -97,7 +97,8 @@ def test_ocr_kill_resume_preserves_committed_and_manual_results(setup,boundary):
         def recognize(self,path,*_):calls.append(path);return dict(text='resumed',raw_text='resumed')
         def close(self):pass
     service=OcrService(storage,process=Process())
-    assert service.jobs['ocr-test']['state']=='interrupted' and not service.busy
+    wait(app,lambda:not service.busy)
+    assert service.jobs['ocr-test']['state']=='interrupted'
     first=storage.index.resources()[0]['id']
     if boundary=='ocr-before':storage.index.edit_ocr_text(first,'user correction')
     service.resume('ocr-test');wait(app,lambda:not service.busy)
@@ -209,7 +210,7 @@ def test_ocr_source_unavailable_waits_then_resumes(setup):
     for name in ['python.exe','worker.py','python312._pth']:(folder/name).write_text('test')
     path=Path(storage.index.absolute_path(storage.index.resource_by_id(rid)))
     hidden=path.with_suffix('.unavailable');path.rename(hidden)
-    service.enqueue([rid],job_id='source-test');wait(app,lambda:service.jobs['source-test']['state']=='waiting_source')
+    service.enqueue([rid],job_id='source-test');wait(app,lambda:service.jobs.get('source-test',{}).get('state')=='waiting_source')
     wait(app,lambda:not service.busy)
     assert service._items('source-test') and service.jobs['source-test']['failed']==0
     hidden.rename(path);service.resume('source-test');wait(app,lambda:not service.busy)

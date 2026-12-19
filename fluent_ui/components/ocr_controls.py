@@ -11,12 +11,23 @@ STATES={'unrecognized':'尚未识别','ready':'已识别','empty':'未发现文�
 TASKS={'running':'正在识别','completed':'识别处理结束','cancelled':'已停止识别','interrupted':'上次识别已中断','idle':'暂无识别任务','waiting_source':'识别来源不可用，任务待恢复'}
 
 
+def on_ocr_commit(receipt, owner, callback):
+    """Dispatch completion on the live Qt owner, not on the database worker."""
+    def delivered(done):
+        def apply():
+            callback(done.exception())
+        try:QTimer.singleShot(0,owner,apply)
+        except RuntimeError:pass  # owner was retired before the receipt
+    receipt.add_done_callback(delivered)
+
+
 def request_recognition(parent,storage,paths,force=False):
     service=ocr_service(storage)
     if not service.available:
         offer_install(parent);return
-    ids=[r['id'] for path in paths if (r:=storage.index.resource(path))]
-    manual=[rid for rid in ids if storage.index.ocr_info(rid).get('manual')]
+    rows=storage.index.resource_records(paths)
+    ids=[r['id'] for r in rows]
+    manual=force and any(storage.index._ocr_state(row).get('manual') for row in rows)
     overwrite=False
     if manual and force:
         if not dialogs.confirm(parent,t('重新识别文字'),
@@ -66,7 +77,11 @@ def edit_text(parent,storage,path):
     dialog.add_widget(editor)
     dialog.add_button('取消',on_click=dialog.reject)
     def save():
-        service.edit(record['id'],editor.toPlainText());dialog.accept()
+        dialog.setEnabled(False)
+        def committed(error):
+            dialog.setEnabled(True)
+            if error is None:dialog.accept()
+        on_ocr_commit(service.edit(record['id'],editor.toPlainText()),dialog,committed)
     dialog.add_button('保存',role='primary',on_click=save)
     dialog.exec()
 
@@ -172,7 +187,10 @@ class OcrSettings(QObject):
 
     def uninstall(self):
         if dialogs.confirm(self.center,t('卸载 OCR'),t('停止识别并移除 OCR 组件？已识别文字和人工修改会保留。'),ok_text='卸载'):
-            try:self.service.uninstall();self.center.sync_external_preference('ocr_auto',False)
+            def removed(error):
+                if error is None:
+                    self.center.sync_external_preference('ocr_auto',False)
+            try:on_ocr_commit(self.service.uninstall(),self.center,removed)
             except Exception as exc:dialogs.message(self.center,t('卸载失败'),str(exc))
 
     def installed(self,ok,error):

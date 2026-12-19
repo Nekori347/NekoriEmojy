@@ -313,7 +313,7 @@ class ImportQueue(QObject):
         completed = not worker.cancel_event.is_set() and (not failed or saved or duplicates)
         if completed and worker.result_paths and self.storage.config.get('ocr_auto', False) and self.ocr.available:
             ids = self.storage.index.resource_ids(dict.fromkeys(worker.result_paths))
-            job = self.ocr.enqueue([rid for rid in ids if rid], automatic=True, job_id=worker.job_id, origin='import')
+            job = self.ocr.enqueue([rid for rid in ids if rid], automatic=True, job_id=worker.job_id, origin='import',wait_for_commit=True)
         from services.task_recovery import ImportCheckpoint
         ImportCheckpoint(self.storage, worker.job_id).forget()
         return job

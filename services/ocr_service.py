@@ -1,9 +1,9 @@
 """A single, cancelable library OCR queue. Existing storage remains authoritative."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import json
-from pathlib import Path
 import threading
-import time
 import uuid
 from PySide6.QtCore import QObject,Signal
 from services.ocr_component import OcrComponent,OcrProcess
@@ -14,7 +14,9 @@ class OcrService(QObject):
     changed=Signal()
     text_changed=Signal(str)
     imported=Signal(str)
+    control_failed=Signal(str)
     component_finished=Signal(bool,str)
+    component_removed=Signal()
 
     def __init__(self,storage,parent=None,process=None,*,start=True):
         super().__init__(parent)
@@ -22,6 +24,12 @@ class OcrService(QObject):
         self.config=storage.config
         self.component=OcrComponent(self.config.base_dir)
         self.process=process or OcrProcess(self.component)
+        # Commands must not take the inference condition (or a SQLite writer)
+        # on the Qt thread. A *library-owned*, lazy FIFO like SendTargetService's
+        # recent writer also allows edits/cancellation during blocked inference.
+        self._controls=ThreadPoolExecutor(max_workers=1,thread_name_prefix="NekoriOCRControl")
+        self._admission=threading.RLock();self._control_count=0
+        self._sealed=False;self._library_request=None
         self._condition=threading.Condition()
         self._queue=deque();self._pending=set()
         self._thread=None;self._closing=False;self._generation=0;self._busy=False
@@ -35,6 +43,7 @@ class OcrService(QObject):
         self._import_callback = None
         self.imported.connect(self._auto_enqueue)
         self.component_finished.connect(self._on_component_finished)
+        self.component_removed.connect(self._on_removed)
         if start:
             self.start()
 
@@ -42,19 +51,28 @@ class OcrService(QObject):
         """Recover saved jobs after the owning Library becomes active."""
         if self._import_callback is not None or self._closing:
             return
+        recover=False
         for job in self.jobs.values():
             if job.get('state') == 'running':
-                job['state'] = 'interrupted'
+                job['state'] = 'interrupted';recover=True
         if self.summary.get('id'):
             self.summary = self.jobs[self.summary['id']]
-        self._save_summary()
-        with self.storage.index.connect(search=False) as db:
-            db.executemany("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",
-                           [(job['id'],) for job in self.jobs.values()
-                            if job['state'] in {'completed','cancelled'}])
+        if recover or any(j['state'] in {'completed','cancelled'} for j in self.jobs.values()):
+            self._dispatch(self._recover,recover)
         self._import_callback = self.imported.emit
         self.storage.import_listeners.append(self._import_callback)
         self.changed.emit()
+
+    def _recover(self,state_changed):
+        with self.storage.index.connect(search=False) as db:
+            if state_changed:self._write_summary(db)
+            # The normal completion transaction already removed its units.
+            # Only legacy/stale terminal receipts need a write on reopening.
+            terminal=[(job['id'],) for job in self.jobs.values()
+                      if job['state'] in {'completed','cancelled'} and db.execute(
+                          "SELECT 1 FROM task_checkpoints WHERE task_id=? AND kind='ocr' LIMIT 1",
+                          (job['id'],)).fetchone()]
+            if terminal:db.executemany("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",terminal)
 
     @property
     def available(self):return self.component.installed and not self.installing
@@ -63,18 +81,46 @@ class OcrService(QObject):
     def installing(self):return self._install_busy
 
     @property
-    def busy(self):return self._busy or bool(self._queue)
+    def busy(self):return bool(self._control_count or self._busy or self._queue)
+
+    def _dispatch(self, action, *args, **kwargs):
+        with self._admission:
+            if self._sealed or getattr(self.storage, '_library_switching', False):
+                raise RuntimeError('图库已停止接收文字识别任务')
+            self._control_count+=1
+            def execute():
+                try:
+                    return action(*args, **kwargs)
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("OCR control command failed")
+                    self.control_failed.emit(str(exc))
+                    raise
+                finally:
+                    with self._admission:self._control_count-=1
+                    self.changed.emit()
+            return self._controls.submit(execute)
 
     def _save_summary(self):
-        jobs = list(self.jobs.values())
+        with self.storage.index.connect(search=False) as db:
+            self._write_summary(db)
+
+    def _write_summary(self,db,job=None,updates=None):
+        jobs = dict(self.jobs)
+        if updates:jobs.update(updates)
+        if job is not None:jobs[job['id']]=job
+        jobs=list(jobs.values())
         recent = {job['id'] for job in jobs[-20:]}
         retained = [job for job in jobs if job['id'] in recent or job['state'] in
                     {'running', 'interrupted', 'waiting_source'}]
-        with self.storage.index.connect(search=False) as db:
-            db.executemany("INSERT INTO library_meta(key,value) VALUES (?,?) "
+        db.executemany("INSERT INTO library_meta(key,value) VALUES (?,?) "
                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                           [('ocr_task_summary', json.dumps(self.summary, ensure_ascii=False)),
+                           [('ocr_task_summary', json.dumps(job if job is not None else (updates or {}).get(self.summary.get('id'),self.summary), ensure_ascii=False)),
                             ('ocr_task_jobs', json.dumps(retained, ensure_ascii=False))])
+
+    def has_checkpoints(self,job_id):
+        with self.storage.index.connect(search=False) as db:
+            return db.execute("SELECT 1 FROM task_checkpoints WHERE task_id=? AND kind='ocr' LIMIT 1",
+                              (job_id,)).fetchone() is not None
 
     def _items(self,job_id,rid=None):
         with self.storage.index.connect(search=False) as db:
@@ -83,7 +129,7 @@ class OcrService(QObject):
                 (' AND unit_id=?' if rid is not None else '')+' ORDER BY rowid',
                 (job_id,rid) if rid is not None else (job_id,))}
 
-    def _record_items(self,job_id,ids,force,overwrite,automatic,marker=None):
+    def _record_items(self,job_id,ids,force,overwrite,automatic,marker=None,job=None):
         # One batch read/transaction, no source stats or decoding on the GUI.
         records={r['id']:r for r in self.storage.index.resource_records([r for r in ids if not r.startswith('__')])}
         rows=[]
@@ -95,80 +141,103 @@ class OcrService(QObject):
         with self.storage.index.connect(search=False) as db:
             db.executemany('INSERT OR IGNORE INTO task_checkpoints VALUES (?,?,?,?)',rows)
             if marker:db.execute('DELETE FROM task_checkpoints WHERE task_id=? AND unit_id=?',(job_id,marker))
-            jobs=list(self.jobs.values());recent={j['id'] for j in jobs[-20:]}
-            payload=json.dumps([j for j in jobs if j['state'] in {'running','interrupted','waiting_source'} or j['id'] in recent],ensure_ascii=False)
-            db.execute("INSERT INTO library_meta VALUES ('ocr_task_jobs',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(payload,))
+            self._write_summary(db,job)
 
     def abandon(self,job_id):
         if self.jobs[job_id]['state'] not in {'interrupted','waiting_source'}:return
-        self.cancel(job_id=job_id)
-        with self.storage.index.connect(search=False) as db:
-            db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(job_id,))
+        return self.cancel(job_id=job_id)
 
     def resume(self,job_id):
         if self.jobs[job_id]['state'] not in {'interrupted','waiting_source'}:return
         if not self.available:raise RuntimeError('请先安装 OCR 组件')
-        items=self._items(job_id);job=self.jobs[job_id]
-        if not items:raise RuntimeError('此任务没有可靠的恢复清单')
-        self.summary=job
+        return self._dispatch(self._resume,job_id)
+
+    def _resume(self,job_id):
+        if self.jobs[job_id]['state'] not in {'interrupted','waiting_source'}:return
+        items=self._items(job_id)
+        if not items:raise RuntimeError('旧任务没有可靠的恢复清单')
         with self._condition:
-            self.session_jobs.add(job_id)
-            job['state']='running';job['generation']+=1;job['error']=''
-            job['total']=len(items)
+            job=dict(self.jobs[job_id],state='running',error='')
+            job['generation']+=1;job['total']=len(items)
             for name in ('done','failed','skipped'):job[name]=sum(v.get('outcome')==name for v in items.values())
-            for rid,item in items.items():
-                if item['state']=='done':continue
+            remaining=[(rid,item) for rid,item in items.items() if item['state']!='done']
+            if not remaining:job['state']='completed'
+            with self.storage.index.connect(search=False) as db:
+                self._write_summary(db,job)
+                if not remaining:
+                    db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(job_id,))
+            self.jobs[job_id]=self.summary=job
+            self.session_jobs.add(job_id)
+            for rid,item in remaining:
                 self._queue.append((rid,item['force'],False,item['automatic'],job['generation'],job_id))
                 self._pending.add((job_id,rid))
-            if not any(v['state']!='done' for v in items.values()):job['state']='completed'
-            self._save_summary();self._ensure_thread();self._condition.notify_all()
-            if job['state']=='completed':
-                with self.storage.index.connect(search=False) as db:
-                    db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(job_id,))
+            self._ensure_thread();self._condition.notify_all()
         self.changed.emit()
 
     def _auto_enqueue(self,rid):
         if not self._closing and self.config.get('ocr_auto',False) and self.available:
             self.enqueue([rid],automatic=True)
 
-    def enqueue(self,resource_ids,*,force=False,overwrite=False,automatic=False,job_id=None,origin='manual'):
-        if self._closing:return
+    def enqueue(self,resource_ids,*,force=False,overwrite=False,automatic=False,job_id=None,origin='manual',
+                wait_for_commit=False):
+        if wait_for_commit and threading.current_thread() is threading.main_thread():
+            raise RuntimeError('OCR checkpoint waits belong to the import worker')
         if not self.available:raise RuntimeError('请先安装 OCR 组件')
+        ids=tuple(dict.fromkeys(resource_ids))
+        job_id=job_id or uuid.uuid4().hex
+        receipt=self._dispatch(self._enqueue,job_id,ids,force,overwrite,automatic,origin)
+        # The importer may forget its source checkpoint only after durable handoff.
+        if wait_for_commit:receipt.result()
+        return job_id
+
+    def _enqueue(self,job_id,ids,force,overwrite,automatic,origin):
         with self._condition:
-            job_id=job_id or uuid.uuid4().hex
-            self.session_jobs.add(job_id)
-            job=self.jobs.get(job_id)
-            if job is None or job['state']!='running':
+            before=self.jobs.get(job_id)
+            if before and before['state']=='running':
+                job=dict(before)
+            else:
                 job=dict(id=job_id,origin='automatic' if automatic and origin=='manual' else origin,
-                         force=force,state='running',done=0,total=0,failed=0,skipped=0,error='',generation=(job or {}).get('generation',-1)+1)
-                self.jobs[job_id]=job
-            self.summary=job
-            resource_ids=list(dict.fromkeys(resource_ids))
-            self._record_items(job_id,resource_ids,force,overwrite,automatic)
-            for rid in resource_ids:
-                pair=(job_id,rid)
-                if pair in self._pending or pair==self._active_item:continue
-                self._pending.add(pair)
-                self._queue.append((rid,force,overwrite,automatic,job['generation'],job_id))
-                job['total']+=1
+                         force=force,state='running',done=0,total=0,failed=0,skipped=0,error='',generation=(before or {}).get('generation',-1)+1)
+            new=[rid for rid in ids if (job_id,rid) not in self._pending and (job_id,rid)!=self._active_item]
+            job['total']+=len(new)
             if not job['total']:job['state']='completed'
-            self._save_summary()
+            self._record_items(job_id,new,force,overwrite,automatic,job=job)
+            # Current inference may hold 'before'; preserve its dictionary identity.
+            if before and before['state']=='running':
+                before.update(job);job=before
+            self.jobs[job_id]=self.summary=job
+            self.session_jobs.add(job_id)
+            for rid in new:
+                self._pending.add((job_id,rid))
+                self._queue.append((rid,force,overwrite,automatic,job['generation'],job_id))
             self._ensure_thread()
             self._condition.notify_all()
-        self.changed.emit()
         return job_id
 
     def supplement(self,failed_only=False,*,force=False,job_id=None):
         """Resolve the library on the worker, not thousands of stats on the GUI."""
-        existing=next((job['id'] for job in self.jobs.values() if job.get('origin')=='library' and job['state']=='running'),None)
-        if existing:return existing
-        previous=self.jobs.get(job_id,{})
-        remaining=previous.get('resume_ids') if force and previous.get('state') in {'cancelled','interrupted'} else None
-        return self.enqueue(remaining if remaining is not None else ['__failed__' if failed_only else '__scan__'],
-                            force=force,origin='library',job_id=job_id)
+        with self._admission:
+            existing=self._library_request or self._running_library()
+            if existing:return existing
+            if self._sealed:return
+            if not self.available:raise RuntimeError('请先安装 OCR 组件')
+            job_id=job_id or uuid.uuid4().hex
+            previous=self.jobs.get(job_id,{})
+            remaining=previous.get('resume_ids') if force and previous.get('state') in {'cancelled','interrupted'} else None
+            ids=remaining if remaining is not None else ['__failed__' if failed_only else '__scan__']
+            def submit():
+                try:return self._enqueue(job_id,ids,force,False,False,'library')
+                finally:
+                    with self._admission:self._library_request=None
+            self._dispatch(submit)
+            self._library_request=job_id
+        return job_id
+
+    def _running_library(self):
+        return next((j['id'] for j in tuple(self.jobs.values()) if j.get('origin')=='library' and j['state']=='running'),None)
 
     @property
-    def library_busy(self):return any(j.get('origin')=='library' and j['state']=='running' for j in self.jobs.values())
+    def library_busy(self):return bool(self._library_request or self._running_library())
 
     def _ensure_thread(self):
         if self._thread is None or not self._thread.is_alive():
@@ -178,6 +247,7 @@ class OcrService(QObject):
     def _run(self):
         while not self._closing:
             with self._condition:
+                if self._closing:break
                 if not self._queue:
                     self._busy=False
                     self._current_job=None;self._active_item=None
@@ -205,7 +275,7 @@ class OcrService(QObject):
                     if self._active_item==(job_id,rid):self._active_item=None
                     self._save_summary()
                 self.changed.emit();continue
-            outcome='skipped';error='';state=None;stamp=None
+            outcome='skipped';error='';state=None;stamp=None;checkpoint_committed=False
             try:
                 if generation!=job['generation']:continue
                 if automatic and not self.config.get('ocr_auto',False):continue
@@ -227,71 +297,94 @@ class OcrService(QObject):
                     self.process.close();continue
                 current=self.storage.index.resource_by_id(rid)
                 if not current or source_stamp(self.storage.index,current)!=stamp:continue
-                if self.storage.index.commit_ocr(rid,result,revision=state['revision'],source=stamp,
-                                               version=OCR_VERSION,overwrite=overwrite,checkpoint=(job_id,rid)):
-                    outcome='done';self.text_changed.emit(rid)
+                with self._condition:
+                    if generation==job['generation'] and self.storage.index.commit_ocr(
+                            rid,result,revision=state['revision'],source=stamp,version=OCR_VERSION,
+                            overwrite=overwrite,checkpoint=(job_id,rid)):
+                        outcome='done';checkpoint_committed=True;self.text_changed.emit(rid)
             except FileNotFoundError:
-                self.cancel('waiting_source',job_id=job_id)
-                job['error']='来源不可用，请连接原设备后继续'
-                self._save_summary()
+                self._cancel('waiting_source',job_id=job_id,expected_generation=generation,error='来源不可用，请重连原设备后继续')
             except Exception as exc:
                 if generation!=job['generation'] or self._closing:
                     self.process.close();continue
                 outcome='failed';error=str(exc)
-                if state is not None:
-                    self.storage.index.commit_ocr(rid,{},revision=state['revision'],source=stamp,
-                        version=OCR_VERSION,overwrite=overwrite,error=error,checkpoint=(job_id,rid))
+                with self._condition:
+                    if generation==job['generation'] and state is not None:
+                        checkpoint_committed=self.storage.index.commit_ocr(rid,{},revision=state['revision'],source=stamp,
+                            version=OCR_VERSION,overwrite=overwrite,error=error,checkpoint=(job_id,rid))
                 self.process.close()
             finally:
                 with self._condition:
                     if self._active_item==(job_id,rid):self._active_item=None
                     if generation==job['generation']:
+                        updated=dict(job)
+                        updated[outcome]=updated.get(outcome,0)+1
+                        if error:updated['error']=error
+                        if sum(updated[k] for k in ('done','failed','skipped'))>=updated['total']:
+                            updated['state']='completed'
+                        # commit_ocr already records a successful result and its
+                        # unit receipt together. Settle skip/summary/retirement
+                        # in ONE transaction rather than rewriting it 2-3 times.
                         with self.storage.index.connect(search=False) as db:
-                            from services.task_recovery import write_checkpoint
-                            write_checkpoint(db,(job_id,rid),state='done',outcome=outcome)
-                        job[outcome]=job.get(outcome,0)+1
-                        if error:job['error']=error
-                        if sum(job[k] for k in ('done','failed','skipped'))>=job['total']:job['state']='completed'
-                        self._save_summary()
-                        if job['state']=='completed':
-                            with self.storage.index.connect(search=False) as db:
+                            if not checkpoint_committed:
+                                from services.task_recovery import write_checkpoint
+                                write_checkpoint(db,(job_id,rid),state='done',outcome=outcome)
+                            self._write_summary(db,updates={job_id:updated})
+                            if updated['state']=='completed':
                                 db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(job_id,))
+                        job.update(updated)
                 self.changed.emit()
         self.process.close()
+        self._busy=False;self._current_job=None;self._active_item=None
 
     def edit(self,rid,text):
+        return self._dispatch(self._edit,rid,text)
+
+    def _edit(self,rid,text):
         self.storage.index.edit_ocr_text(rid,text)
         self.text_changed.emit(rid);self.changed.emit()
 
     def cancel(self,state='cancelled',*,job_id=None):
+        return self._dispatch(self._cancel,state,job_id=job_id)
+
+    def _cancel(self,state='cancelled',*,job_id=None,error=None,expected_generation=None):
         with self._condition:
-            selected={job_id} if job_id else {key for key,j in self.jobs.items() if j['state']=='running'}
+            selected=({job_id} & self.jobs.keys() if job_id else
+                      {key for key,j in self.jobs.items() if j['state']=='running'})
+            if not selected:return
+            if expected_generation is not None and self.jobs[job_id]['generation']!=expected_generation:return
+            updates={}
             for key in selected:
-                if key in self.jobs:
-                    job=self.jobs[key]
-                    if job.get('force') and job.get('origin')=='library' and job['state']=='running':
-                        remaining=[row[0] for row in self._queue if row[-1]==key]
-                        if self._active_item and self._active_item[0]==key:remaining.insert(0,self._active_item[1])
-                        job['resume_ids']=list(dict.fromkeys(remaining))
-                    self.jobs[key]['generation']+=1;self.jobs[key]['state']=state
-                    if state=='cancelled':
-                        with self.storage.index.connect(search=False) as db:
-                            db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(key,))
+                job=dict(self.jobs[key])
+                if job.get('force') and job.get('origin')=='library' and job['state']=='running':
+                    remaining=[row[0] for row in self._queue if row[-1]==key]
+                    if self._active_item and self._active_item[0]==key:remaining.insert(0,self._active_item[1])
+                    job['resume_ids']=list(dict.fromkeys(remaining))
+                job['generation']+=1;job['state']=state
+                if error:job['error']=error
+                updates[key]=job
+            with self.storage.index.connect(search=False) as db:
+                if state=='cancelled':
+                    db.executemany("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",
+                                   [(key,) for key in selected])
+                self._write_summary(db,updates=updates)
+            for key,job in updates.items():self.jobs[key].update(job)
             self._queue=deque(row for row in self._queue if row[-1] not in selected)
             self._pending={pair for pair in self._pending if pair[0] not in selected}
-            self._save_summary();self._condition.notify_all()
-        if self._active_item and self._active_item[0] in selected and self._busy:
-            getattr(self.process,'interrupt',self.process.close)()
+            if self._active_item and self._active_item[0] in selected and self._busy:
+                getattr(self.process,'interrupt',self.process.close)()
+            self._condition.notify_all()
         self.changed.emit()
 
     def install(self,source=None):
         if self.installing:return
-        self.cancel()
+        cancelled=self.cancel()
         self._install_cancel.clear();self.install_error='';self.install_state='installing';self._install_busy=True
         def progress(state,done,total):
             self.install_state=state;self.download=(done,total);self.changed.emit()
         def run():
             try:
+                cancelled.result()
                 self.component.install(source,progress,self._install_cancel)
                 self.install_state='installed';self._install_busy=False;self.component_finished.emit(True,'')
             except InterruptedError:
@@ -308,23 +401,47 @@ class OcrService(QObject):
         self.changed.emit()
 
     def uninstall(self):
-        self.cancel()
-        self.process.close()
-        self.component.uninstall()
+        def remove():
+            self._cancel()
+            self.process.close()
+            self.component.uninstall()
+            self.component_removed.emit()
+        return self._dispatch(remove)
+
+    def _on_removed(self):
         self.config.set('ocr_auto',False)
         self.install_state='';self.changed.emit()
 
     def close(self):
         if self._closing:
             return
-        self._closing=True;self._install_cancel.set()
-        if self._import_callback is None:
-            return
-        if self._import_callback in self.storage.import_listeners:
-            self.storage.import_listeners.remove(self._import_callback)
-        self.cancel('interrupted' if self.busy else self.summary.get('state','idle'))
-        if self._thread:self._thread.join(timeout=4)
-        if self._install_thread:self._install_thread.join(timeout=2)
+        # Seal admission before the FIFO tail: all accepted durable handoffs
+        # finish against the old library, never against the new one. Normal
+        # library switching is gated on busy; application exit also drains.
+        with self._admission:
+            self._closing=self._sealed=True
+            self._install_cancel.set()
+            if self._import_callback is not None and self._import_callback in self.storage.import_listeners:
+                self.storage.import_listeners.remove(self._import_callback)
+            def retire():
+                self._cancel('interrupted')
+                with self._condition:self._condition.notify_all()
+                if self._thread:self._thread.join()
+            tail=(self._controls.submit(retire) if self._thread or self._control_count or self._busy else None)
+        try:
+            if tail is not None and not tail.done():
+                # Teardown is a necessary durability barrier, but even a slow
+                # outstanding writer must not stop Qt painting/timers.
+                from PySide6.QtCore import QCoreApplication,QEventLoop,QThread,QTimer
+                app=QCoreApplication.instance()
+                if app and QThread.currentThread()==app.thread() and not app.closingDown():
+                    loop=QEventLoop();timer=QTimer(loop);timer.setInterval(15)
+                    timer.timeout.connect(lambda:loop.quit() if tail.done() else None)
+                    timer.start();loop.exec(QEventLoop.ExcludeUserInputEvents);timer.stop()
+            if tail is not None:tail.result()
+        finally:
+            self._controls.shutdown(wait=True)
+            if self._install_thread:self._install_thread.join(timeout=2)
 
 
 def ocr_service(storage, *, start=True):
