@@ -275,24 +275,14 @@ class ClipboardService(QObject):
                 return None
             data = self.prepare_image(path, convert)
             verify = getattr(type(availability), 'verify_prepared', None)
-            return data if not verify or verify(availability, path) else None
+            return data if not verify or verify(availability, path, data) else None
         self._queue_preparation(prepare, completed)
 
     def revalidate_prepared_async(self, path, data, completed, *, availability):
-        # A collection may change during a finite clipboard handoff. Check the
-        # captured identity again off-GUI without re-encoding an existing GIF.
+        # The clipboard handoff may have waited; verify this resource and its
+        # source/output versions off-GUI without re-encoding an existing GIF.
         self._queue_preparation(
-            lambda: data if availability.verify_prepared(path) else None, completed)
-
-    def recheck_held_payload_async(self, path, data, completed, *, availability):
-        # The caller still applies its normal catalog revision check before
-        # and after this callback. Do not repeat SQLite reads for the hold.
-        def verify():
-            if not data.still_current(path):
-                availability.request.preparation_failure = 'resource_changed'
-                return None
-            return data
-        self._queue_preparation(verify, completed)
+            lambda: data if availability.verify_prepared(path, data) else None, completed)
 
     def _queue_preparation(self, prepare, completed):
         identity = uuid.uuid4().hex

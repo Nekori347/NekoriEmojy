@@ -179,8 +179,8 @@ class _SendRequest:
     availability: object = None
     preparation_failure: str = ''
     enqueued_at: float = 0
-    prepared_catalog_revision: int | None = None
-    prepare_rechecks: int = 0
+    resource_binding: object = None
+    captured_binding: tuple | None = None
     held_for_previous: bool = False
     held_payload_checked: bool = False
     payload_identity: tuple | None = None
@@ -191,6 +191,11 @@ def _library_current(request):
             and (request.expected_library is None
                  or getattr(request.storage, 'index', None) is request.expected_library)
             and getattr(request.storage, 'availability', None) is request.availability)
+
+
+def _binding_current(request):
+    binding = request.resource_binding
+    return binding is None or binding.unchanged(request.captured_binding)
 
 
 class _SendAvailability:
@@ -227,15 +232,13 @@ class _SendAvailability:
         request.resource_id = resource_id
         return resource_id is not None
 
-    def verify_prepared(self, path):
+    def verify_prepared(self, path, data):
         request = self.request
-        if request.expected_resource_id is None:
-            return True
-        index = getattr(request.storage, 'index', None)
-        revision = getattr(index, 'search_revision', None)
-        if not self.exists(path, revalidate=True):
+        if request.expected_resource_id is not None and not self.exists(path, revalidate=True):
             return False
-        request.prepared_catalog_revision = revision if type(revision) is int else None
+        if not _binding_current(request) or not data.still_current(path):
+            request.preparation_failure = 'resource_changed'
+            return False
         return True
 
 
@@ -363,6 +366,10 @@ class SendTargetService(QObject):
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return request.identity
+        binding = getattr(type(request.expected_library), 'watch_resource_binding', None)
+        if request.expected_resource_id is not None and callable(binding):
+            request.resource_binding = binding(request.expected_library, request.expected_resource_id)
+            request.captured_binding = request.resource_binding.state
         try:
             self._bind_target(request)
         except (OSError, RuntimeError):
@@ -388,6 +395,9 @@ class SendTargetService(QObject):
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return
+        if not _binding_current(request):
+            self._finish(request, SendResult.CANCELLED, 'resource_changed')
+            return
         try:
             prepare=getattr(type(request.clipboard),'prepare_image_async',None)
             if callable(prepare):
@@ -411,8 +421,9 @@ class SendTargetService(QObject):
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return
-        if request.preparation_failure:
-            self._finish(request, SendResult.CANCELLED, request.preparation_failure)
+        if request.preparation_failure or not _binding_current(request):
+            self._finish(request, SendResult.CANCELLED,
+                         request.preparation_failure or 'resource_changed')
             return
         try:
             if request.preparation_ticket is not None:
@@ -422,26 +433,13 @@ class SendTargetService(QObject):
                     self._finish(request,SendResult.CANCELLED,'clipboard_changed');return
             if data is None and not error:
                 self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
-            index = getattr(request.storage, 'index', None)
-            revision = request.prepared_catalog_revision
-            if (not error and revision is not None
-                    and revision != getattr(index, 'search_revision', None)):
-                refresh = getattr(type(request.clipboard), 'revalidate_prepared_async', None)
-                if not callable(refresh) or request.prepare_rechecks >= 2:
-                    self._finish(request, SendResult.CANCELLED, 'resource_changed')
-                    return
-                request.prepare_rechecks += 1
-                refresh(request.clipboard, request.path, data,
-                        lambda verified, failure: self._prepared(request, verified, failure),
-                        availability=_SendAvailability(request))
-                return
             handoff = getattr(type(request.clipboard), 'handoff_successor', None)
             if not error and self._publish_hold_seconds:
                 if self._respect_publish_hold(request, data):
                     return
             elif not error and handoff:
                 decision, ticket = handoff(request.clipboard, data, request.enqueued_at,
-                                           lambda: self._prepared(request, data, error))
+                                           lambda: self._revalidate_prepared(request, data))
                 if decision == 'waiting':
                     return
                 if decision == 'unconfirmed':
@@ -455,6 +453,17 @@ class SendTargetService(QObject):
             self._copied(request)
         except (OSError,RuntimeError,ValueError,TypeError) as exception:
             self._finish(request,SendResult.COPY_FAILED,'clipboard_failed',str(exception))
+
+    def _revalidate_prepared(self, request, data):
+        if request.done or self._closed:
+            return
+        recheck = getattr(type(request.clipboard), 'revalidate_prepared_async', None)
+        if not callable(recheck):
+            self._finish(request, SendResult.CANCELLED, 'resource_changed')
+            return
+        recheck(request.clipboard, request.path, data,
+                lambda ready, error: self._prepared(request, ready, error),
+                availability=_SendAvailability(request))
 
     def _respect_publish_hold(self, request, data):
         # This experiment does not inspect or rely on any MIME read. The
@@ -500,14 +509,8 @@ class SendTargetService(QObject):
                 # No disk I/O on the GUI after the bounded wait. Verify the
                 # same source/output versions before publishing them; if they
                 # changed, do not attach an old bitmap to the current file.
-                recheck = getattr(type(request.clipboard), 'recheck_held_payload_async', None)
-                if not callable(recheck):
-                    self._finish(request, SendResult.CANCELLED, 'resource_changed')
-                    return True
                 request.held_payload_checked = True
-                recheck(request.clipboard, request.path, data,
-                        lambda ready, error: self._prepared(request, ready, error),
-                        availability=_SendAvailability(request))
+                self._revalidate_prepared(request, data)
                 return True
         return False
 
@@ -607,6 +610,8 @@ class SendTargetService(QObject):
                 return fallback('modifiers_held')
             if not _library_current(request):
                 return fallback('library_changed')
+            if not _binding_current(request):
+                return fallback('resource_changed')
             if not self._still_owned(request):
                 return fallback('clipboard_changed')
             handoff = getattr(type(request.clipboard), 'begin_delivery_handoff', None)

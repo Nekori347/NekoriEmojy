@@ -12,6 +12,7 @@ from threading import Lock
 import math
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 ROOT = "__library__"
 SCHEMA_VERSION = 3
@@ -36,9 +37,20 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
     ELSE 1 END"""
 
 
+class ResourceBinding:
+    """In-flight consumers can observe media changes without opening the database."""
+    def __init__(self):
+        self.state = (0, 0)  # attempt number, writes in progress
+
+    def unchanged(self, captured):
+        return captured[1] == 0 and self.state == captured
+
+
 class LibraryIndex:
     def __init__(self, root):
         self._revision_lock = Lock()
+        self._binding_lock = Lock()
+        self._bindings = WeakValueDictionary()
         self.catalog_revision = self.search_revision = self.recent_revision = 0
         self._search_projections = {}
         self._search_snapshot = None
@@ -158,6 +170,25 @@ class LibraryIndex:
         finally:
             db.close()
             if writing:activity.writer(False)
+
+    def watch_resource_binding(self, resource_id):
+        # Entries exist only while a sender or writer holds a strong reference.
+        with self._binding_lock:
+            return self._bindings.setdefault(resource_id, ResourceBinding())
+
+    @contextmanager
+    def changing_resource_binding(self, resource_id):
+        """Cover a delete, rebind or replacement, including storage commit/rollback."""
+        binding = self.watch_resource_binding(resource_id)
+        with self._binding_lock:
+            generation, writers = binding.state
+            binding.state = generation + 1, writers + 1
+        try:
+            yield
+        finally:
+            with self._binding_lock:
+                generation, writers = binding.state
+                binding.state = generation, writers - 1
 
     @staticmethod
     def increment_usage(db, resource_id, used_at):
@@ -682,7 +713,7 @@ class LibraryIndex:
         relative = self.relative_path(path)
         if not Path(path).is_file():
             raise FileNotFoundError(path)
-        with self.connect() as db:
+        with self.changing_resource_binding(resource_id), self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM resources WHERE id=?', (resource_id,)).fetchone()
             if row:
@@ -703,7 +734,7 @@ class LibraryIndex:
     def forget_resource(self, resource_id, *, connection=None):
         if connection is not None:
             return bool(connection.execute("DELETE FROM resources WHERE id=?", (resource_id,)).rowcount)
-        with self.connect() as db:
+        with self.changing_resource_binding(resource_id), self.connect() as db:
             return self.forget_resource(resource_id, connection=db)
 
     def _representative_metadata(self, resource):

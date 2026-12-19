@@ -810,7 +810,6 @@ class StorageService:
 
     def replace_normalized(self,existing,normalized):
         """Keep catalog identity. Stage bytes before atomic replacement and roll back on failure."""
-        import shutil
         data,ext,digest=normalized
         with self.lock:
             record=self.index.resource(existing)
@@ -821,37 +820,42 @@ class StorageService:
             if target!=old and target.exists():target=old.with_name(uuid.uuid4().hex+ext)
             stage=old.with_name('.'+uuid.uuid4().hex+'.new')
             backup=old.with_name('.'+uuid.uuid4().hex+'.old')
-            replaced=False;restored=False
-            try:
-                with stage.open('wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
-                if target==old:shutil.copy2(old,backup)
-                os.replace(stage,target);replaced=True
-                state=self.index._ocr_state(record)
-                state.update(source=None,revision=state.get('revision',0)+1)
-                if not state.get('manual'):state.update(status='unrecognized',error='')
-                metadata=json.loads(record.get('metadata_json') or '{}');metadata.pop('thumb_frame',None);metadata.pop('thumb_crop',None);metadata.pop('animation',None)
-                with self.index.connect() as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    db.execute('UPDATE resources SET relative_path=?,status=\'normal\',ocr_text=?,ocr_state_json=?,metadata_json=? WHERE id=?',
-                        (self.index.relative_path(target),record['ocr_text'] if state.get('manual') else '',json.dumps(state,ensure_ascii=False),json.dumps(metadata,ensure_ascii=False),record['id']))
-                    db.execute('DELETE FROM image_features WHERE image_path=?',(self._to_filename(str(old)),))
-                    db.execute('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
-                        (self._to_filename(str(target)),digest))
-                restored=True
-                if target!=old:old.unlink()
-                old_name=self._to_filename(str(old))
-                self._hashes_cache={k:v for k,v in self._hashes_cache.items() if v!=old_name}
-                self._hashes_cache[digest]=self._to_filename(str(target))
-                self._sync_key_index=None;self._images_dirty=True
-                return str(target)
-            except Exception:
-                if replaced and not restored:
-                    if target==old:os.replace(backup,old)
-                    else:target.unlink(missing_ok=True)
-                raise
-            finally:
-                stage.unlink(missing_ok=True)
-                if restored or not replaced:backup.unlink(missing_ok=True)
+            with self.index.changing_resource_binding(record['id']):
+                return self._publish_replacement(record, old, target, stage, backup, data, digest)
+
+    def _publish_replacement(self, record, old, target, stage, backup, data, digest):
+        import shutil
+        replaced = restored = False
+        try:
+            with stage.open('wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+            if target==old:shutil.copy2(old,backup)
+            os.replace(stage,target);replaced=True
+            state=self.index._ocr_state(record)
+            state.update(source=None,revision=state.get('revision',0)+1)
+            if not state.get('manual'):state.update(status='unrecognized',error='')
+            metadata=json.loads(record.get('metadata_json') or '{}');metadata.pop('thumb_frame',None);metadata.pop('thumb_crop',None);metadata.pop('animation',None)
+            with self.index.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('UPDATE resources SET relative_path=?,status=\'normal\',ocr_text=?,ocr_state_json=?,metadata_json=? WHERE id=?',
+                    (self.index.relative_path(target),record['ocr_text'] if state.get('manual') else '',json.dumps(state,ensure_ascii=False),json.dumps(metadata,ensure_ascii=False),record['id']))
+                db.execute('DELETE FROM image_features WHERE image_path=?',(self._to_filename(str(old)),))
+                db.execute('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
+                    (self._to_filename(str(target)),digest))
+            restored=True
+            if target!=old:old.unlink()
+            old_name=self._to_filename(str(old))
+            self._hashes_cache={k:v for k,v in self._hashes_cache.items() if v!=old_name}
+            self._hashes_cache[digest]=self._to_filename(str(target))
+            self._sync_key_index=None;self._images_dirty=True
+            return str(target)
+        except Exception:
+            if replaced and not restored:
+                if target==old:os.replace(backup,old)
+                else:target.unlink(missing_ok=True)
+            raise
+        finally:
+            stage.unlink(missing_ok=True)
+            if restored or not replaced:backup.unlink(missing_ok=True)
 
     def save_image(self, qimage, target=None):
         return self.importer.image(qimage, target or ImportTarget())
@@ -892,7 +896,7 @@ class StorageService:
 
     def _forget_resource(self, resource):
         filename = resource['filename']
-        with self._sync_index_lock:
+        with self.index.changing_resource_binding(resource['id']), self._sync_index_lock:
             replacements = []
             with self.index.connect() as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -949,19 +953,20 @@ class StorageService:
                     if expected_ids is not None and resource['id'] not in expected_ids:
                         raise ValueError('Resource identity changed after deletion confirmation')
                     absolute = self.index.absolute_path(resource)
-                    existed=resource_file_present(absolute)
-                    if existed:
-                        recycle_file(absolute, self.library_root)
-                        if resource_file_present(absolute):
-                            raise OSError('The original file is still present after recycling')
-                    try:
-                        parents=self._forget_resource(resource)
-                    except Exception:
-                        # Recycling can succeed before a catalog write fails.
-                        # Revalidate the surviving record as missing in that case.
-                        try:self.availability.exists(resource['id'], revalidate=True)
-                        except (OSError, sqlite3.Error):pass
-                        raise
+                    with self.index.changing_resource_binding(resource['id']):
+                        existed=resource_file_present(absolute)
+                        if existed:
+                            recycle_file(absolute, self.library_root)
+                            if resource_file_present(absolute):
+                                raise OSError('The original file is still present after recycling')
+                        try:
+                            parents=self._forget_resource(resource)
+                        except Exception:
+                            # Recycling can succeed before a catalog write fails.
+                            # Revalidate the surviving record as missing in that case.
+                            try:self.availability.exists(resource['id'], revalidate=True)
+                            except (OSError, sqlite3.Error):pass
+                            raise
                     removed_names.add(resource['filename'])
                     result['removed_paths'].append(absolute)
                     result['affected_parents'].update(parents)

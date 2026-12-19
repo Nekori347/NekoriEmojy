@@ -15,8 +15,6 @@ _PALETTE = {'a': '#21a6b8', 'b': '#e133df', 'c': '#1a8a37'}
 
 
 class _SmallCatalog:
-    search_revision = 0
-
     def __init__(self, paths):
         self.entries = {file: {'id': f'test-{label}'} for label, file in paths.items()}
 
@@ -231,3 +229,77 @@ def test_real_catalog_same_resource_is_still_one_publication(transaction, monkey
     assert [name for name, *_ in published] == ['a']
     assert inputs[0][1] == inputs[1][1]
     print(f'real catalog same image, no hold added: input gap={(inputs[1][0]-inputs[0][0])*1000:.1f}ms')
+
+@pytest.mark.parametrize('change', ['ocr', 'import'])
+def test_held_payload_ignores_unrelated_writes_between_worker_and_publish(transaction, monkeypatch, change):
+    t = transaction
+    paths, send, injector, published, inputs, received, _ = make_lab(t, monkeypatch, window_ms=1800, real_catalog=True)
+    index = t.storage.index
+    changes = []
+
+    def write_unrelated():
+        if change == 'ocr':
+            rid = index.resource(paths['b'])['id']
+            state = index.ocr_info(rid)
+            assert index.commit_ocr(rid, {'text': 'Text ' + str(len(changes))}, revision=state['revision'],
+                                    source='test-source', version='test-version')
+        else:
+            index.register(t.path('other-' + str(len(changes))))
+        changes.append(change)
+
+    original_hold = t.service._respect_publish_hold
+
+    def advance_hold(request, data):
+        result = original_hold(request, data)
+        if request.held_for_previous and not changes:
+            write_unrelated()
+        return result
+
+    original_queue = t.clipboard._queue_preparation
+
+    def queue(prepare, complete):
+        def after_worker(data, error):
+            if t.service._active is not None and t.service._active.held_for_previous:
+                write_unrelated()
+            complete(data, error)
+        original_queue(prepare, after_worker)
+
+    monkeypatch.setattr(t.service, '_respect_publish_hold', advance_hold)
+    monkeypatch.setattr(t.clipboard, '_queue_preparation', queue)
+    injector(10, lambda count: QTimer.singleShot(40, t.service, lambda: send('b'))
+             if count == 1 else None)
+    send('a')
+    t.until(lambda: len(t.outcomes) == 2 and not t.service.busy)
+    assert len(changes) >= 2  # writes both during the hold and just before publication
+    assert t.outcomes == [(SendResult.SENT, 'input_submitted')] * 2
+    t.until(lambda: len(received) == 2)
+    expect_outputs(received, 'ab')
+    assert [name for name, *_ in published] == ['a', 'b']
+    assert (inputs[1][0] - inputs[0][0]) * 1000 >= 1799.5
+
+
+def test_catalog_rebind_after_prepare_callback_does_not_publish_old_path(transaction, monkeypatch):
+    t = transaction
+    path = t.path('a')
+    index, identity = install_real_catalog(t, path)
+    new_path = t.path('replacement')
+    queue = t.clipboard._queue_preparation
+    calls = []
+
+    def rebind_before_delivery(prepare, complete):
+        def after_worker(data, error):
+            calls.append(data)
+            if len(calls) == 1:
+                index.rebind(identity, new_path)
+            complete(data, error)
+        queue(prepare, after_worker)
+
+    monkeypatch.setattr(t.clipboard, '_queue_preparation', rebind_before_delivery)
+    t.service.send(path, t.clipboard, t.storage,
+                   lambda result: t.outcomes.append((result, t.service.last_outcome.reason)),
+                   expected_resource_id=identity, expected_library=index)
+    t.until(lambda: bool(t.outcomes) and not t.service.busy)
+    assert calls[0] is not None and Path(path).is_file()
+    assert index.resource(new_path)['id'] == identity
+    assert t.outcomes == [(SendResult.CANCELLED, 'resource_changed')]
+    assert not t.seen and not t.kept
