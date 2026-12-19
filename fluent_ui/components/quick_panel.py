@@ -120,8 +120,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.storage.recent_changed.connect(self._recent_changed)
 
     def _recent_changed(self):
-        self._cached_query = None
-        if self.isVisible() and not self.search_box.text().strip():self._perform_search(force=True)
+        if self.isVisible() and not self.search_box.text().strip():
+            self._perform_search(force=True)
 
     def _init_ui(self):
         from fluent_ui.presentation.quick import build_quick
@@ -239,7 +239,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         keyword = self.search_box.text().strip()
         limit = self.config.get("recent_limit", 30)
         index = self.storage.index
-        query_key = (index, keyword, limit, index.search_revision)
+        query_key = (index, keyword, limit, index.search_revision if keyword else index.recent_revision)
         if not force and query_key == self._cached_query and self._cached_results is not None:
             return
         if self._search_executor is None:
@@ -269,7 +269,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         if index is not self.storage.index:
             return
         if (keyword != self.search_box.text().strip() or limit != self.config.get('recent_limit', 30)
-                or revision != index.search_revision):
+                or revision != (index.search_revision if keyword else index.recent_revision)):
             self._perform_search(force=True)
             return
         try:

@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import uuid
-import itertools
+from threading import Lock
 import math
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,8 +38,8 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
 
 class LibraryIndex:
     def __init__(self, root):
-        self._changes = itertools.count()
-        self.search_revision = 0
+        self._revision_lock = Lock()
+        self.catalog_revision = self.search_revision = self.recent_revision = 0
         self._search_projections = {}
         self._search_snapshot = None
         self.root = Path(root).expanduser().resolve()
@@ -123,7 +123,16 @@ class LibraryIndex:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
-    def connect(self, *, search=True, create=False):
+    def connect(self, *, search=True, create=False, change='catalog'):
+        """Publish only the projections affected by a committed change.
+
+        The default is conservative: new/renamed/retagged/moved/removed
+        resources affect membership, keyword results and recent row display.
+        OCR changes only searchable text; send history only recent ordering.
+        Existing search=False transactions hold auxiliary state, not projections.
+        """
+        if change not in ('catalog', 'text', 'history'):
+            raise ValueError(f'Unknown index change: {change}')
         activity = self.backup_activity
         db = sqlite3.connect(self.path.as_uri() + ('?mode=rwc' if create else '?mode=rw'), uri=True, timeout=30)
         db.row_factory = sqlite3.Row
@@ -139,7 +148,13 @@ class LibraryIndex:
             with db:
                 yield db
             if search and db.total_changes:
-                self.search_revision = next(self._changes) + 1
+                with self._revision_lock:
+                    if change == 'catalog':
+                        self.catalog_revision += 1
+                    if change != 'history':
+                        self.search_revision += 1
+                    if change != 'text':
+                        self.recent_revision += 1
         finally:
             db.close()
             if writing:activity.writer(False)
@@ -840,7 +855,7 @@ class LibraryIndex:
             return before!=ordered
 
     def set_search_fields(self, resource_id, *, tags=None, ocr_text=None):
-        with self.connect() as db:
+        with self.connect(change='text' if tags is None else 'catalog') as db:
             if tags is not None:
                 db.execute("UPDATE resources SET tags=? WHERE id=?", (tags, resource_id))
             if ocr_text is not None:
@@ -884,7 +899,7 @@ class LibraryIndex:
         return dict(text=record['ocr_text'],**self._ocr_state(record)) if record else None
 
     def edit_ocr_text(self, resource_id, text):
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:raise KeyError(resource_id)
@@ -895,7 +910,7 @@ class LibraryIndex:
 
     def commit_ocr(self, resource_id, result, *, revision, source, version, overwrite=False, error='', checkpoint=None):
         """Compare-and-set protects edits, rebinds and deletions during inference."""
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:return False
@@ -915,7 +930,7 @@ class LibraryIndex:
     def restore_ocr(self, resource_id, text, incoming):
         """Package text is portable; a local manual edit always wins a merge."""
         from services.ocr_data import source_stamp
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:return

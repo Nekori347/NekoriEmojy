@@ -28,6 +28,7 @@ class GalleryEntryModel:
         self.storage = storage
         self.direct = {}
         self.snapshots = {}
+        self._search_snapshot_epoch = None
         self.projected = {}
         self.animation = {}
         self._location_stamps = {}
@@ -62,8 +63,8 @@ class GalleryEntryModel:
                 if self._location_stamps.get(parent) == epoch}
 
     def accept_location(self, index, revision, direct):
-        # The coarse search revision guards asynchronous reads. It is not a
-        # reason to throw away unrelated cached projections on a Recent write.
+        # Only a catalog commit invalidates ordered rows. Search text and
+        # successful-use history have independent consumers.
         self.direct.update(direct)
         for parent in direct:
             self._location_stamps[parent] = index, revision
@@ -121,6 +122,14 @@ class GalleryEntryModel:
         self.snapshots[signature] = (list(entries), position)
         if len(self.snapshots) > 24:
             del self.snapshots[next(iter(self.snapshots))]
+
+    def validate_search_snapshots(self, index):
+        epoch = index, index.search_revision
+        if epoch != self._search_snapshot_epoch:
+            self._search_snapshot_epoch = epoch
+            for signature, (_, position) in self.snapshots.items():
+                if signature[1]:
+                    self.snapshots[signature] = (None, position)
 
     def invalidate_projections(self, *, lens=None):
         for signature, (_, position) in self.snapshots.items():

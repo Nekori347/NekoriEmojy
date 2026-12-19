@@ -932,6 +932,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         # Signature of the view the current cards were built for; an incremental
         # update is only valid while it is unchanged.
         self._view_signature_at_build = None
+        self._rendered_location = None
         self._display_mode = "mixed"
         # Manual order is canonical; a display sort is temporary and never
         # writes back, so position-level actions must fall back to append.
@@ -1427,7 +1428,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._search_timer.stop()
         self.filter_state = FilterState()
         self.active_tags.clear()
-        self._load_location(location_anchor=self._decode_anchor(self._location_anchors.get(node_id)))
+        self._load_location(force_read=force, location_anchor=self._decode_anchor(self._location_anchors.get(node_id)))
         self._save_view_state()
 
     def set_category(self, category_name):
@@ -1615,21 +1616,22 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._recent_again = False
         index = self.storage.index
         limit = self.config.get('recent_limit', 30)
+        revision = index.recent_revision
         future = self._location_executor.submit(self.storage.get_recent_images, limit)
         self._recent_future = future
-        future.add_done_callback(lambda done: self.recent_read.emit((index, limit), done))
+        future.add_done_callback(lambda done: self.recent_read.emit((index, limit, revision), done))
 
     def _apply_recent_read(self, scope, future):
         if future is not self._recent_future:
             return
         self._recent_future = None
-        index, limit = scope
+        index, limit, revision = scope
         if index is not self.storage.index or not self._recent_view or self.search_keyword.strip():
             return
         if getattr(self.storage, '_library_switching', False):
             self._deferred_recent_read = True
             return
-        if limit != self.config.get('recent_limit', 30):
+        if self._recent_again or revision != index.recent_revision or limit != self.config.get('recent_limit', 30):
             self._request_recent_read()
             return
         try:
@@ -1642,9 +1644,6 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 self._recent_paths = paths
                 self.entry_model.invalidate_projections(lens='recent')
                 self.refresh_content(reason='recent')
-        finally:
-            if self._recent_again:
-                self._request_recent_read()
 
     def _usage_changed(self):
         self.entry_model.invalidate_projections(lens='frequent')
@@ -1741,7 +1740,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._deferred_library_read=False
             QTimer.singleShot(0,self,self._load_location)
 
-    def _load_location(self, *, location_anchor=None):
+    def _load_location(self, *, location_anchor=None, force_read=False):
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
@@ -1750,19 +1749,34 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         if self._location_executor is None:
             return
-        if self._location_future is not None:
-            self._location_future.cancel()
+        previous, self._location_future = self._location_future, None
+        if previous is not None:
+            previous.cancel()
         signature = self._view_signature()
+        index = self.storage.index
+        revision = index.catalog_revision
+        scope = self.content_scope_node()
+        expanded = frozenset(self._expanded_nodes)
+        cached = {} if force_read else self.entry_model.location_cache(index, revision)
+        if self.current_node in cached and scope in cached:
+            # The current painted projection covers exactly this signature,
+            # including formerly expanded descendants below collapsed nodes.
+            if (signature == self._view_signature_at_build and
+                    self._rendered_location == (index, revision, self.current_node)):
+                self._set_location_interactive(True)
+                return
+            if expanded.issubset(cached):
+                # Do not queue a fully cached location behind an obsolete read.
+                self.refresh_content(location_anchor=location_anchor, fresh_rows=True)
+                self._rendered_location = index, revision, self.current_node
+                return
         # A same-scope read may refresh data without disabling the current view.
         # Leave a different scope inert until the requested location is known.
         if signature != self._view_signature_at_build:
             self.preview_controller.cancel()
             self._set_location_interactive(False)
-        index = self.storage.index
-        revision = index.search_revision
         future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
-                     self.content_scope_node(), frozenset(self._expanded_nodes),
-                     self.entry_model.location_cache(index, revision))
+                                                scope, expanded, cached)
         self._location_future = future
         state = (index, signature, revision, location_anchor)
         future.add_done_callback(lambda done: self.location_read.emit(state, done))
@@ -1776,7 +1790,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         index, signature, revision, anchor = state
         current = self._view_signature()
-        if index is not self.storage.index or signature != current or revision != index.search_revision:
+        if index is not self.storage.index or signature != current or revision != index.catalog_revision:
             self._load_location(location_anchor=anchor if index is self.storage.index and signature == current else None)
             return
         try:
@@ -1797,6 +1811,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         self.entry_model.accept_location(index, revision, direct)
         self.refresh_content(location_anchor=anchor, fresh_rows=True)
+        self._rendered_location = index, revision, self.current_node
 
     def _set_location_interactive(self, enabled):
         self.scroll_area.setEnabled(enabled)
@@ -1809,9 +1824,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         `first_key` names the entry that changed: everything from its row on is
         relaid out, everything above it is reused.
         """
-        if self._location_future is not None:
-            self._location_future.cancel()
-            self._location_future = None
+        previous, self._location_future = self._location_future, None
+        if previous is not None:
+            previous.cancel()
+        self._rendered_location = None
         self._set_location_interactive(True)
         nodes = self.sidebar.tree._node_records
         if self.current_node != ROOT and self.current_node not in nodes:
@@ -1837,6 +1853,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self.entry_model.remember_view(old, self._entries, current_position)
         if invalidate:
             self.entry_model.invalidate()
+        self.entry_model.validate_search_snapshots(self.storage.index)
         snapshot = self.entry_model.snapshots.get(signature) if old != signature else None
         self._display_mode = 'search' if self.search_keyword.strip() else ('resources' if self.content_scope_node() == ROOT else 'mixed')
         if not fresh_rows and snapshot is not None and snapshot[0] is not None:
@@ -1973,7 +1990,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         index = self.storage.index
         scope = None if (self._resource_lens or self.search_keyword.strip()
                          or self.filter_state.is_active()) else self.content_scope_node()
-        return index, index.search_revision, scope, not bool(self._resource_lens)
+        return index, index.catalog_revision, scope, not bool(self._resource_lens)
 
     def _request_context_statistics(self):
         if self._statistics_executor is None or self._view_signature_at_build != self._view_signature():
@@ -1999,7 +2016,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._deferred_statistics_read = True
             return
         index, revision, scope, _ = key
-        if index is self.storage.index and revision == index.search_revision:
+        if index is self.storage.index and revision == index.catalog_revision:
             try:
                 data = future.result()
             except Exception:

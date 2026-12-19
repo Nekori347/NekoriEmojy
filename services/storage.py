@@ -779,7 +779,7 @@ class StorageService:
         count_use = resource_id is not None and used_at is not None
         if resource_id is None:
             resource_id = self._resource_id(filepath)
-        with self.index.connect() as db:
+        with self.index.connect(change='history') as db:
             # An already prepared image may have been deleted while it was sent.
             # Write against its captured stable ID, never the new owner of the path.
             written = db.execute(
@@ -801,7 +801,7 @@ class StorageService:
             return {r[0]: r[1] for r in db.execute('SELECT md5,image_path FROM image_features WHERE md5 IS NOT NULL')}
 
     def _save_hashes(self, strict=False):
-        with self.index.connect() as db:
+        with self.index.connect(search=False) as db:
             db.executemany('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
                            [(filename, md5) for md5, filename in self._hashes_cache.items()])
 
@@ -986,7 +986,7 @@ class StorageService:
     def _persist_sync_key(self, filename, sync_key, file_size, mtime_ns, md5_val=None, strict=False):
         """持久化 sync_key 及其文件状态校验字段到 SQLite features.db"""
         try:
-            with self.index.connect() as conn:
+            with self.index.connect(search=False) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT INTO image_features (image_path, sync_key, file_size, mtime_ns, md5)
@@ -1006,7 +1006,7 @@ class StorageService:
     def _remove_feature_record(self, filename):
         """从 features.db 移除失效文件的特征记录"""
         try:
-            with self.index.connect() as conn:
+            with self.index.connect(search=False) as conn:
                 conn.execute("DELETE FROM image_features WHERE image_path = ?", (os.path.basename(filename),))
                 conn.commit()
         except Exception as e:
@@ -1102,7 +1102,7 @@ class StorageService:
 
                 if records_to_update:
                     try:
-                        with self._sync_index_lock, self.index.connect() as conn:
+                        with self._sync_index_lock, self.index.connect(search=False) as conn:
                             cursor = conn.cursor()
                             cursor.executemany("""
                                 INSERT INTO image_features (image_path, sync_key, file_size, mtime_ns)
