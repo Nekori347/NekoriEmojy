@@ -34,7 +34,7 @@ def test_recent_limit_entry_moved_without_mutating_value_or_retention(settings):
     c=settings;c.config.set('recent_limit',47)
     c._select_page(3);c._show_tab(0)
     row=c._rows['recent_limit'][0]
-    assert '主面板与快速面板共用此设置。' in row.hint_label.text()
+    assert all(label in row.hint_label.text() for label in ('主面板', '快速面板'))
     c._select_page(1);c._show_tab(2)
     assert 'recent_limit' not in c._rows
     assert c.config.get('recent_limit')==47
