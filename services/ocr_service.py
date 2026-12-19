@@ -57,14 +57,18 @@ class OcrService(QObject):
                 job['state'] = 'interrupted';recover=True
         if self.summary.get('id'):
             self.summary = self.jobs[self.summary['id']]
-        if recover or any(j['state'] in {'completed','cancelled'} for j in self.jobs.values()):
+        if self.jobs:
             self._dispatch(self._recover,recover)
         self._import_callback = self.imported.emit
         self.storage.import_listeners.append(self._import_callback)
         self.changed.emit()
 
     def _recover(self,state_changed):
+        from services.task_recovery import ImportCheckpoint
         with self.storage.index.connect(search=False) as db:
+            # Keep the legacy ownership decision and stale-unit cleanup in the
+            # same transaction that reconciles the persisted OCR job state.
+            ImportCheckpoint.retire_legacy_handoffs(db)
             if state_changed:self._write_summary(db)
             # The normal completion transaction already removed its units.
             # Only legacy/stale terminal receipts need a write on reopening.
@@ -129,7 +133,7 @@ class OcrService(QObject):
                 (' AND unit_id=?' if rid is not None else '')+' ORDER BY rowid',
                 (job_id,rid) if rid is not None else (job_id,))}
 
-    def _record_items(self,job_id,ids,force,overwrite,automatic,marker=None,job=None):
+    def _record_items(self,job_id,ids,force,overwrite,automatic,marker=None,job=None,finish_import=False,drop=()):
         # One batch read/transaction, no source stats or decoding on the GUI.
         records={r['id']:r for r in self.storage.index.resource_records([r for r in ids if not r.startswith('__')])}
         rows=[]
@@ -139,9 +143,18 @@ class OcrService(QObject):
                 automatic=automatic,revision=self.storage.index._ocr_state(record)['revision'] if record else None,
                 path=record['relative_path'] if record else None))))
         with self.storage.index.connect(search=False) as db:
+            if finish_import:
+                from services.task_recovery import ImportCheckpoint
+                db.execute('BEGIN IMMEDIATE')
+                ImportCheckpoint(self.storage,job_id).handoff(db)
+                if drop:
+                    db.executemany("DELETE FROM task_checkpoints WHERE task_id=? AND unit_id=? AND kind='ocr'",
+                                   [(job_id,rid) for rid in drop])
             db.executemany('INSERT OR IGNORE INTO task_checkpoints VALUES (?,?,?,?)',rows)
             if marker:db.execute('DELETE FROM task_checkpoints WHERE task_id=? AND unit_id=?',(job_id,marker))
             self._write_summary(db,job)
+            if finish_import and job['state']=='completed':
+                db.execute("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",(job_id,))
 
     def abandon(self,job_id):
         if self.jobs[job_id]['state'] not in {'interrupted','waiting_source'}:return
@@ -179,18 +192,20 @@ class OcrService(QObject):
             self.enqueue([rid],automatic=True)
 
     def enqueue(self,resource_ids,*,force=False,overwrite=False,automatic=False,job_id=None,origin='manual',
-                wait_for_commit=False):
+                wait_for_commit=False,finish_import=False):
+        if finish_import and (not wait_for_commit or origin!='import' or not job_id):
+            raise ValueError('OCR handoff requires a committed, matching import job')
         if wait_for_commit and threading.current_thread() is threading.main_thread():
             raise RuntimeError('OCR checkpoint waits belong to the import worker')
         if not self.available:raise RuntimeError('请先安装 OCR 组件')
         ids=tuple(dict.fromkeys(resource_ids))
         job_id=job_id or uuid.uuid4().hex
-        receipt=self._dispatch(self._enqueue,job_id,ids,force,overwrite,automatic,origin)
+        receipt=self._dispatch(self._enqueue,job_id,ids,force,overwrite,automatic,origin,finish_import)
         # The importer may forget its source checkpoint only after durable handoff.
         if wait_for_commit:receipt.result()
         return job_id
 
-    def _enqueue(self,job_id,ids,force,overwrite,automatic,origin):
+    def _enqueue(self,job_id,ids,force,overwrite,automatic,origin,finish_import=False):
         with self._condition:
             before=self.jobs.get(job_id)
             if before and before['state']=='running':
@@ -199,9 +214,25 @@ class OcrService(QObject):
                 job=dict(id=job_id,origin='automatic' if automatic and origin=='manual' else origin,
                          force=force,state='running',done=0,total=0,failed=0,skipped=0,error='',generation=(before or {}).get('generation',-1)+1)
             new=[rid for rid in ids if (job_id,rid) not in self._pending and (job_id,rid)!=self._active_item]
+            drop=()
+            if finish_import and before and before['state']!='running':
+                # A legacy partial mixed receipt remains import-owned until
+                # its source manifest completes. Do not repeat completed OCR
+                # units when that same import eventually hands off.
+                previous=self._items(job_id)
+                if before.get('origin')=='import':
+                    drop=previous.keys()-set(new)
+                    finished={rid:item for rid,item in previous.items()
+                              if rid in new and item.get('state')=='done'
+                              and item.get('outcome') in {'done','failed','skipped'}}
+                    new=[rid for rid in new if rid not in finished]
+                    for item in finished.values():job[item['outcome']]+=1
+                    job['total']+=len(finished)
+                else:drop=previous.keys()
             job['total']+=len(new)
-            if not job['total']:job['state']='completed'
-            self._record_items(job_id,new,force,overwrite,automatic,job=job)
+            if job['total']==sum(job[name] for name in ('done','failed','skipped')):
+                job['state']='completed'
+            self._record_items(job_id,new,force,overwrite,automatic,job=job,finish_import=finish_import,drop=drop)
             # Current inference may hold 'before'; preserve its dictionary identity.
             if before and before['state']=='running':
                 before.update(job);job=before

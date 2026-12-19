@@ -308,15 +308,22 @@ class ImportQueue(QObject):
         """Run on the import thread, while its library is still owned by this queue."""
         if worker.recovery_waiting or (self._closing and worker.cancel_event.is_set()):
             return None
-        job = None
+        from services.task_recovery import ImportCheckpoint
+        source=ImportCheckpoint(self.storage,worker.job_id)
         saved, duplicates, failed = worker.outcome
         completed = not worker.cancel_event.is_set() and (not failed or saved or duplicates)
         if completed and worker.result_paths and self.storage.config.get('ocr_auto', False) and self.ocr.available:
-            ids = self.storage.index.resource_ids(dict.fromkeys(worker.result_paths))
-            job = self.ocr.enqueue([rid for rid in ids if rid], automatic=True, job_id=worker.job_id, origin='import',wait_for_commit=True)
-        from services.task_recovery import ImportCheckpoint
-        ImportCheckpoint(self.storage, worker.job_id).forget()
-        return job
+            # Only portable imports have per-unit acceptance receipts. Retain
+            # existing best-effort path resolution for custom/volatile sources.
+            ids=(source.accepted_resource_ids() if worker.recovery is not None else
+                 [rid for rid in self.storage.index.resource_ids(dict.fromkeys(worker.result_paths)) if rid])
+            if ids:
+                # The OCR writer transfers recovery ownership in the exact
+                # transaction that admits its durable work and returns the ID.
+                return self.ocr.enqueue(ids,automatic=True,job_id=worker.job_id,origin='import',
+                                        wait_for_commit=True,finish_import=True)
+        source.forget()
+        return None
 
     def _finished(self,worker,request,saved,duplicates,failed):
         request.saved=saved;request.duplicates=duplicates;request.failed=failed
