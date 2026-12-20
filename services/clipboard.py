@@ -14,7 +14,9 @@ from math import ceil
 from time import monotonic
 from PIL import Image
 from services.send_format import configured_send_format, send_format
-from services.send_payload_cache import PayloadCache, commit_snapshot as _commit_snapshot, file_stamp as _file_stamp
+from services.send_payload_cache import (
+    EXPORT_GRACE_SECONDS, PayloadCache, commit_snapshot as _commit_snapshot, file_stamp as _file_stamp,
+)
 
 
 _SEND_MARKER = 'application/x-nekori-send-request'
@@ -118,6 +120,7 @@ class ClipboardService(QObject):
         self.clipboard = QGuiApplication.clipboard() if clipboard_port is None else clipboard_port
         self._native_clipboard = clipboard_port is None
         self._retired_pins = OrderedDict()
+        self._export_cleanup_after = None
         self.config_service = config_service
         self._revision = 0
         self._publication = None
@@ -166,7 +169,7 @@ class ClipboardService(QObject):
     def _retire_publication(self, publication):
         pin = publication.export_pin if publication is not None else None
         if pin is not None:
-            self._retired_pins[pin.folder] = (pin, monotonic() + 600)
+            self._retired_pins[pin.folder] = (pin, monotonic() + EXPORT_GRACE_SECONDS)
             self._retired_pins.move_to_end(pin.folder)
             publication.export_pin = None
         self._expire_retired_pins()
@@ -299,7 +302,7 @@ class ClipboardService(QObject):
             cache = self._payload_cache
         payload = cache.prepare(
             image_path, mode, self._convert_static_to_1frame_gif,
-            allow_export_sweep=self._publication is not None)
+            allow_export_sweep=self._exports_may_be_cleaned())
         if payload is None:
             return _PreparedImage(str(image_path), QImage(), None, None, requested_format=mode)
         offer, pin, image, source_stamp, effective, fallback = payload
@@ -307,12 +310,22 @@ class ClipboardService(QObject):
                               requested_format=mode, effective_format=effective,
                               fallback_reason=fallback, export_pin=pin)
 
+    def _exports_may_be_cleaned(self):
+        # A new process cannot know which old export Windows still offers
+        # without reading somebody else's clipboard. Once we have verified
+        # our first replacement, grant inherited exports the normal grace.
+        # Short sessions can defer this cleanup; subsequent writes within
+        # one session never renew the startup deadline. Derivatives are
+        # still swept independently, and no path is inspected on the GUI.
+        deadline = self._export_cleanup_after
+        return deadline is not None and monotonic() >= deadline
+
     def _maintain_payload_cache(self):
         self._expire_retired_pins()
         cache = self._payload_cache
         if cache is None or self._preparations:
             return
-        allow_exports = self._publication is not None
+        allow_exports = self._exports_may_be_cleaned()
         self._queue_preparation(lambda: cache.sweep(allow_exports=allow_exports),
                                 lambda _data, _error: None)
 
@@ -392,6 +405,8 @@ class ClipboardService(QObject):
             publication.ticket = observed
             self._retire_publication(self._publication)
             self._publication = publication
+            if self._export_cleanup_after is None:
+                self._export_cleanup_after = monotonic() + EXPORT_GRACE_SECONDS
             return True
         finally:
             self._publishing = None

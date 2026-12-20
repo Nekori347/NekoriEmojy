@@ -15,6 +15,9 @@ from PIL import Image
 from PySide6.QtGui import QImage, QImageReader
 
 
+EXPORT_GRACE_SECONDS = 600
+
+
 # Bump recipe ids only when output behavior changes. WebP adds no dependency.
 RECIPES = {
     'gif': ('gif-median255-alpha128-v1', '.gif'),
@@ -78,7 +81,7 @@ class PayloadCache:
     Only finite incremental sweeps are done on the preparation/idle worker.
     """
 
-    def __init__(self, root, *, ttl=7 * 86400, export_grace=600,
+    def __init__(self, root, *, ttl=7 * 86400, export_grace=EXPORT_GRACE_SECONDS,
                  derivative_budget=256 * 2**20, export_budget=512 * 2**20,
                  scan_batch=8):
         self.derivatives = Path(root) / 'derivatives'

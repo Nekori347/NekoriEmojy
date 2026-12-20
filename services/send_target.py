@@ -662,7 +662,10 @@ class SendTargetService(QObject):
             if not self.valid(request.hwnd, request.pid):
                 if (self.last_external_hwnd, self._target_pid) == (request.hwnd, request.pid):
                     self._forget()
-                return fallback('target_changed' if request.activation_attempted else 'no_target')
+                # A bound HWND can disappear after our offer is committed,
+                # without ever needing activation. Do not turn that stale
+                # target into a fresh manual-copy intent or record its usage.
+                return fallback('target_changed' if request.hwnd else 'no_target')
             current = self.api.foreground()
             if current == request.hwnd:
                 # Once the target is foreground, this request cannot pull it back.
