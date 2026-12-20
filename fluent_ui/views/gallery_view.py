@@ -1507,6 +1507,12 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 tuple(vars(self.filter_state).values()), tuple(sorted(self.active_tags)),
                 tuple(sorted(self._expanded_nodes)), self._resource_lens)
 
+    def _projection_epoch(self, signature):
+        index = self.storage.index
+        return (index, index.catalog_revision,
+                index.search_revision if signature[1] else None,
+                index.recent_revision if signature[-1] and not signature[1] else None)
+
     @property
     def _recent_view(self):
         return self._resource_lens == 'recent'
@@ -1658,6 +1664,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             first = self.entry_model.patch_normal(self._entries, self.content_scope_node(), self._expanded_nodes)
         else:
             first = self.entry_model.patch(self._entries, self._collect_entries())
+        self._painted_projection_epoch = self._projection_epoch(self._view_signature_at_build)
         surviving = {occurrence_id(entry) for entry in self._entries}
         anchor = next((candidate for candidate in anchors if candidate[0] in surviving), None)
         self._reconcile_selection()
@@ -1724,7 +1731,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 return
             if expanded.issubset(cached):
                 # Do not queue a fully cached location behind an obsolete read.
-                self.refresh_content(location_anchor=location_anchor, fresh_rows=True)
+                self.refresh_content(location_anchor=location_anchor)
                 self._rendered_location = index, revision, self.current_node
                 return
         # A same-scope read may refresh data without disabling the current view.
@@ -1882,11 +1889,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         current_position = self._pending_position or self._position()
         if old is not None and old != signature:
             self._remember_location_anchor()
-            self.entry_model.remember_view(old, self._entries, current_position)
+            self.entry_model.remember_view(old, self._entries, current_position,
+                                           getattr(self, "_painted_projection_epoch", None))
         if invalidate:
             self.entry_model.invalidate()
         self.entry_model.validate_search_snapshots(self.storage.index)
-        snapshot = self.entry_model.snapshots.get(signature) if old != signature else None
+        epoch = self._projection_epoch(signature)
+        snapshot = self.entry_model.location_snapshot(signature, epoch) if old != signature else None
         self._display_mode = 'search' if self.search_keyword.strip() else ('resources' if self.content_scope_node() == ROOT else 'mixed')
         if prepared is not None:
             self._entries = prepared
@@ -1906,6 +1915,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._pending_position = None
         self._reconcile_selection()
         self._view_signature_at_build = signature
+        self._painted_projection_epoch = epoch
         self._layout_position(position or (None, 0), first=self._first_index(first_key))
         self._rebuild_context_strip(nodes=nodes)
         self._sync_command_bar()
@@ -3116,6 +3126,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def _update_filter(self, key, value):
         setattr(self.filter_state, key, value)
+        self.filter_flyout.sync(self.filter_state)
         self.refresh_content()
 
     def _clear_filter(self):

@@ -79,10 +79,8 @@ def test_tabs_scope_disclosure_scroll_and_snapshots(hierarchy, monkeypatch):
     # Warm both actual disjoint image scopes before measuring reuse.
     for i in (1, 2, 1):
         tab(g, i)
-        QTest.qWait(350)
-        deadline = time.monotonic()+5
-        while g.renderer.loader.running and time.monotonic() < deadline:
-            QTest.qWait(20)
+        assert wait_until(lambda: g._location_future is None and not g.renderer._pending
+                          and not g.renderer.loader.running and not g.renderer.loader.wanted)
     decodes = g.renderer.loader.decodes
     hits = g.renderer.loader.memory_hits
     monkeypatch.setattr(g, '_collect_entries', lambda: pytest.fail('warm tab rebuilt projection'))
@@ -109,7 +107,9 @@ def test_tabs_scope_disclosure_scroll_and_snapshots(hierarchy, monkeypatch):
 def test_search_filters_sort_and_content_actions(hierarchy, monkeypatch):
     app, g, storage, config, (a, b, c, d, b1, b2, leaf), paths = hierarchy
     g.set_node(b)
+    assert wait_until(lambda: g._location_future is None and g._tab_nodes == [b, b1, b2])
     tab(g, 1)
+    assert wait_until(lambda: g._location_future is None and g.content_scope_node() == b1)
     storage.apply_tags(paths[:6], ['猫'], 'add')
     g.refresh_content_incremental(paths=paths[:6], parents=set())
     g.search_box.setText('猫')
@@ -121,6 +121,7 @@ def test_search_filters_sort_and_content_actions(hierarchy, monkeypatch):
     assert wait_until(lambda: g._location_future is None)
     assert {e['path'] for e in g._entries} == set(paths[:3])
     tab(g, 2)
+    assert wait_until(lambda: g._location_future is None)
     assert g.search_box.text() == '猫' and g.search_keyword == '猫'
     assert g.active_tags == {'猫'} and g.filter_state.is_static
     assert g.content_sort == 'recent_added'

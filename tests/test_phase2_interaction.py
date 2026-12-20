@@ -264,7 +264,7 @@ def test_projection_intersection_sort_preservation_and_manual_guard(surface):
     for mode in ('recent_added', 'oldest_added', 'manual'):
         g.btn_content_sort.click()
         assert g.selected_keys == original
-        assert s.config.get('resource_sort') == mode
+        assert s.config.get('library_view_states')[g._view_state_key]['content_sorts'][s.parent] == mode
         assert g.content_sort == mode
         assert g.btn_arrange.isEnabled() == (mode == 'manual')
         g.set_content_sort(mode)  # Re-selecting retains the active projection.
