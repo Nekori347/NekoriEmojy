@@ -192,7 +192,7 @@ class OcrService(QObject):
             self.enqueue([rid],automatic=True)
 
     def enqueue(self,resource_ids,*,force=False,overwrite=False,automatic=False,job_id=None,origin='manual',
-                wait_for_commit=False,finish_import=False):
+                wait_for_commit=False,finish_import=False,import_cancel=None):
         if finish_import and (not wait_for_commit or origin!='import' or not job_id):
             raise ValueError('OCR handoff requires a committed, matching import job')
         if wait_for_commit and threading.current_thread() is threading.main_thread():
@@ -200,12 +200,15 @@ class OcrService(QObject):
         if not self.available:raise RuntimeError('请先安装 OCR 组件')
         ids=tuple(dict.fromkeys(resource_ids))
         job_id=job_id or uuid.uuid4().hex
-        receipt=self._dispatch(self._enqueue,job_id,ids,force,overwrite,automatic,origin,finish_import)
+        receipt=self._dispatch(self._enqueue,job_id,ids,force,overwrite,automatic,origin,finish_import,import_cancel)
         # The importer may forget its source checkpoint only after durable handoff.
-        if wait_for_commit:receipt.result()
+        if wait_for_commit:return receipt.result()
         return job_id
 
-    def _enqueue(self,job_id,ids,force,overwrite,automatic,origin,finish_import=False):
+    def _enqueue(self,job_id,ids,force,overwrite,automatic,origin,finish_import=False,import_cancel=None):
+        # Handoff and stop use the same FIFO. A stop submitted first retires
+        # the source; the late handoff must not create OCR or report a fault.
+        if finish_import and import_cancel is not None and import_cancel.is_set():return None
         with self._condition:
             before=self.jobs.get(job_id)
             if before and before['state']=='running':
@@ -378,11 +381,21 @@ class OcrService(QObject):
     def cancel(self,state='cancelled',*,job_id=None):
         return self._dispatch(self._cancel,state,job_id=job_id)
 
-    def _cancel(self,state='cancelled',*,job_id=None,error=None,expected_generation=None):
+    def cancel_import(self,job_id,*,recovery_only=False):
+        if recovery_only:
+            # Abandon a suspended import only. A legacy same-ID OCR checkpoint
+            # can still represent independent outstanding recognition.
+            from services.task_recovery import ImportCheckpoint
+            return self._dispatch(ImportCheckpoint(self.storage,job_id).forget)
+        return self._dispatch(self._cancel,job_id=job_id,retire_import=True)
+
+    def _cancel(self,state='cancelled',*,job_id=None,error=None,expected_generation=None,retire_import=False):
         with self._condition:
             selected=({job_id} & self.jobs.keys() if job_id else
                       {key for key,j in self.jobs.items() if j['state']=='running'})
-            if not selected:return
+            if retire_import:
+                selected={key for key in selected if self.jobs[key]['state'] in {'running','interrupted','waiting_source'}}
+            if not selected and not retire_import:return
             if expected_generation is not None and self.jobs[job_id]['generation']!=expected_generation:return
             updates={}
             for key in selected:
@@ -395,10 +408,13 @@ class OcrService(QObject):
                 if error:job['error']=error
                 updates[key]=job
             with self.storage.index.connect(search=False) as db:
+                if retire_import:
+                    from services.task_recovery import ImportCheckpoint
+                    ImportCheckpoint(self.storage,job_id).forget_in(db)
                 if state=='cancelled':
                     db.executemany("DELETE FROM task_checkpoints WHERE task_id=? AND kind='ocr'",
                                    [(key,) for key in selected])
-                self._write_summary(db,updates=updates)
+                if updates:self._write_summary(db,updates=updates)
             for key,job in updates.items():self.jobs[key].update(job)
             self._queue=deque(row for row in self._queue if row[-1] not in selected)
             self._pending={pair for pair in self._pending if pair[0] not in selected}

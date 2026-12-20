@@ -132,6 +132,11 @@ class ImportCheckpoint:
             for source in header['sources']:
                 visit(source, None)
             with self.index.connect(search=False) as db:
+                # Enumeration is outside the transaction. A stop may have
+                # retired this manifest while the filesystem was being walked.
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute("SELECT 1 FROM task_checkpoints WHERE task_id=? AND unit_id='' AND kind='import'",(self.id,)).fetchone():
+                    raise RecoveryWait('导入已结束，未找到恢复清单')
                 db.executemany('INSERT INTO task_checkpoints VALUES (?,?,?,?)',
                                [(self.id, u['id'], 'import', json.dumps(u, ensure_ascii=False)) for u in rows])
                 write_checkpoint(db, (self.id, ''), planned=True)

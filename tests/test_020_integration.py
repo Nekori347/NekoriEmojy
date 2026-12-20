@@ -135,7 +135,7 @@ def test_real_duplicate_dialog_skip_then_queue_proceeds(context,tmp_path,app):
         assert queue.requests[first].skipped==1 and queue.requests[first].saved==1
         wait(app,lambda:bool(queue._dialogs))
         queue.cancel(second)
-        wait(app,lambda:queue.worker is None)
+        wait(app,lambda:queue.worker is None and queue.requests[second].state=='cancelled')
         assert queue.requests[first].state=='completed' and queue.requests[second].state=='cancelled'
         assert len(storage.index.resources())==2
     finally:queue.shutdown();owner.close();queue.deleteLater();settle(app)

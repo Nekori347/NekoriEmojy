@@ -138,7 +138,7 @@ def test_real_qq_queue_first_available_target_identity_and_partial_outcome(queue
             replacement=st.index.create_node('QQ_123_album')
         elif change=='cancel-after-root': queue.cancel(job)
     finally:release.set()
-    wait(lambda:queue.worker is None)
+    wait(lambda:queue.worker is None and queue.requests[job].state!='stopping')
     req=queue.requests[job]
     assert all(n is not None for p,n in deltas)
     assert len(req.paths)==len({path for paths,_ in deltas for path in paths})

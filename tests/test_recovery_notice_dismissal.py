@@ -28,7 +28,8 @@ def test_dismissed_import_recovery_stays_quiet_and_recoverable(surface):
     assert dialog.isVisible() and dialog.findChild(QListWidget).count()==2
     dialog.close()
     g.imports.abandon('old-a')
-    g.imports.abandon('old-b')
+    g.imports.abandon('old-b').result(timeout=3)
+    settle(app)
     g._sync_background_tasks()
     assert group not in host.named_tasks
     assert ImportCheckpoint.dismissed_notifications(storage.index)==set()
@@ -62,6 +63,8 @@ def test_abandon_is_reachable_from_notice_and_deferred_list(surface):
 
     answer(True)
     row.abandon.click()
+    from test_ocr_queue import wait
+    wait(app,lambda:'direct' not in host.named_tasks)
     g._sync_background_tasks()
     assert 'direct' not in host.named_tasks
     assert {key for key,_ in ImportCheckpoint.discover(storage.index)}=={'deferred','other'}
@@ -77,6 +80,7 @@ def test_abandon_is_reachable_from_notice_and_deferred_list(surface):
     assert dialog.findChild(QListWidget).count()==1
     answer(True)
     next(btn for btn in dialog.findChildren(QPushButton) if btn.property('role')=='danger').click()
+    wait(app,lambda:g.imports.requests['deferred'].state=='cancelled')
     g._sync_background_tasks()
     assert 'deferred_import_recovery' not in host.named_tasks
     assert {key for key,_ in ImportCheckpoint.discover(storage.index)}=={'other'}

@@ -3348,6 +3348,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             elif state=='decision':
                 title=t('等待处理重复表情（{count}）').format(count=request.conflicts)
                 outcome='waiting';done=0;total=0
+            elif state=='stopping':title=t('正在取消…');outcome='waiting';done=0;total=0
+            elif state=='stop_failed':title=t('导入失败');outcome='error';done=request.done;total=request.total
             elif state=='finalizing':title=t('正在更新图库');outcome='running';done=0;total=0
             elif state=='running':title=t('正在导入表情');outcome='running';done=request.done;total=request.total
             elif state=='recognizing':
@@ -3368,7 +3370,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                     phase=getattr(request,'phase','')
                     if phase in {'恢复分类关系','整理资源顺序','完成迁移收尾'}:title+=' · '+t(phase)
                     summary+='\n'+t('迁移期间请保持源数据可用，不要移动或删除源文件；Nekori 只读取源数据，不会修改它。')
-            if job.get('failed'):
+            if job.get('failed') and state!='failed':
                 summary+=' · '+t('文字识别失败 {count} 张').format(count=job['failed'])
                 details+='\n'+job.get('error','')
                 if outcome=='success':outcome='partial'
@@ -3379,8 +3381,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                     caption=t('处理完成 · 跳过 {skipped} 张').format(skipped=request.skipped)
             host.upsert_task(key,title,current=done,total=total,state=outcome,content=summary,kind='import',caption=caption,
                 cancel=lambda k=key:self.imports.cancel(k),details=details.strip(),
-                resume=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._recovery_options(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
-                action_text=t('查看恢复选项') if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
+                resume=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._recovery_options(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else (lambda k=key:self.imports.cancel(k)) if state=='stop_failed' else None,
+                action_text=t('查看恢复选项') if state in {'interrupted','waiting_source','ocr_interrupted'} else t('重试') if state=='stop_failed' else None,
                 abandon=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._confirm_abandon_recovery(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
                 dismiss=(lambda k=key:self._dismiss_import_recovery(k)) if state in {'interrupted','waiting_source'} else None,
                 phase=request.phase if request.phase in {'恢复分类关系','整理资源顺序','完成迁移收尾'} else state)
@@ -3392,7 +3394,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         elif group in host.named_tasks:
             host.remove_task(group)
         for key,job in tuple(self.ocr.jobs.items()):
-            if key in self.imports.requests:continue
+            request=self.imports.requests.get(key)
+            if request is not None and not (request.state=='failed' and job.get('origin')=='import'):continue
+            # A partial QQ import can fail to attach resources and still hand
+            # off valid images. Preserve both outcomes under separate UI keys.
+            notice_key='ocr:'+key if request is not None else key
             if job['state'] in {'completed','cancelled'} and key not in self.ocr.session_jobs:continue
             done=sum(job.get(k,0) for k in ('done','failed','skipped'));state=job['state']
             outcome=state if state in {'cancelled','interrupted'} else 'running' if state=='running' else ('partial' if job.get('done') or job.get('skipped') else 'error') if job.get('failed') else 'success' if state=='completed' else state
@@ -3404,7 +3410,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 title=t('发现未完成 OCR 任务');outcome='interrupted'
                 resume=lambda k=key:self._recovery_options(k,'ocr')
                 if job.get('error'):content+='\n'+str(job['error'])
-            host.upsert_task(key,title,current=done,total=job.get('total',0),state=outcome,content=content,kind='ocr',
+            host.upsert_task(notice_key,title,current=done,total=job.get('total',0),state=outcome,content=content,kind='ocr',
                 cancel=lambda k=key:self.ocr.cancel(job_id=k),resume=resume,details=job.get('error',''),phase=state,
                 abandon=(lambda k=key:self._confirm_abandon_recovery(k,'ocr')) if state in {'interrupted','waiting_source'} else None)
 
@@ -3480,9 +3486,12 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not confirmed or not pending():return False
         try:
             receipt=service.abandon(key)
-            if kind=='ocr' and receipt is not None:
+            if kind=='import' and receipt is None:return False
+            if receipt is not None:
                 from fluent_ui.components.ocr_controls import on_ocr_commit
-                on_ocr_commit(receipt,self,lambda err: self._forget_abandoned_notice(key) if err is None else None)
+                request=self.imports.requests.get(key)
+                notice_key='ocr:'+key if kind=='ocr' and request is not None and request.state=='failed' else key
+                on_ocr_commit(receipt,self,lambda err:self._forget_abandoned_notice(notice_key) if err is None else None)
                 return True
         except (RuntimeError,OSError,sqlite3.Error,ValueError) as exc:
             self.show_error(t(str(exc)))

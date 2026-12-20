@@ -92,7 +92,7 @@ def test_queue_one_waiting_batch_then_cancel_keeps_completed_imports(tmp_path,mo
     assert len(shown)==1 and queue.requests[rid].state=='decision'
     assert len(storage.index.content(node))==1
     queue.cancel(rid)
-    wait_for(app,lambda:queue.worker is None)
+    wait_for(app,lambda:queue.worker is None and queue.requests[rid].state=='cancelled')
     assert queue.worker is None and queue.requests[rid].state=='cancelled'
     assert len(storage.index.content(node))==1
     queue.shutdown();owner.deleteLater();queue.deleteLater();app.processEvents()

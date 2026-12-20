@@ -40,6 +40,8 @@ class ImportRequest:
     kind:str='import'
     background:bool=False
     source_kind:str='unknown'
+    stop_receipt:object=None
+    stop_recovery_only:bool=False
 
 
 class ImportQueue(QObject):
@@ -108,10 +110,7 @@ class ImportQueue(QObject):
     def abandon(self,rid):
         request=self.requests.get(rid)
         if not request or request.state not in {'interrupted','waiting_source'}:return
-        from services.task_recovery import ImportCheckpoint
-        ImportCheckpoint(self.storage,rid).forget()
-        request.sources.clear()
-        request.state='cancelled';self.changed.emit(rid)
+        return self._stop(request,recovery_only=True)
 
     @staticmethod
     def _source_kind(sources):
@@ -153,7 +152,7 @@ class ImportQueue(QObject):
         if self.worker or self._closing:return
         while self.waiting:
             request=self.requests[self.waiting.popleft()]
-            if request.state=='cancelled':continue
+            if request.state!='waiting':continue
             from fluent_ui.views.gallery_view import ImportThread
             request.state='running';self.current=request.id
             self._job_commit_paths.clear();self._job_commit_parents.clear()
@@ -283,8 +282,9 @@ class ImportQueue(QObject):
         except Exception:
             from services.crash_evidence import record_import
             record_import(request.id,'finalize','result_commit',saved=saved,duplicates=duplicates,failed=failed)
-            request.state='interrupted'
-            request.phase='发现未完成任务，请确认后继续'
+            if request.state not in {'stopping','stop_failed'}:
+                request.state='interrupted'
+                request.phase='发现未完成任务，请确认后继续'
         finally:
             if request.state not in {'waiting_source', 'interrupted'}:
                 request.sources.clear()
@@ -294,6 +294,7 @@ class ImportQueue(QObject):
     def _worker_destroyed(self):
         request_id=self.current
         self.worker=None;self.current=None
+        self._settle_stop(self.requests[request_id])
         self.parent()._active_import_queues.discard(self)
         # Start the next worker after the old QObject destructor returns.
         def advance():
@@ -306,7 +307,7 @@ class ImportQueue(QObject):
 
     def _finish_storage(self, worker):
         """Run on the import thread, while its library is still owned by this queue."""
-        if worker.recovery_waiting or (self._closing and worker.cancel_event.is_set()):
+        if worker.recovery_waiting or worker.cancel_event.is_set():
             return None
         from services.task_recovery import ImportCheckpoint
         source=ImportCheckpoint(self.storage,worker.job_id)
@@ -321,7 +322,7 @@ class ImportQueue(QObject):
                 # The OCR writer transfers recovery ownership in the exact
                 # transaction that admits its durable work and returns the ID.
                 return self.ocr.enqueue(ids,automatic=True,job_id=worker.job_id,origin='import',
-                                        wait_for_commit=True,finish_import=True)
+                                        wait_for_commit=True,finish_import=True,import_cancel=worker.cancel_event)
         source.forget()
         return None
 
@@ -347,8 +348,13 @@ class ImportQueue(QObject):
             terminal='failed'  # Partial catalog successes remain in request.paths.
         if worker.recovery_waiting:terminal='waiting_source';request.phase=worker.recovery_waiting
         elif self._closing and worker.cancel_event.is_set():terminal='interrupted'
+        if request.state in {'stopping','stop_failed'}:
+            if worker.finalize_error:request.errors.append(worker.finalize_error)
+            self.files_finished.emit(request)
+            return  # The stop receipt owns the terminal transition.
         request.state='finalizing';self.changed.emit(request.id)
         self.files_finished.emit(request)
+        if request.state in {'stopping','stop_failed'}:return
         request.state=terminal
         if terminal=='completed' and worker.new_resource_count>0 and failed==0:
             from services.send_sound import completed_sound
@@ -377,20 +383,39 @@ class ImportQueue(QObject):
 
     def cancel(self,rid):
         request=self.requests.get(rid)
-        if not request:return
-        request.state='cancelled'
-        if self.current!=rid:
-            request.sources.clear()
+        if not request or request.state in {'stopping','completed','cancelled','failed'}:return
+        return self._stop(request,recovery_only=request.stop_recovery_only)
+
+    def _stop(self,request,*,recovery_only):
+        from fluent_ui.components.ocr_controls import on_ocr_commit
+        rid=request.id
         if self.current==rid and self.worker:self.worker.cancel()
-        from services.task_recovery import ImportCheckpoint
-        ImportCheckpoint(self.storage,rid).forget()
-        self.ocr.cancel(job_id=rid)
+        # Wake pending decisions even if durable control is unavailable.
+        request.state='stopping'
+        request.stop_recovery_only=recovery_only
         for key,(job,event,choice) in list(self._decisions.items()):
             if job==rid:
                 choice[0]='skip';event.set()
                 if key in self._dialogs:self._dialogs[key].abort()
                 self._pending_batches.pop(key,None)
+        try:request.stop_receipt=self.ocr.cancel_import(rid,recovery_only=recovery_only)
+        except RuntimeError as exc:
+            request.stop_receipt=None
+            request.state='stop_failed';request.errors.append(str(exc));self.changed.emit(rid)
+            return
+        on_ocr_commit(request.stop_receipt,self,lambda _:self._settle_stop(request))
         self.changed.emit(rid)
+        return request.stop_receipt
+
+    def _settle_stop(self,request):
+        receipt=request.stop_receipt
+        if request.state!='stopping' or self.current==request.id or receipt is None or not receipt.done():return
+        error=receipt.exception()
+        if error is None:
+            request.state='cancelled';request.sources.clear()
+        else:
+            request.state='stop_failed';request.errors.append(str(error))
+        self.changed.emit(request.id)
 
     def _ask_duplicate(self,request,old,new):
         event=threading.Event();choice=['skip'];key=uuid.uuid4().hex
@@ -402,7 +427,7 @@ class ImportQueue(QObject):
 
     def _show_duplicate(self,payload):
         key,request,old,new=payload
-        if key not in self._decisions or request.state=='cancelled':return
+        if key not in self._decisions or request.state in {'cancelled','stopping','stop_failed'}:return
         from fluent_ui.components.duplicate_dialog import DuplicateDialog
         self._flush_committed()
         def decide(choice):
@@ -424,7 +449,7 @@ class ImportQueue(QObject):
 
     def _show_batch(self,payload):
         key,request,candidates=payload
-        if key not in self._decisions or request.state=='cancelled':return
+        if key not in self._decisions or request.state in {'cancelled','stopping','stop_failed'}:return
         from fluent_ui.components.duplicate_dialog import DuplicateBatchDialog
         request.state='decision';request.conflicts=len(candidates);self.changed.emit(request.id)
         request.saved,request.duplicates,request.failed=self.worker.staged_counts
@@ -436,7 +461,7 @@ class ImportQueue(QObject):
         def decide(choices):
             item=self._decisions.get(key)
             if item:item[2][0]=choices;item[1].set()
-            if not self._closing and request.state!='cancelled':request.state='running';self.changed.emit(request.id)
+            if not self._closing and request.state=='decision':request.state='running';self.changed.emit(request.id)
             self._dialogs.pop(key,None)
         def show():
             dialog=DuplicateBatchDialog(request.owner.window(),candidates,self.storage,decide)

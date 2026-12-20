@@ -119,7 +119,7 @@ def test_missing_and_changed_sources_keep_checkpoint_and_abandon_keeps_data(setu
     assert not worker.recovery_waiting and len(storage.index.resources())==3
     from fluent_ui.components.import_queue import ImportQueue
     queue=ImportQueue(storage,app);owner=QWidget();queue.restore(owner)
-    queue.abandon('import-test');assert not ImportCheckpoint.discover(storage.index)
+    queue.abandon('import-test').result(timeout=3);assert not ImportCheckpoint.discover(storage.index)
     assert len(storage.index.resources())==3
     queue.shutdown();queue.ocr.close();owner.deleteLater()
 
@@ -163,6 +163,8 @@ def test_changed_source_and_explicit_cancel_are_not_silently_recovered(setup):
     assert worker.recovery_waiting and not storage.index.resources()
     from fluent_ui.components.import_queue import ImportQueue
     queue=ImportQueue(storage,app);owner=QWidget();queue.restore(owner);queue.cancel('import-test')
+    from test_ocr_queue import wait
+    wait(app,lambda:queue.requests['import-test'].state=='cancelled')
     assert not ImportCheckpoint.discover(storage.index)
     assert all(Path(p).exists() for p in sources)
     queue.shutdown();queue.ocr.close();owner.deleteLater()
