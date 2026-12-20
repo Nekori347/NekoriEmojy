@@ -19,7 +19,7 @@ def busy_reason(window):
     if (QApplication.activeModalWidget() is not None or drag_activity().operation is not None or active_tasks()
         or getattr(getattr(window,'gallery_interface',None),'_delete_worker',None) is not None
         or getattr(getattr(window, 'send_target_service', None), 'busy', False)
-        or (imports and (imports.worker or imports.waiting or imports._decisions))
+        or (imports and (imports.busy))
         or (ocr and (ocr.busy or ocr.installing)) or (backup and backup.pending)
         or getattr(storage,'_sync_index_building',False)):
         return '请等待当前任务完成后再切换表情库。'

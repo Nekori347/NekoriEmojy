@@ -3538,11 +3538,6 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             except RuntimeError as exc:
                 label.setText(t(str(exc)));return
             if kind=='import' and key in self._dismissed_recovery_notices:
-                import sqlite3
-                from services.task_recovery import ImportCheckpoint
-                try:ImportCheckpoint(self.storage,key).dismiss_notification(False)
-                except (OSError,sqlite3.Error,ValueError):
-                    self.show_error(t('保存设置失败'))
                 self._dismissed_recovery_notices.discard(key)
             dialog.accept()
         dialog.add_button('继续任务',on_click=resume,enabled=not reason)

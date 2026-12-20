@@ -390,7 +390,7 @@ class UpdateDialog(dialogs.NekoriDialog):
         imports = getattr(storage, 'desktop_imports', None)
         ocr = getattr(storage, 'ocr', None)
         backup = getattr(storage, 'backup_service', None)
-        return (bool(imports and (imports.worker or imports.waiting or imports._decisions))
+        return (bool(imports and (imports.busy))
                 or bool(ocr and (ocr.busy or ocr.installing))
                 or bool(backup and backup.pending)
                 or getattr(storage, '_sync_index_building', False)

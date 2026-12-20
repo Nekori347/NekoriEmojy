@@ -1,12 +1,12 @@
 """A serial desktop import queue around the existing ImportThread/ResourceImporter."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass,field
 import threading,uuid
 from PySide6.QtCore import QObject,Signal,Slot,QTimer,QThread,QEvent,QEventLoop,Qt
 from PySide6.QtWidgets import QApplication
 from services.resource_import import ImportTarget
 from services.ocr_service import ocr_service
-from services.i18n import t
 from services.library_index import ROOT
 
 
@@ -42,6 +42,7 @@ class ImportRequest:
     source_kind:str='unknown'
     stop_receipt:object=None
     stop_recovery_only:bool=False
+    recovery_reason:str=''
 
 
 class ImportQueue(QObject):
@@ -50,12 +51,17 @@ class ImportQueue(QObject):
     resources_committed=Signal(object,object)
     duplicate_requested=Signal(object)
     batch_requested=Signal(object)
+    _io_completed=Signal(str, str, object)
 
     def __init__(self,storage,parent):
         super().__init__(parent);self.storage=storage;self.requests={};self.waiting=deque();self.worker=None
         self.current=None;self._closing=False;self._decisions={};self._dialogs={}
         self._pending_batches={}
         self._quit_deferred=False
+        self._admission=ThreadPoolExecutor(max_workers=1,thread_name_prefix='import-admission')
+        self._pending_io={}
+        self._launch_id=None
+        self._io_completed.connect(self._admission_result,Qt.QueuedConnection)
         self._settle_timer=QTimer(self);self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._settle_worker)
         self._committed_paths=set();self._committed_parents=set()
@@ -71,7 +77,7 @@ class ImportQueue(QObject):
         from services.task_recovery import ImportCheckpoint
         for rid,value in ImportCheckpoint.discover(self.storage.index):
             if rid in self.requests:continue
-            request=ImportRequest(value['sources'],ImportTarget(value['parent']),owner,id=rid,state='interrupted')
+            request=ImportRequest(value['sources'],ImportTarget(value['parent'],value.get('position',0)),owner,id=rid,state='interrupted')
             request.before=tuple(value['before']) if value.get('before') else None
             request.delete_after=value.get('delete_after',False)
             request.phase=value.get('reason','发现未完成任务，请确认后继续')
@@ -79,6 +85,7 @@ class ImportQueue(QObject):
                 import json
                 units=[json.loads(r[0]) for r in db.execute(
                     "SELECT payload FROM task_checkpoints WHERE task_id=? AND kind='import' AND unit_id!=''",(rid,))]
+            request.recovery_reason=ImportCheckpoint.resume_block_reason(value,units)
             files=[u for u in units if not u['directory']]
             request.total=len(files) if value.get('planned') else len(request.sources)
             request.done=sum(u['state'] in {'done','skipped','failed'} for u in files)
@@ -86,26 +93,19 @@ class ImportQueue(QObject):
         self.changed.emit('')
 
     def resume(self,rid):
+        if self._closing or getattr(self.storage, '_library_switching', False):return
         request=self.requests[rid]
         if request.state not in {'interrupted','waiting_source'}:return
         reason=self.recovery_block_reason(rid)
         if reason:raise RuntimeError(reason)
         request.state='waiting';request.errors=[];request.paths=[]
-        from services.crash_evidence import record_import
-        record_import(rid,'queued',source=self._source_kind(request.sources),recovery=True)
-        self.waiting.append(rid);self.changed.emit(rid);QTimer.singleShot(0,self._next)
+        self.waiting.append(rid);self._track_active()
+        self.changed.emit(rid);QTimer.singleShot(0,self,self._next)
 
     def recovery_block_reason(self,rid):
-        import json
-        with self.storage.index.connect(search=False) as db:
-            rows=[(r[0],json.loads(r[1])) for r in db.execute(
-                "SELECT unit_id,payload FROM task_checkpoints WHERE task_id=? AND kind='import'",(rid,))]
-        header=next((value for key,value in rows if not key),{})
-        if header.get('unsupported'):return '此任务需要重新提供来源，不能安全重放'
-        if header.get('delete_after'):return '删除来源任务需人工核对，不能自动重放'
-        if any(value.get('state')=='uncertain' for _,value in rows):
-            return '保留两者、替换或删除来源的执行结果需人工核对，不能自动重放'
-        return ''
+        # Dialog presentation uses the last known checkpoint state. Resume is
+        # revalidated against SQLite by the worker before it can start.
+        return self.requests[rid].recovery_reason
 
     def abandon(self,rid):
         request=self.requests.get(rid)
@@ -122,7 +122,7 @@ class ImportQueue(QObject):
         return next(iter(kinds)) if len(kinds)==1 else 'mixed' if kinds else 'unknown'
 
     def submit(self,sources,target,owner,*,delete_after=False,operation=None,kind='import',background=False,source_kind=None):
-        if getattr(self.storage, '_library_switching', False):
+        if self._closing or getattr(self.storage, '_library_switching', False):
             raise RuntimeError('正在加载…')
         if target.insert_position is None:target=ImportTarget(target.parent_node,0)
         request=ImportRequest(list(sources),target,owner,delete_after);request.total=len(request.sources)
@@ -130,96 +130,154 @@ class ImportQueue(QObject):
         request.kind=kind
         request.background=background
         if background:owner.window().installEventFilter(self)
-        if target.insert_position is not None:
-            entries=self.storage.index.content(target.parent_node)
-            if 0<=target.insert_position<len(entries):
-                anchor=entries[target.insert_position];request.before=(anchor['kind'],anchor['id'])
-        from services.task_recovery import ImportCheckpoint
-        portable=operation is None and all(isinstance(s,str) and not s.startswith(('http://','https://')) for s in request.sources)
-        checkpoint=ImportCheckpoint(self.storage,request.id)
-        checkpoint.create(request.sources if portable else [],target,request.before,delete_after)
-        if not portable:
-            with self.storage.index.connect(search=False) as db:
-                from services.task_recovery import write_checkpoint
-                write_checkpoint(db,(request.id,''),unsupported=True)
-        from services.crash_evidence import record_import,IMPORT_SOURCES
+        from services.crash_evidence import IMPORT_SOURCES
         request.source_kind=source_kind if source_kind in IMPORT_SOURCES else ('operation' if operation else self._source_kind(request.sources))
-        record_import(request.id,'queued',source=request.source_kind,count=len(request.sources),recovery=False)
-        self.requests[request.id]=request;self.waiting.append(request.id);self.changed.emit(request.id)
-        QTimer.singleShot(0,self._next);return request.id
+        self.requests[request.id]=request;self.waiting.append(request.id);self._track_active()
+        sources=tuple(request.sources)
+        portable=operation is None and all(isinstance(item,str) and not item.startswith(('http://','https://')) for item in sources)
+        from services.task_recovery import ImportCheckpoint
+        recovery=ImportCheckpoint(self.storage,request.id)
+        self._run_admission(request.id,'persist',recovery.create,sources if portable else (),target,None,delete_after,
+                            resolve_before=True,unsupported=not portable)
+        self.changed.emit(request.id)
+        return request.id
+
+    @property
+    def busy(self):
+        return bool(self.worker or self.waiting or self._pending_io or self._decisions
+                    or any(r.state=='stopping' for r in self.requests.values()))
+
+    def _track_active(self):
+        app=self.parent()
+        if not hasattr(app, '_active_import_queues'):
+            app._active_import_queues=set()
+        app._active_import_queues.add(self)
+
+    def _advance(self):
+        self._next()
+        if (self.worker is not None or self._pending_io
+                or any(r.state=='stopping' for r in self.requests.values())):
+            return
+        if self._closing or not self.busy:
+            getattr(self.parent(), '_active_import_queues', set()).discard(self)
+            if self._quit_deferred:
+                self._quit_deferred=False
+                self.parent().quit()
+
+    def _run_admission(self,rid,stage,function,*args,**kwargs):
+        future=self._admission.submit(function,*args,**kwargs)
+        self._pending_io[rid]=stage
+        future.add_done_callback(lambda done:self._io_completed.emit(rid,stage,done))
+
+    @Slot(str,str,object)
+    def _admission_result(self,rid,stage,result):
+        self._pending_io.pop(rid,None)
+        request=self.requests[rid]
+        if self._launch_id==rid:
+            self._launch_id=None
+        if stage=='persist':
+            if result.exception() is None:
+                request.before=result.result()
+                from services.crash_evidence import record_import
+                record_import(rid,'queued',source=request.source_kind,count=len(request.sources),recovery=False)
+                if request.state=='stopping':
+                    self._retire(request)
+            elif request.state=='stopping':
+                # create() is one transaction: a failed admission left nothing
+                # for the stop writer to retire. No worker can have started.
+                request.state='cancelled';request.sources.clear()
+            else:
+                request.state='failed';request.failed=1;request.sources.clear()
+                request.errors.append(str(result.exception()))
+            self.changed.emit(rid)
+        elif request.state=='waiting' and not self._closing:
+            error=result.exception()
+            if error is None:
+                header,position=result.result()
+                if getattr(self.storage, '_library_switching', False):
+                    request.state='interrupted';self.changed.emit(rid)
+                else:
+                    self._start_worker(request,header,position)
+            else:
+                request.state='interrupted'
+                request.phase=str(error)
+                from services.task_recovery import RecoveryWait
+                if isinstance(error,RecoveryWait):
+                    request.recovery_reason=request.phase
+                else:
+                    request.errors.append(request.phase)
+                self.changed.emit(rid)
+        self._advance()
 
     def _next(self):
-        if self.worker or self._closing:return
+        if self.worker or self._launch_id is not None or self._closing:return
         while self.waiting:
-            request=self.requests[self.waiting.popleft()]
-            if request.state!='waiting':continue
-            from fluent_ui.views.gallery_view import ImportThread
-            request.state='running';self.current=request.id
-            self._job_commit_paths.clear();self._job_commit_parents.clear()
-            position=request.target.insert_position
-            if request.before is not None:
-                position=next((i for i,e in enumerate(self.storage.index.content(request.target.parent_node))
-                               if (e['kind'],e['id'])==request.before),None)
+            rid=self.waiting[0];request=self.requests[rid]
+            if request.state!='waiting':
+                self.waiting.popleft();continue
+            if rid in self._pending_io:return
+            self.waiting.popleft()
+            self._launch_id=rid
             from services.task_recovery import ImportCheckpoint
-            recovery=ImportCheckpoint(self.storage,request.id)
-            with self.storage.index.connect(search=False) as db:
-                import json
-                row=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND unit_id=''",(request.id,)).fetchone()
-            header=json.loads(row[0]) if row else {}
-            if header.get('unsupported') and request.phase:
-                request.state='interrupted';request.phase='此任务需要重新提供来源，不能安全重放';self.worker=None;self.current=None
-                self.changed.emit(request.id);continue
-            from services.crash_evidence import record_import
-            source=request.source_kind if request.source_kind!='unknown' else self._source_kind(request.sources)
-            request.source_kind=source
-            record_import(request.id,'worker_create',source=source,recovery=bool(request.phase))
-            try:
-                worker=self.worker=ImportThread(request.sources,self.storage,request.target.parent_node,
-                    delete_after=request.delete_after,insert_position=position,parent=self)
-            except Exception:
-                # A Python exception here leaves no worker to emit finished/destroyed.
-                self.current=None
-                self._launch_failed(request,header,'worker_create')
-                continue
-            record_import(request.id,'worker_ready',source=source,recovery=bool(request.phase))
-            worker.job_id=request.id;worker.duplicate_resolver=lambda old,new:self._ask_duplicate(request,old,new)
-            worker.duplicate_batch_resolver=lambda candidates:self._ask_batch(request,candidates)
-            worker.operation=request.operation
-            worker.finish_storage = self._finish_storage
-            if header and not header.get('unsupported') and not header.get('delete_after'):
-                recovery.resuming=bool(request.phase)
-                worker.recovery=recovery
-            worker.progress.connect(lambda done,total,r=request:self._progress(r,done,total))
-            worker.stage.connect(lambda message,r=request:self._stage(r,message))
-            worker.committed.connect(self._committed, Qt.QueuedConnection)
-            worker.finished.connect(self._thread_finished, Qt.QueuedConnection)
-            worker.destroyed.connect(self._worker_destroyed)
-            app=self.parent()
-            if not hasattr(app, '_active_import_queues'):
-                app._active_import_queues=set()
-            app._active_import_queues.add(self)
-            self.changed.emit(request.id)
-            try:
-                worker.start(QThread.LowPriority)
-            except Exception:
-                # A wrapper can fail after native launch. Never dispose a live
-                # worker or commit its result twice; finished still owns it.
-                if worker.isRunning() or worker.isFinished():
-                    return
-            else:
-                if worker.isRunning() or worker.isFinished():
-                    return
-            # Native start can also return without creating a thread. Keep the
-            # normal destroyed -> advance boundary even for a never-started worker.
-            self._launch_failed(request,header,'worker_ready')
-            worker.deleteLater()
+            recovery=ImportCheckpoint(self.storage,rid)
+            self._run_admission(rid,'preflight',recovery.launch,request.target,request.before,resuming=bool(request.phase))
             return
+
+    def _start_worker(self,request,header,position):
+        from services.task_recovery import ImportCheckpoint
+        recovery=ImportCheckpoint(self.storage,request.id)
+        request.state='running';self.current=request.id
+        self._job_commit_paths.clear();self._job_commit_parents.clear()
+        from services.crash_evidence import record_import
+        source=request.source_kind if request.source_kind!='unknown' else self._source_kind(request.sources)
+        request.source_kind=source
+        record_import(request.id,'worker_create',source=source,recovery=bool(request.phase))
+        from fluent_ui.views.gallery_view import ImportThread
+        try:
+            worker=self.worker=ImportThread(request.sources,self.storage,request.target.parent_node,
+                delete_after=request.delete_after,insert_position=position,parent=self)
+        except Exception:
+            # A Python exception here leaves no worker to emit finished/destroyed.
+            self.current=None
+            self._launch_failed(request,header,'worker_create')
+            return
+        record_import(request.id,'worker_ready',source=source,recovery=bool(request.phase))
+        worker.job_id=request.id;worker.duplicate_resolver=lambda old,new:self._ask_duplicate(request,old,new)
+        worker.duplicate_batch_resolver=lambda candidates:self._ask_batch(request,candidates)
+        worker.operation=request.operation
+        worker.finish_storage = self._finish_storage
+        if header and not header.get('unsupported') and not header.get('delete_after'):
+            recovery.resuming=bool(request.phase)
+            worker.recovery=recovery
+        worker.progress.connect(lambda done,total,r=request:self._progress(r,done,total))
+        worker.stage.connect(lambda message,r=request:self._stage(r,message))
+        worker.committed.connect(self._committed, Qt.QueuedConnection)
+        worker.finished.connect(self._thread_finished, Qt.QueuedConnection)
+        worker.destroyed.connect(self._worker_destroyed)
+        self.changed.emit(request.id)
+        try:
+            worker.start(QThread.LowPriority)
+        except Exception:
+            # A wrapper can fail after native launch. Never dispose a live
+            # worker or commit its result twice; finished still owns it.
+            if worker.isRunning() or worker.isFinished():
+                return
+        else:
+            if worker.isRunning() or worker.isFinished():
+                return
+        # Native start can also return without creating a thread. Keep the
+        # normal destroyed -> advance boundary even for a never-started worker.
+        self._launch_failed(request,header,'worker_ready')
+        worker.deleteLater()
+        return
 
     def _launch_failed(self,request,header,stage):
         from services.crash_evidence import record_import
+        from services.task_recovery import ImportCheckpoint
         record_import(request.id,stage,'unexpected',source=request.source_kind)
         # No import ran. Keep the checkpoint and let the user retry local files.
         request.state='interrupted'
+        request.recovery_reason=ImportCheckpoint.resume_block_reason(header,())
         if header.get('unsupported'):
             request.state='waiting_source'
             request.phase='此任务需要重新提供来源，不能安全重放'
@@ -295,14 +353,10 @@ class ImportQueue(QObject):
         request_id=self.current
         self.worker=None;self.current=None
         self._settle_stop(self.requests[request_id])
-        self.parent()._active_import_queues.discard(self)
         # Start the next worker after the old QObject destructor returns.
         def advance():
             self.changed.emit(request_id)
-            if self._quit_deferred:
-                self.parent().quit()
-            else:
-                self._next()
+            self._advance()
         QTimer.singleShot(0,self,advance)
 
     def _finish_storage(self, worker):
@@ -387,21 +441,32 @@ class ImportQueue(QObject):
         return self._stop(request,recovery_only=request.stop_recovery_only)
 
     def _stop(self,request,*,recovery_only):
-        from fluent_ui.components.ocr_controls import on_ocr_commit
         rid=request.id
         if self.current==rid and self.worker:self.worker.cancel()
         # Wake pending decisions even if durable control is unavailable.
         request.state='stopping'
         request.stop_recovery_only=recovery_only
+        self._track_active()
         for key,(job,event,choice) in list(self._decisions.items()):
             if job==rid:
                 choice[0]='skip';event.set()
                 if key in self._dialogs:self._dialogs[key].abort()
                 self._pending_batches.pop(key,None)
-        try:request.stop_receipt=self.ocr.cancel_import(rid,recovery_only=recovery_only)
+        if self._pending_io.get(rid)=='persist':
+            # A delete written first would be a no-op and the later receipt
+            # could resurrect a cancelled request. Retire only after create.
+            self.changed.emit(rid)
+            return None
+        return self._retire(request)
+
+    def _retire(self,request):
+        from fluent_ui.components.ocr_controls import on_ocr_commit
+        rid=request.id
+        try:request.stop_receipt=self.ocr.cancel_import(rid,recovery_only=request.stop_recovery_only)
         except RuntimeError as exc:
             request.stop_receipt=None
             request.state='stop_failed';request.errors.append(str(exc));self.changed.emit(rid)
+            self._advance()
             return
         on_ocr_commit(request.stop_receipt,self,lambda _:self._settle_stop(request))
         self.changed.emit(rid)
@@ -416,6 +481,7 @@ class ImportQueue(QObject):
         else:
             request.state='stop_failed';request.errors.append(str(error))
         self.changed.emit(request.id)
+        QTimer.singleShot(0,self,self._advance)
 
     def _ask_duplicate(self,request,old,new):
         event=threading.Event();choice=['skip'];key=uuid.uuid4().hex
@@ -491,26 +557,30 @@ class ImportQueue(QObject):
         for dialog in tuple(self._dialogs.values()):dialog.abort()
 
     def defer_quit(self):
-        if self.worker is None:return False
+        if self.worker is None and not self._pending_io and not self.busy:return False
         if not self._quit_deferred:
             self._quit_deferred=True
             self._request_stop()
+            QTimer.singleShot(0,self,self._advance)
         return True
 
     def shutdown(self):
         self._request_stop()
-        worker=self.worker
-        if worker is None or worker.wait(0):return
-        # Normal app Quit is deferred above before teardown begins. Explicit
-        # synchronous teardown callers may delete this queue on return. Keep
-        # it alive until true thread exit without blocking paint/timer events.
-        loop=QEventLoop()
-        poll=QTimer();poll.setInterval(20)
-        def check():
-            if self.worker is not worker or worker.wait(0):loop.quit()
-        poll.timeout.connect(check);poll.start()
-        try:loop.exec(QEventLoop.ExcludeUserInputEvents)
-        finally:poll.stop()
+        def idle():
+            return (self.worker is None and not self._pending_io
+                    and not any(r.state=='stopping' for r in self.requests.values()))
+        if not idle():
+            # Continue dispatching timers and publication receipts during
+            # explicit teardown, without accepting new input.
+            loop=QEventLoop()
+            poll=QTimer();poll.setInterval(20)
+            def check():
+                if idle():loop.quit()
+            poll.timeout.connect(check);poll.start()
+            try:loop.exec(QEventLoop.ExcludeUserInputEvents)
+            finally:poll.stop()
+        self._admission.shutdown(wait=False)
+        getattr(self.parent(), '_active_import_queues', set()).discard(self)
 
 
 def import_queue(storage):

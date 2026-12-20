@@ -86,13 +86,59 @@ class ImportCheckpoint:
         with self.index.connect(search=False) as db:
             write_checkpoint(db, (self.id, ''), notification_dismissed=dismissed)
 
-    def create(self, sources, target, before, delete_after):
+    def create(self, sources, target, before, delete_after, *, resolve_before=False, unsupported=False):
         value = dict(sources=[str(Path(s).absolute()) for s in sources], parent=target.parent_node, before=before,
                      position=0 if target.insert_position is None else target.insert_position,
                      delete_after=delete_after, planned=False)
         with self.index.connect(search=False) as db:
+            if resolve_before and target.insert_position is not None and target.insert_position >= 0:
+                row = db.execute(
+                    "SELECT resource_id,node_id FROM content WHERE parent_id=? ORDER BY position LIMIT 1 OFFSET ?",
+                    (target.parent_node or ROOT, target.insert_position)).fetchone()
+                if row:
+                    before = ('resource',row[0]) if row[0] else ('node',row[1])
+                    value['before'] = before
+            if unsupported:
+                value['unsupported'] = True
             db.execute('INSERT INTO task_checkpoints VALUES (?,?,?,?)',
                        (self.id, '', 'import', json.dumps(value, ensure_ascii=False)))
+        return before
+
+    @staticmethod
+    def resume_block_reason(header, units):
+        if not header:
+            return '未找到可靠的恢复清单'
+        if header.get('unsupported'):
+            return '此任务需要重新提供来源，不能安全重放'
+        if header.get('delete_after'):
+            return '删除来源任务需人工核对，不能自动重放'
+        if any(unit.get('state')=='uncertain' for unit in units):
+            return '保留两者、替换或删除来源的执行结果需人工核对，不能自动重放'
+        return ''
+
+    def launch(self, target, before, *, resuming=False):
+        """Check the previously committed manifest and resolve its anchor off the GUI."""
+        with self.index.connect(search=False) as db:
+            db.execute('BEGIN')
+            row=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND unit_id='' AND kind='import'",
+                           (self.id,)).fetchone()
+            if not row:
+                raise RecoveryWait('未找到可靠的恢复清单')
+            header=json.loads(row[0])
+            if resuming:
+                reason=self.resume_block_reason(header,self._read_units(db,self.id))
+                if reason:
+                    raise RecoveryWait(reason)
+            position=target.insert_position
+            if before is not None:
+                column='resource_id' if before[0]=='resource' else 'node_id'
+                row=db.execute(f'SELECT position FROM content WHERE parent_id=? AND {column}=?',
+                               (target.parent_node,before[1])).fetchone()
+                position=(db.execute('SELECT COUNT(*) FROM content WHERE parent_id=? AND position<?',
+                                     (target.parent_node,row[0])).fetchone()[0] if row else None)
+        if resuming and header.get('notification_dismissed'):
+            self.dismiss_notification(False)
+        return header,position
 
     @staticmethod
     def _read_units(db,job_id):

@@ -90,7 +90,9 @@ def test_unsupported_resume_does_not_construct_an_orphan_worker(surface):
     rid=q.submit(['http://127.0.0.1/never-accessed.png'],ImportTarget(surface.parent),surface.g)
     q.requests[rid].phase='restored'
     q._next()
-    assert q.requests[rid].state=='interrupted' and q.worker is None
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda:q.requests[rid].state=='interrupted' and not q.busy)
+    assert q.worker is None
     assert not q.findChildren(ImportThread)
 
 
