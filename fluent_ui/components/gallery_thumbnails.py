@@ -120,7 +120,9 @@ class GalleryThumbnails(QObject):
             if key in active_keys:
                 continue
             self.serial += 1
-            task = _ThumbnailLoadTask(path, tier, self.serial, frame, cache_file=str(disk), crop=crop)
+            stamp = self.revisions.get(path)
+            task = _ThumbnailLoadTask(path, tier, self.serial, frame, cache_file=str(disk), crop=crop,
+                                      source_stamp=stamp if stamp != (0, 0) else None)
             task.signals.finished.connect(self.completed)
             self.running[self.serial] = (key, task)
             _thumbnail_pool.start(task, 1)

@@ -23,7 +23,8 @@ def test_resource_drag_cannot_reenter_while_native_loop_dispatches_mouse_moves(t
             QApplication.sendEvent(card, move())
         return False
     monkeypatch.setattr('services.external_drag.execute_resource_drag', execute)
-    card._drag_start_pos = QPoint(2, 2)
+    QApplication.sendEvent(card, QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(2, 2), QPointF(2, 2),
+                                                Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
     QApplication.sendEvent(card, move())
     assert len(calls) == 1, 'one physical press must create exactly one OLE drag'
     assert card._drag_start_pos is None

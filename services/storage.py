@@ -14,6 +14,7 @@ from pathlib import Path
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 from services.library_index import LibraryIndex, ROOT
+from services.resource_identity import DeletionReview, file_stamp, source_path_key
 from services.resource_import import ResourceImporter, ImportTarget
 from services.exchange_icons import IMAGE_SUFFIXES, resolve_icon_path, portable_icon_path
 
@@ -34,6 +35,10 @@ class RecentEvents(QObject):
 
 class UnseenEvents(QObject):
     changed = Signal()
+
+
+class TagEvents(QObject):
+    changed = Signal(object)  # distinct changed tag texts, after commit
 
 
 class StorageService:
@@ -73,12 +78,16 @@ class StorageService:
         self._recent_events = RecentEvents()
         self.recent_changed = self._recent_events.changed
         self.usage_changed = self._recent_events.usage_changed
+        self._tag_events = TagEvents()
+        self.tags_changed = self._tag_events.changed
         self._sync_key_index = None
         self._sync_index_lock = threading.RLock()
         self._sync_index_event = threading.Event()
         self._sync_index_event.set()
         self._sync_index_building = False
         self._deleted_during_sync_build = set()
+        from weakref import WeakValueDictionary
+        self._cover_intents = WeakValueDictionary()
         self.import_listeners = []
         self.import_context = threading.local()
         self.importer = ResourceImporter(self)
@@ -205,26 +214,8 @@ class StorageService:
         traversed the entire category tree and opened connections for every
         category twice, even when this image belonged to no category.
         """
-        record = self.index.resource(filepath)
-        if not record:
-            return []
-        with self.index.connect() as db:
-            parents = [row[0] for row in db.execute(
-                'SELECT parent_id FROM content WHERE resource_id=? AND parent_id!=?',
-                (record['id'], ROOT))]
-        if not parents:
-            return []
-        nodes = {node['id']: node for node in self.index.nodes()}
-        result = []
-        for parent in parents:
-            trail, positions = [], []
-            while parent != ROOT:
-                node = nodes[parent]
-                trail.append(node['name'].replace('%', '%25').replace('/', '%2F'))
-                positions.append(node['position'])
-                parent = node['parent_id'] or ROOT
-            result.append((tuple(reversed(positions)), ' / '.join(reversed(trail))))
-        return [label for _, label in sorted(result)]
+        _, categories = self.index.preview_snapshot(filepath)
+        return list(categories)
 
     def get_image_to_categories_map(self):
         result = {}
@@ -315,7 +306,11 @@ class StorageService:
         return sum(self.add_image_to_category(p, category_name) == 'success' for p in filepaths)
 
     def remove_images_from_category(self, filepaths, category_name):
-        return sum(self.remove_image_from_category(p, category_name) for p in filepaths)
+        return len(self.remove_resource_memberships(
+            (self._resource_id(path) for path in filepaths), self.resolve_category(category_name)))
+
+    def remove_resource_memberships(self, resource_ids, node_id):
+        return self.index.remove_memberships(resource_ids, node_id)
 
     # ------------------------------------------------------------------
     # Node-level navigation: the UI works with stable node IDs and the real
@@ -381,13 +376,20 @@ class StorageService:
         visit(ROOT, 0, [])
         return result
 
-    def node_counts(self):
+    def node_counts(self, node_ids=None):
         """resource / child totals per node, computed in one pass."""
         stats = {}
         with self.index.connect() as db:
-            for parent_id, resource_count, child_count in db.execute(
+            if node_ids is None:
+                rows = db.execute(
                     "SELECT parent_id, SUM(resource_id IS NOT NULL), SUM(node_id IS NOT NULL) "
-                    "FROM content GROUP BY parent_id"):
+                    "FROM content GROUP BY parent_id")
+            else:
+                rows = ((node_id, *db.execute(
+                    "SELECT SUM(resource_id IS NOT NULL), SUM(node_id IS NOT NULL) "
+                    "FROM content WHERE parent_id=?", (node_id,)).fetchone())
+                        for node_id in dict.fromkeys(node_ids))
+            for parent_id, resource_count, child_count in rows:
                 stats[parent_id] = {"resources": resource_count or 0, "children": child_count or 0}
         return stats
 
@@ -397,8 +399,8 @@ class StorageService:
     def rename_node(self, node_id, name):
         self.index.update_node(node_id, name=name)
 
-    def delete_node(self, node_id):
-        return self.index.delete_node(node_id)
+    def delete_node(self, node_id, *, report_parent=False):
+        return self.index.delete_node(node_id, report_parent=report_parent)
 
     def move_node(self, node_id, parent_id, position=None):
         if self._drag_order_active('node'):
@@ -408,14 +410,26 @@ class StorageService:
 
     def move_nodes(self, node_ids, parent_id, position=None):
         node_ids=list(node_ids)
-        changed=self.index.move_nodes(node_ids, parent_id, position)
-        self._drag_order_completed(changed,'node')
+        reordered, changed_parents = self.index.move_nodes(
+            node_ids, parent_id, position, report_parents=True)
+        self._drag_order_completed(reordered, 'node')
+        return changed_parents
 
     def set_content_order(self, node_id, entries):
         """entries: [{'kind': 'resource'|'node', 'id': ...}] in the wanted order."""
         with self.lock:
             changed=self.index.set_order(node_id or ROOT, [(e["kind"], e["id"]) for e in entries])
             self._drag_order_completed(changed,'resource')
+
+    def move_resource_block(self, parent, resource_ids, **placement):
+        with self.lock:
+            changed = self.index.move_resource_block(parent, resource_ids, **placement)
+            self._drag_order_completed(changed, 'resource')
+            return changed
+
+    def move_content_blocks_to_edge(self, groups, *, front):
+        with self.lock:
+            return self.index.move_content_blocks_to_edge(groups, front=front)
 
     def _drag_order_active(self,kind):
         if not self.config.get('reorder_sound_enabled',False):return False
@@ -434,10 +448,18 @@ class StorageService:
         with self.index.connect(search=False) as db:
             return {row[0] for row in db.execute('SELECT resource_id FROM resource_unseen')}
 
-    def mark_resource_seen(self, resource_id):
-        with self.index.connect(search=False) as db:
+    def mark_resource_seen(self, resource_id, *, index=None, cancel=None, valid=None, notify=True):
+        index = self.index if index is None else index
+        with index.connect(search=False) as db:
+            if cancel is not None:
+                from services.index_transaction import begin_interactive
+                begin_interactive(db, cancel)
+            if valid is not None and not valid():
+                return None
             changed = db.execute('DELETE FROM resource_unseen WHERE resource_id=?', (resource_id,)).rowcount
-        if changed:self.unseen_changed.emit()
+        if changed and notify:
+            self.unseen_changed.emit()
+        return bool(changed)
 
     def clear_unseen_resources(self):
         with self.index.connect(search=False) as db:
@@ -462,7 +484,10 @@ class StorageService:
             if not node or node.get("icon"):return False
         if value and Path(value).suffix.lower() in IMAGE_SUFFIXES and Path(value).is_file():
             value = self._store_node_icon_file(value, frame=self.representative_frame(value, frame=frame), crop=self.representative_crop(value) if crop is _REPRESENTATIVE_CROP else crop)
-        return self.index.update_node(node_id, icon=value or "", only_if_empty=only_if_empty)
+        changed = self.index.update_node(node_id, icon=value or "", only_if_empty=only_if_empty)
+        if changed and not only_if_empty:
+            self._cover_intents.pop(node_id, None)
+        return changed
 
     def ensure_category_icon(self, node_id, path, *, on_error=None):
         if node_id in (None,ROOT) or not self.config.config.get('auto_category_icons',False):return False
@@ -509,9 +534,9 @@ class StorageService:
                 LEFT JOIN content c ON c.parent_id=scope.id AND c.resource_id IS NOT NULL
                 GROUP BY scope.ancestor""")}
 
-    def _store_node_icon_file(self, source, *, frame=0, crop=None):
+    def _store_node_icon_file(self, source, *, frame=0, crop=None, directory=None):
         import shutil
-        target_dir = Path(self.data_dir) / "category_icons"
+        target_dir = Path(directory) if directory is not None else Path(self.data_dir) / "category_icons"
         target_dir.mkdir(parents=True, exist_ok=True)
         from services.image_frames import is_animated, frame_at
         if is_animated(source) or crop:
@@ -551,19 +576,24 @@ class StorageService:
         path = resolve_icon_path(self.data_dir, value)
         return str(path) if Path(path).is_file() else None
 
-    def move_resources_to(self, filepaths, target_node, copy=True, source_node=None, position=None, sources=None):
+    def move_resources_to(self, filepaths, target_node, copy=True, source_node=None,
+                          position=None, sources=None, *, detailed=False):
         """Copy adds the target relation; Move also drops the source relation."""
+        filepaths = tuple(filepaths)
         with self.lock:
             ids = self.index.resource_ids(filepaths)
             source_ids = dict(zip(ids, (sources.get(path) for path in filepaths))) if sources else None
-            added=self.index.assign_memberships(ids, target_node or ROOT, copy=copy,
-                                                   source=source_node, position=position, sources=source_ids)
-        if filepaths:self.ensure_category_icon(target_node or ROOT,filepaths[0])
+            added, handled, parents = self.index.assign_memberships(
+                ids, target_node or ROOT, copy=copy, source=source_node, position=position,
+                sources=source_ids, detailed=True)
+        handled_ids = set(handled)
+        completed = [path for path, rid in zip(filepaths, ids) if rid in handled_ids]
+        icon_changed = bool(completed and self.ensure_category_icon(target_node or ROOT, completed[0]))
         from services.send_sound import completed_sound
         # This API represents an explicit existing-resource Copy/Move. Import
         # uses ResourceImporter/index directly and owns its own batch result.
         completed_sound(self.config,'category',copy and target_node not in (None,ROOT) and added>0)
-        return added
+        return (added, completed, parents, icon_changed) if detailed else added
 
     def representative_crop(self, resource):
         return self.index.representative_crop(resource)
@@ -580,6 +610,40 @@ class StorageService:
         record = self.index.resource(filepath)
         if record:
             self.index.set_resource_metadata(record["id"], values)
+
+    def edit_resource_representative(self, index, cancel, resource_id, relative_path, binding, version, frame, crop):
+        from concurrent.futures import CancelledError
+        from services.index_transaction import begin_interactive
+        with index.connect(search=False) as db:
+            begin_interactive(db, cancel)
+            row = db.execute("SELECT relative_path,metadata_json FROM resources WHERE id=?", (resource_id,)).fetchone()
+            if (index is not self.index or not row or row[0] != relative_path
+                    or not binding.unchanged(version)):
+                return None
+            try:
+                prior = json.loads(row[1] or "{}")
+            except ValueError:
+                prior = {}
+            if not isinstance(prior, dict):
+                prior = {}
+            updated = dict(prior)
+            if frame is None:
+                updated.pop("thumb_frame", None)
+            else:
+                updated["thumb_frame"] = frame
+            if crop is None:
+                updated.pop("thumb_crop", None)
+            else:
+                updated["thumb_crop"] = list(crop)
+            if updated == prior:
+                return False
+            if cancel.is_set():
+                raise CancelledError()
+            db.execute("UPDATE resources SET metadata_json=? WHERE id=?",
+                       (json.dumps(updated, ensure_ascii=False), resource_id))
+            if cancel.is_set():
+                raise CancelledError()
+        return True
 
     def all_tags(self):
         """Tag to usage count, used by the quick filter strip."""
@@ -622,11 +686,7 @@ class StorageService:
     def resources_in_subtree(self, node_id):
         """Unique resources for a committed category operation, one query."""
         with self.index.connect() as db:
-            rows = db.execute(
-                "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL "
-                "SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id) "
-                "SELECT DISTINCT r.* FROM resources r JOIN content c ON c.resource_id=r.id "
-                "JOIN tree t ON c.parent_id=t.id", (node_id,)).fetchall()
+            rows = self.index.subtree_resources(db, node_id)
         return [dict(row) for row in rows]
 
     def count_tags(self, tag_texts):
@@ -636,47 +696,93 @@ class StorageService:
                 counts[tag] = counts.get(tag, 0) + 1
         return counts
 
-    def rename_tag(self, old, new):
+    def _write_tag_edit(self, index, transform, **kwargs):
+        changed_names = set()
+
+        def record_delta(old):
+            new = transform(old)
+            if new != old:
+                changed_names.update(set(self.parse_tags(old)) ^ set(self.parse_tags(new)))
+            return new
+
+        changed_ids = index.edit_tags(record_delta, **kwargs)
+        return changed_ids, frozenset(changed_names)
+
+    def publish_tag_edit(self, changed_ids, changed_names):
+        if changed_ids and changed_names:
+            self.tags_changed.emit(changed_names)
+
+    def _commit_tags(self, transform, **kwargs):
+        changed_ids, changed_names = self._write_tag_edit(self.index, transform, **kwargs)
+        self.publish_tag_edit(changed_ids, changed_names)
+        return changed_ids
+
+    def rename_tag(self, old, new, *, order=None):
         """Rename one tag on every resource that carries it; files untouched."""
         new = (new or '').strip()
         if not old or not new or old == new or any(ch.isspace() for ch in new):
-            return 0
-        changed = 0
-        for record in self.index.resources():
-            tags = self.parse_tags(record['tags'])
-            if old not in tags:
-                continue
-            renamed = list(dict.fromkeys(new if tag == old else tag for tag in tags))
-            self.index.set_search_fields(record['id'], tags=self.serialize_tags(renamed))
-            changed += 1
-        return changed
+            return ()
 
-    def delete_tags(self, names):
+        def rename(current):
+            tags = self.parse_tags(current)
+            if old not in tags:
+                return current
+            return self.serialize_tags(dict.fromkeys(new if tag == old else tag for tag in tags))
+
+        return self._commit_tags(rename, order=order)
+
+    def delete_tags(self, names, *, order=None):
         """Drop the tag relation everywhere; no resource is removed."""
         wanted = {str(name) for name in names}
         if not wanted:
-            return 0
-        changed = 0
-        for record in self.index.resources():
-            tags = self.parse_tags(record['tags'])
+            return ()
+
+        def remove(current):
+            tags = self.parse_tags(current)
             if not wanted.intersection(tags):
-                continue
-            kept = [tag for tag in tags if tag not in wanted]
-            self.index.set_search_fields(record['id'], tags=self.serialize_tags(kept))
-            changed += 1
-        return changed
+                return current
+            return self.serialize_tags(tag for tag in tags if tag not in wanted)
+
+        return self._commit_tags(remove, order=order)
+
+    def _tag_edit_transform(self, add=(), remove=(), replace=None):
+        additions = self.parse_tags(self.serialize_tags(add))
+        removals = set(self.parse_tags(self.serialize_tags(remove)))
+        if not additions and not removals and replace is None:
+            return None
+        replacement = self.serialize_tags(replace) if replace is not None else None
+
+        def apply(current):
+            if replacement is not None:
+                return replacement
+            before = self.parse_tags(current)
+            after = [tag for tag in before if tag not in removals]
+            after.extend(tag for tag in additions if tag not in before and tag not in removals)
+            return current if after == before else self.serialize_tags(after)
+
+        return apply
+
+    def edit_resource_tags(self, resources, *, add=(), remove=(), replace=None):
+        """One commit for the whole selection, including mixed dialog edits."""
+        resources = tuple(dict.fromkeys(resources))
+        apply = self._tag_edit_transform(add, remove, replace)
+        if not resources or apply is None:
+            return ()
+        return self._commit_tags(apply, resources=resources)
+
+    def write_queued_tag_drop(self, index, cancelled, resource_ids, tags, *, subtree=None):
+        """Worker side only. The GUI publishes the committed delta afterward."""
+        apply = self._tag_edit_transform(add=tags)
+        return self._write_tag_edit(index, apply, resources=resource_ids,
+                                    cancelled=cancelled, known_tags=tags, subtree=subtree)
 
     def apply_tags(self, filepaths, tags, mode="add"):
-        """mode: add appends, remove deletes, replace overwrites."""
-        for path in filepaths:
-            existing = self.get_image_keywords(path)
-            if mode == "add":
-                result = self.merge_tags(existing, self.serialize_tags(tags))
-            elif mode == "remove":
-                result = self.remove_tags(existing, self.serialize_tags(tags))
-            else:
-                result = self.serialize_tags(tags)
-            self.set_image_keywords(path, result)
+        """Accept resource IDs or legacy paths; return only changed resource IDs."""
+        if mode == "add":
+            return self.edit_resource_tags(filepaths, add=tags)
+        if mode == "remove":
+            return self.edit_resource_tags(filepaths, remove=tags)
+        return self.edit_resource_tags(filepaths, replace=tags)
 
     def get_all_category_icons(self):
         nodes = {n['id']: n for n in self.index.nodes()}
@@ -771,20 +877,35 @@ class StorageService:
         return [self.index.absolute_path(row) for row in self.frequent_records(limit, now=now)]
 
     def add_recent_image(self, filepath, limit=None, *, resource_id=None, used_at=None):
+        # Existing Recent-only callers are supported without creating usage.
         count_use = resource_id is not None and used_at is not None
         if resource_id is None:
             resource_id = self._resource_id(filepath)
-        with self.index.connect() as db:
-            # An already prepared image may have been deleted while it was sent.
-            # Write against its captured stable ID, never the new owner of the path.
-            written = db.execute(
-                'INSERT INTO recent SELECT id,? FROM resources WHERE id=? '
-                'ON CONFLICT(resource_id) DO UPDATE SET used_at=MAX(recent.used_at,excluded.used_at)',
-                (used_at if count_use else time.time_ns(), resource_id)).rowcount
-            if not written:
+        self._record_recent_activity((resource_id,), limit,
+                                     used_at=used_at if count_use else time.time_ns(),
+                                     count_use=count_use)
+
+    def record_resource_usage(self, resource_ids, limit=None, *, used_at):
+        """Persist one accepted gesture against stable IDs and signal only after commit."""
+        self._record_recent_activity(tuple(dict.fromkeys(resource_ids)), limit,
+                                     used_at=used_at, count_use=True)
+
+    def _record_recent_activity(self, resource_ids, limit, *, used_at, count_use):
+        changed = False
+        with self.index.connect(change='history') as db:
+            for resource_id in resource_ids:
+                # Never resolve again by path: deletion/replacement while the
+                # usage worker waits must not add usage for a new path owner.
+                written = db.execute(
+                    'INSERT INTO recent SELECT id,? FROM resources WHERE id=? '
+                    'ON CONFLICT(resource_id) DO UPDATE SET used_at=MAX(recent.used_at,excluded.used_at)',
+                    (used_at, resource_id)).rowcount
+                if written:
+                    changed = True
+                    if count_use:
+                        self.index.increment_usage(db, resource_id, used_at)
+            if not changed:
                 return
-            if count_use:
-                self.index.increment_usage(db, resource_id, used_at)
             db.execute('DELETE FROM recent WHERE resource_id NOT IN (SELECT resource_id FROM recent ORDER BY used_at DESC LIMIT ?)',
                        (limit if limit is not None else self._get_recent_limit(),))
         self.recent_changed.emit()
@@ -796,7 +917,7 @@ class StorageService:
             return {r[0]: r[1] for r in db.execute('SELECT md5,image_path FROM image_features WHERE md5 IS NOT NULL')}
 
     def _save_hashes(self, strict=False):
-        with self.index.connect() as db:
+        with self.index.connect(search=False) as db:
             db.executemany('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
                            [(filename, md5) for md5, filename in self._hashes_cache.items()])
 
@@ -805,7 +926,6 @@ class StorageService:
 
     def replace_normalized(self,existing,normalized):
         """Keep catalog identity. Stage bytes before atomic replacement and roll back on failure."""
-        import shutil
         data,ext,digest=normalized
         with self.lock:
             record=self.index.resource(existing)
@@ -816,37 +936,42 @@ class StorageService:
             if target!=old and target.exists():target=old.with_name(uuid.uuid4().hex+ext)
             stage=old.with_name('.'+uuid.uuid4().hex+'.new')
             backup=old.with_name('.'+uuid.uuid4().hex+'.old')
-            replaced=False;restored=False
-            try:
-                with stage.open('wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
-                if target==old:shutil.copy2(old,backup)
-                os.replace(stage,target);replaced=True
-                state=self.index._ocr_state(record)
-                state.update(source=None,revision=state.get('revision',0)+1)
-                if not state.get('manual'):state.update(status='unrecognized',error='')
-                metadata=json.loads(record.get('metadata_json') or '{}');metadata.pop('thumb_frame',None);metadata.pop('thumb_crop',None);metadata.pop('animation',None)
-                with self.index.connect() as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    db.execute('UPDATE resources SET relative_path=?,status=\'normal\',ocr_text=?,ocr_state_json=?,metadata_json=? WHERE id=?',
-                        (self.index.relative_path(target),record['ocr_text'] if state.get('manual') else '',json.dumps(state,ensure_ascii=False),json.dumps(metadata,ensure_ascii=False),record['id']))
-                    db.execute('DELETE FROM image_features WHERE image_path=?',(self._to_filename(str(old)),))
-                    db.execute('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
-                        (self._to_filename(str(target)),digest))
-                restored=True
-                if target!=old:old.unlink()
-                old_name=self._to_filename(str(old))
-                self._hashes_cache={k:v for k,v in self._hashes_cache.items() if v!=old_name}
-                self._hashes_cache[digest]=self._to_filename(str(target))
-                self._sync_key_index=None;self._images_dirty=True
-                return str(target)
-            except Exception:
-                if replaced and not restored:
-                    if target==old:os.replace(backup,old)
-                    else:target.unlink(missing_ok=True)
-                raise
-            finally:
-                stage.unlink(missing_ok=True)
-                if restored or not replaced:backup.unlink(missing_ok=True)
+            with self.index.changing_resource_binding(record['id']):
+                return self._publish_replacement(record, old, target, stage, backup, data, digest)
+
+    def _publish_replacement(self, record, old, target, stage, backup, data, digest):
+        import shutil
+        replaced = restored = False
+        try:
+            with stage.open('wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+            if target==old:shutil.copy2(old,backup)
+            os.replace(stage,target);replaced=True
+            state=self.index._ocr_state(record)
+            state.update(source=None,revision=state.get('revision',0)+1)
+            if not state.get('manual'):state.update(status='unrecognized',error='')
+            metadata=json.loads(record.get('metadata_json') or '{}');metadata.pop('thumb_frame',None);metadata.pop('thumb_crop',None);metadata.pop('animation',None)
+            with self.index.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('UPDATE resources SET relative_path=?,status=\'normal\',ocr_text=?,ocr_state_json=?,metadata_json=? WHERE id=?',
+                    (self.index.relative_path(target),record['ocr_text'] if state.get('manual') else '',json.dumps(state,ensure_ascii=False),json.dumps(metadata,ensure_ascii=False),record['id']))
+                db.execute('DELETE FROM image_features WHERE image_path=?',(self._to_filename(str(old)),))
+                db.execute('INSERT INTO image_features(image_path,md5) VALUES (?,?) ON CONFLICT(image_path) DO UPDATE SET md5=excluded.md5',
+                    (self._to_filename(str(target)),digest))
+            restored=True
+            if target!=old:old.unlink()
+            old_name=self._to_filename(str(old))
+            self._hashes_cache={k:v for k,v in self._hashes_cache.items() if v!=old_name}
+            self._hashes_cache[digest]=self._to_filename(str(target))
+            self._sync_key_index=None;self._images_dirty=True
+            return str(target)
+        except Exception:
+            if replaced and not restored:
+                if target==old:os.replace(backup,old)
+                else:target.unlink(missing_ok=True)
+            raise
+        finally:
+            stage.unlink(missing_ok=True)
+            if restored or not replaced:backup.unlink(missing_ok=True)
 
     def save_image(self, qimage, target=None):
         return self.importer.image(qimage, target or ImportTarget())
@@ -864,17 +989,77 @@ class StorageService:
         self.availability.refresh()
 
     def rebind_resource(self, resource_id, path):
-        resource = self.index.resource(resource_id)
-        if not resource:
-            raise KeyError(resource_id)
-        self.index.rebind(resource_id, path)
-        self._remove_feature_record(resource['filename'])
-        self._hashes_cache = self._load_hashes()
-        self._sync_key_index = None
+        # Restore the existing identity, never import a second catalog row.
+        target = Path(path).resolve(strict=True)
+        copied = False
+        with self.lock:
+            record = self.index.resource_by_id(resource_id)
+            if not record:
+                raise KeyError(resource_id)
+            try:
+                self.index.relative_path(target)
+            except ValueError:
+                target = self._stage_external_rebind(target)
+                copied = True
+            committed = False
+            try:
+                with self.index.changing_resource_binding(resource_id), self._sync_index_lock:
+                    filename = record['filename']
+                    with self.index.connect() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        self.index.rebind(resource_id, target, connection=db)
+                        old = db.execute('SELECT md5 FROM image_features WHERE image_path=?', (filename,)).fetchone()
+                        db.execute('DELETE FROM image_features WHERE image_path=?', (filename,))
+                        old_hash = old[0] if old else None
+                        alternate = (self._feature_replacement(db, 'md5', old_hash)
+                                     if old_hash and self._hashes_cache.get(old_hash) == filename else None)
+                    committed = True
+                    # Transient hash aliases can point to the same filename even
+                    # when only one key was persisted in image_features.
+                    for key in [key for key, name in self._hashes_cache.items() if name == filename]:
+                        self._hashes_cache.pop(key, None)
+                    if alternate is not None:
+                        self._hashes_cache[old_hash] = alternate
+                    self._sync_key_index = None
+                    if self._sync_index_building:
+                        self._deleted_during_sync_build.add(filename)
+            except Exception:
+                if copied and not committed:
+                    target.unlink(missing_ok=True)
+                raise
         backfill = getattr(self, 'animation_backfill', None)
         if backfill is not None:
             backfill.requested.emit(resource_id)
             backfill.changed.emit({resource_id: None})
+        return self.index.absolute_path({'relative_path': self.index.relative_path(target)})
+
+    def _stage_external_rebind(self, source):
+        # Publish complete bytes before the transaction without overwriting another file.
+        from tempfile import NamedTemporaryFile
+        data, ext, _, _ = self._normalized_media(source.read_bytes(), source_path=source)
+        committed_path = Path(self.images_dir) / ('rebind-' + uuid.uuid4().hex + ext)
+        with NamedTemporaryFile(dir=self.images_dir, suffix='.new', delete=False) as stream:
+            stage = Path(stream.name)
+            try:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            except Exception:
+                stream.close()
+                stage.unlink(missing_ok=True)
+                raise
+        try:
+            # Reserve an exclusive name before replacing our own empty file.
+            with committed_path.open('xb'):
+                pass
+            try:
+                stage.replace(committed_path)
+            except Exception:
+                committed_path.unlink(missing_ok=True)
+                raise
+            return committed_path
+        finally:
+            stage.unlink(missing_ok=True)
 
     def forget_resource(self, resource_id):
         with self.lock:
@@ -885,15 +1070,22 @@ class StorageService:
             self._prune_deleted_cache_entries({resource['filename']})
             return True
 
-    def _forget_resource(self, resource):
+    def _forget_resource(self, resource, *, require_missing=False):
         filename = resource['filename']
-        with self._sync_index_lock:
+        with self.index.changing_resource_binding(resource['id']), self._sync_index_lock:
             replacements = []
             with self.index.connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 parents = {row[0] for row in db.execute('SELECT parent_id FROM content WHERE resource_id=?',
                                                         (resource['id'],))}
                 keys = db.execute('SELECT md5,sync_key FROM image_features WHERE image_path=?', (filename,)).fetchone()
+                if require_missing:
+                    # Acquiring the SQLite writer may have waited behind an
+                    # import. Recheck after admission, immediately before DELETE.
+                    from services.i18n import t
+                    from services.resource_availability import resource_file_present
+                    if resource_file_present(self.index.absolute_path(resource)):
+                        raise ValueError(t('文件已恢复，本次未删除。请重新确认。'))
                 if not self.index.forget_resource(resource['id'], connection=db):
                     raise KeyError(resource['id'])
                 db.execute('DELETE FROM image_features WHERE image_path=?', (filename,))
@@ -924,11 +1116,31 @@ class StorageService:
                 for key in [key for key, name in self._sync_key_index.items() if name in filenames]:
                     self._sync_key_index.pop(key)
 
-    def delete_images_batch(self, filepaths, progress_callback=None, cancel_check=None, *, expected_ids=None):
+    def review_resource_deletion(self, resource_ids):
+        """Capture the exact row and medium to be described in the prompt."""
+        from services.resource_availability import resource_file_present
+        from services.i18n import t
+        with self.lock:
+            index = self.index
+            reviews = []
+            for record in index.resource_records(resource_ids):
+                path = index.absolute_path(record)
+                existing = resource_file_present(path)
+                stamp = file_stamp(path) if existing else None
+                if existing and stamp is None:
+                    raise OSError(t('准备删除时资源已变更，请重新选择。'))
+                reviews.append(DeletionReview(index, record['id'], path, stamp))
+            return tuple(reviews)
+
+    def delete_images_batch(self, filepaths, progress_callback=None, cancel_check=None, *,
+                            expected_ids=None, reviews=None):
         from services.recycle_bin import recycle_file
         from services.resource_availability import resource_file_present
+        from services.i18n import t
         paths = list(dict.fromkeys(filepaths))
         expected_ids = set(expected_ids) if expected_ids is not None else None
+        reviewed = ({source_path_key(review.path): review for review in reviews}
+                    if reviews is not None else None)
         result = dict(requested=len(paths), deleted=0, missing_cleaned=0, failed=0,
                       cancelled=0, unprocessed=0, failure_details={}, removed_paths=[], affected_parents=set())
         removed_names=set()
@@ -938,25 +1150,38 @@ class StorageService:
                 break
             try:
                 with self.lock:
-                    resource = self.index.resource(path)
+                    review = reviewed.get(source_path_key(path)) if reviewed is not None else None
+                    if reviewed is not None and (review is None or review.catalog is not self.index):
+                        raise ValueError(t('所选表情或图库已变更，请重新核对。'))
+                    resource = (self.index.resource_by_id(review.resource_id) if review is not None
+                                else self.index.resource(path))
                     if not resource:
                         raise ValueError('Resource is not owned by this library')
                     if expected_ids is not None and resource['id'] not in expected_ids:
                         raise ValueError('Resource identity changed after deletion confirmation')
                     absolute = self.index.absolute_path(resource)
-                    existed=resource_file_present(absolute)
-                    if existed:
-                        recycle_file(absolute, self.library_root)
-                        if resource_file_present(absolute):
-                            raise OSError('The original file is still present after recycling')
-                    try:
-                        parents=self._forget_resource(resource)
-                    except Exception:
-                        # Recycling can succeed before a catalog write fails.
-                        # Revalidate the surviving record as missing in that case.
-                        try:self.availability.exists(resource['id'], revalidate=True)
-                        except (OSError, sqlite3.Error):pass
-                        raise
+                    with self.index.changing_resource_binding(resource['id']):
+                        existed=resource_file_present(absolute)
+                        if review is not None:
+                            if source_path_key(absolute) != source_path_key(review.path):
+                                raise ValueError(t('已核对的表情路径发生变化，请重新核对。'))
+                            if review.stamp is None and existed:
+                                raise ValueError(t('文件已恢复，本次未删除。请重新确认。'))
+                            if review.stamp is not None and (not existed or file_stamp(absolute) != review.stamp):
+                                raise ValueError(t('已核对的表情文件发生变化，本次未删除。'))
+                        if existed:
+                            recycle_file(absolute, self.library_root)
+                            if resource_file_present(absolute):
+                                raise OSError('The original file is still present after recycling')
+                        try:
+                            parents = self._forget_resource(resource, require_missing=True) if (
+                                review is not None and review.stamp is None) else self._forget_resource(resource)
+                        except Exception:
+                            # Recycling can succeed before a catalog write fails.
+                            # Revalidate the surviving record as missing in that case.
+                            try:self.availability.exists(resource['id'], revalidate=True)
+                            except (OSError, sqlite3.Error):pass
+                            raise
                     removed_names.add(resource['filename'])
                     result['removed_paths'].append(absolute)
                     result['affected_parents'].update(parents)
@@ -981,7 +1206,7 @@ class StorageService:
     def _persist_sync_key(self, filename, sync_key, file_size, mtime_ns, md5_val=None, strict=False):
         """持久化 sync_key 及其文件状态校验字段到 SQLite features.db"""
         try:
-            with self.index.connect() as conn:
+            with self.index.connect(search=False) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT INTO image_features (image_path, sync_key, file_size, mtime_ns, md5)
@@ -1001,7 +1226,7 @@ class StorageService:
     def _remove_feature_record(self, filename):
         """从 features.db 移除失效文件的特征记录"""
         try:
-            with self.index.connect() as conn:
+            with self.index.connect(search=False) as conn:
                 conn.execute("DELETE FROM image_features WHERE image_path = ?", (os.path.basename(filename),))
                 conn.commit()
         except Exception as e:
@@ -1097,7 +1322,7 @@ class StorageService:
 
                 if records_to_update:
                     try:
-                        with self._sync_index_lock, self.index.connect() as conn:
+                        with self._sync_index_lock, self.index.connect(search=False) as conn:
                             cursor = conn.cursor()
                             cursor.executemany("""
                                 INSERT INTO image_features (image_path, sync_key, file_size, mtime_ns)
@@ -1384,48 +1609,54 @@ class StorageService:
         return data_bytes, fmt, False
 
     @_storage_locked
+    def _normalized_media(self, data_bytes, *, source_path=None, pil_source=None, on_decoded=None):
+        clean_img = None
+        if pil_source is not None:
+            img = pil_source
+            is_animated = False
+            final_ext = '.png'
+        else:
+            norm_bytes, norm_fmt, is_norm_animated = self._convert_source_to_standard_bytes(data_bytes, source_path)
+            img = Image.open(io.BytesIO(norm_bytes))
+            decoded_animated = bool(getattr(img, "is_animated", False))
+            is_animated = decoded_animated or is_norm_animated
+            final_ext = '.gif' if is_animated else '.png'
+
+        if on_decoded is not None:
+            on_decoded(decoded_animated if pil_source is None else False)
+
+        # 步骤 2：清洗与编码
+        if is_animated:
+            # 动态资源（GIF）保留原始帧与透明通道，对转换后的最终 GIF 执行哈希
+            final_bytes = norm_bytes
+            file_hash = self._calculate_bytes_hash(final_bytes)
+        else:
+            # 静态资源（静态 WebP/PNG/JPG/BMP 等）
+            if img.mode != 'RGBA':
+                img = img.convert('RGBA')
+
+            clean_img = Image.new('RGBA', img.size)
+            clean_img.paste(img, (0, 0))
+
+            output_io = io.BytesIO()
+            clean_img.save(output_io, format="PNG", optimize=True)
+            final_bytes = output_io.getvalue()
+            final_ext = '.png'
+
+            # 语义钉死：写入 image_features.md5 的值一律是 file_md5
+            file_hash = self._calculate_bytes_hash(final_bytes)
+
+        return final_bytes, final_ext, file_hash, clean_img
+
     def _standardize_and_save(self, data_bytes, original_ext, source_path=None, pil_source=None, strict=False, force_new=False, on_decoded=None):
         from services.crash_evidence import import_stage
         import_stage(self.import_context,'decode')
         stage = "清洗失败"
         try:
-            # 步骤 1：格式归一化预处理
-            if pil_source is not None:
-                img = pil_source
-                is_animated = False
-                final_ext = '.png'
-            else:
-                norm_bytes, norm_fmt, is_norm_animated = self._convert_source_to_standard_bytes(data_bytes, source_path)
-                img = Image.open(io.BytesIO(norm_bytes))
-                decoded_animated = bool(getattr(img, "is_animated", False))
-                is_animated = decoded_animated or is_norm_animated
-                final_ext = '.gif' if is_animated else '.png'
+            final_bytes, final_ext, file_hash, clean_img = self._normalized_media(
+                data_bytes, source_path=source_path, pil_source=pil_source, on_decoded=on_decoded)
+            is_animated = clean_img is None
 
-            if on_decoded is not None:
-                on_decoded(decoded_animated if pil_source is None else False)
-
-            # 步骤 2：清洗与编码
-            if is_animated:
-                # 动态资源（GIF）保留原始帧与透明通道，对转换后的最终 GIF 执行哈希
-                final_bytes = norm_bytes
-                file_hash = self._calculate_bytes_hash(final_bytes)
-            else:
-                # 静态资源（静态 WebP/PNG/JPG/BMP 等）
-                if img.mode != 'RGBA':
-                    img = img.convert('RGBA')
-
-                clean_img = Image.new('RGBA', img.size)
-                clean_img.paste(img, (0, 0))
-
-                output_io = io.BytesIO()
-                clean_img.save(output_io, format="PNG", optimize=True)
-                final_bytes = output_io.getvalue()
-                final_ext = '.png'
-
-                # 语义钉死：写入 image_features.md5 的值一律是 file_md5
-                file_hash = self._calculate_bytes_hash(final_bytes)
-
-            # 步骤 3：哈希查重与去重入库
             import_stage(self.import_context,'store')
             stage = "索引保存失败"
             # L1 快路径：用最终入库文件的 file_md5 在 _hashes_cache 中查找

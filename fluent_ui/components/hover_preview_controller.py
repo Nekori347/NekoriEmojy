@@ -1,10 +1,11 @@
 import ctypes
+import os
 import sys
 import time
 from ctypes import wintypes
 
-from PySide6.QtCore import QObject, QTimer, QEvent, Qt, QPoint, QRect
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtCore import QObject, QTimer, QEvent, Qt, QPoint, QRect, QSize, QRunnable, QThreadPool, Signal
+from PySide6.QtGui import QCursor, QGuiApplication, QImageReader
 from PySide6.QtWidgets import QApplication, QWidget, QAbstractScrollArea
 from shiboken6 import isValid
 
@@ -29,8 +30,64 @@ def _native_window_under_cursor():
     return user32.GetAncestor(hwnd, 2) if hwnd else None  # GA_ROOT
 
 
+class CatalogPreviewSource:
+    """Read file identity and saved OCR consistently for library-backed preview surfaces."""
+
+    def get_preview_info(self, image_path):
+        index = self.storage.index
+        name = os.path.basename(image_path)
+        try:
+            relative = index.relative_path(image_path)
+        except ValueError:
+            relative = name
+        record = index.resource(image_path) or {}
+        return {'name': name, 'path': relative, 'ocr_text': record.get('ocr_text', '')}
+
+
+# Static first frames are decoded off the GUI without competing with the
+# thumbnail or clipboard pool. Each controller keeps only the latest waiting item.
+_preview_pool = QThreadPool()
+_preview_pool.setMaxThreadCount(2)
+
+
+class _PreviewRead(QRunnable):
+    def __init__(self, state, size, completed):
+        super().__init__()
+        self.state, self.size, self.completed = state, size, completed
+
+    def run(self):
+        _, _, path, index = self.state
+        result = None
+        try:
+            record, categories = index.preview_snapshot(path)
+            if record is not None:
+                info = {'name': os.path.basename(path), 'path': record['relative_path'],
+                        'ocr_text': record.get('ocr_text', '')}
+                reader = QImageReader(path)
+                original = reader.size()
+                image = None
+                if not path.lower().endswith(('.gif', '.webp')):
+                    if not original.isEmpty():
+                        reader.setScaledSize(original.scaled(QSize(self.size, self.size), Qt.KeepAspectRatio))
+                    image = reader.read()
+                if original.isValid() and (image is None or not image.isNull()):
+                    result = (', '.join(categories), record['tags'], info, (original, image))
+        except (RuntimeError, OSError, ValueError):
+            pass
+        except Exception:
+            # A failed catalog or decoder read retires only this preview.
+            import logging
+            logging.getLogger(__name__).exception('Could not prepare hover preview')
+        try:
+            self.completed.emit(self.state, result)
+        except RuntimeError:
+            pass  # The Qt surface can be disposed while a decode unwinds.
+
+
 class HoverPreviewController(QObject):
     """统一管理缩略图悬停预览的生命周期、取消和可见区域校验。"""
+
+    preview_ready = Signal(object, object)
 
     def __init__(self, owner, popup, viewport, parent=None):
         super().__init__(parent or owner)
@@ -43,6 +100,9 @@ class HoverPreviewController(QObject):
         self.hover_generation = 0
         self.delay = 500
         self._warm_until = 0
+        self._preview_reading = False
+        self._next_preview_read = None
+        self.preview_ready.connect(self._apply_preview_read, Qt.QueuedConnection)
 
         self.hover_timer = QTimer(self)
         self.hover_timer.setSingleShot(True)
@@ -152,6 +212,7 @@ class HoverPreviewController(QObject):
         self._cancel_timers_and_popup()
         self.current_hover_card = None
         self.current_hover_path = None
+        self._next_preview_read = None
 
     def _cancel_timers_and_popup(self):
         self.hover_timer.stop()
@@ -262,18 +323,51 @@ class HoverPreviewController(QObject):
         if backfill is not None:
             backfill.yield_to_foreground()
 
+        if isinstance(self.owner, CatalogPreviewSource):
+            state = generation, card, path, self.owner.storage.index
+            self._next_preview_read = state, max(1, int(self.owner.get_preview_size()))
+            self._start_next_preview_read()
+            return
+
+        # Generic owners used by standalone controller tests and adapters.
         try:
             category_str, keyword_str = self.owner.get_preview_metadata(path)
-            if generation != self.hover_generation:
-                return
-            if not self._owner_is_visible() or not self.is_thumbnail_under_cursor(card):
-                self.cancel()
-                return
-            # 使用实际指针位置作为锚点，而不是卡片右上角。
-            # 卡片边缘可能跨越多显示器边界，使用右上角会导致弹窗
-            # 按另一块屏幕的可用区域计算位置。
-            anchor_pos = QCursor.pos()
             info = self.owner.get_preview_info(path)
+        except RuntimeError:
+            self.cancel()
+            return
+        self._present_preview(generation, card, path, (category_str, keyword_str, info, None))
+
+    def _start_next_preview_read(self):
+        if not self._preview_reading and self._next_preview_read is not None:
+            state, size = self._next_preview_read
+            self._next_preview_read = None
+            self._preview_reading = True
+            _preview_pool.start(_PreviewRead(state, size, self.preview_ready))
+
+    def _apply_preview_read(self, state, result):
+        self._preview_reading = False
+        self._start_next_preview_read()
+        generation, card, path, index = state
+        if not isValid(self.owner) or index is not self.owner.storage.index:
+            return
+        if result is None:
+            if generation == self.hover_generation:
+                self.cancel()
+            return
+        self._present_preview(generation, card, path, result)
+
+    def _present_preview(self, generation, card, path, result):
+        if (generation != self.hover_generation or card is not self.current_hover_card
+                or path != self.current_hover_path or not isValid(card)
+                or getattr(card, 'image_path', path) != path):
+            return
+        if not self._owner_is_visible() or not self.is_thumbnail_under_cursor(card):
+            self.cancel()
+            return
+        category_str, keyword_str, info, prepared = result
+        try:
+            anchor_pos = QCursor.pos()
             container_rect = None
             anchor_rect = None
             pane = self.popup.parentWidget()
@@ -294,6 +388,7 @@ class HoverPreviewController(QObject):
                 info=info,
                 anchor_rect=anchor_rect,
                 container_rect=container_rect,
+                **({'prepared': prepared} if prepared is not None else {}),
             )
             self._warm_until=time.monotonic()+.4
         except RuntimeError:

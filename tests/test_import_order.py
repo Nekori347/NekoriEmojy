@@ -1,9 +1,9 @@
 """Import-time order regression on an isolated Qt gallery."""
+from test_phase2_interaction import wait_for_write
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication
-from PySide6.QtTest import QTest
 
 def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monkeypatch):
     from services.config import ConfigService
@@ -28,16 +28,29 @@ def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monke
         image.fill(QColor(i, 100, 90)); image.save(str(source))
         paths.append(storage.save_file(str(source), target=ImportTarget(node))[0])
     view = GalleryInterface(storage, ClipboardService(config), config)
-    view.resize(1000, 740); view.show(); view.set_node(node); QTest.qWait(80)
+    view.resize(1000, 740); view.show(); view.set_node(node)
     try:
+        from test_phase2_interaction import wait_until
+        assert wait_until(lambda: view._location_future is None and view.scroll_area.isEnabled()
+                          and sum(e['kind'] == 'resource' for e in view._entries) == len(paths))
         visible = [e for e in view._entries if e['kind'] == 'resource']
         anchor = visible[7]
         moving = visible[1]
         incoming = tmp_path / 'incoming.png'
         image.fill(QColor(240, 30, 90)); image.save(str(incoming))
         imported = storage.save_file(str(incoming), target=ImportTarget(node, 0))[0]
-        view._reorder_by_drop([moving['path']],
-                              DropTarget(INSERT_BEFORE, MOVE, anchor['id'], node, 7))
+        from unittest.mock import Mock
+        target = DropTarget(INSERT_BEFORE, MOVE, anchor['id'], node, 7)
+        counts = Mock(wraps=storage.node_counts)
+        monkeypatch.setattr(storage, 'node_counts', counts)
+        assert view._reorder_by_drop([moving['path']], target)
+        wait_for_write(storage)
+        # Pure reordering never changes library-wide statistics.
+        assert all(call.args for call in counts.call_args_list)
+        rev = storage.index.catalog_revision
+        assert view._reorder_by_drop([moving['path']], target)  # admitted no-op
+        wait_for_write(storage)
+        assert storage.index.catalog_revision == rev
         order = [e['path'] for e in storage.entries_of(node) if e['kind'] == 'resource']
         assert order[0] == imported
         assert order.index(moving['path']) + 1 == order.index(anchor['path'])

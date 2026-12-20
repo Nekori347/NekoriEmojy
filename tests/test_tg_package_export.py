@@ -80,7 +80,9 @@ class TGPackageExportTest(unittest.TestCase):
         self.assertEqual(self.errors, [])
         self.assertEqual(self.finished, [(1, 0, 0, "tg-001")])
         self.assertEqual(worker.skipped_count, 1)
-        self.assertTrue(any("贴纸 #1 获取失败" in msg for msg in messages))
+        detail, = worker.skipped_details
+        self.assertIn("Bad Request: file not found", detail)
+        self.assertIn(detail, messages)
         with zipfile.ZipFile(self.output) as archive:
             self.assertEqual(json.loads(archive.read("manifest.json"))["counts"]["resources"], 1)
             self.assertIn("TG.txt", archive.namelist())
@@ -93,7 +95,8 @@ class TGPackageExportTest(unittest.TestCase):
         worker.run()
         self.assertEqual(worker.skipped_count, 2)
         self.assertTrue(self.errors)
-        self.assertIn("没有可导出的贴纸", self.errors[0])
+        self.assertEqual(len(worker.skipped_details), 2)
+        self.assertTrue(all(detail in self.errors[0] for detail in worker.skipped_details))
         self.assertEqual(self.output.read_bytes(), b"existing")
 
     def test_all_network_failures_do_not_export_empty_package(self):
@@ -142,8 +145,15 @@ class TGPackageExportTest(unittest.TestCase):
     def test_cancel_during_packaging_preserves_existing_output(self):
         self.output.write_bytes(b"existing")
         worker = self.worker()
-        worker.progress.connect(lambda done, total, msg: worker.cancel() if "正在解析表情" in msg else None)
+        stage, cancel_called = [], []
+        worker.stage_changed.connect(stage.append)
+        def cancel_during_export(*progress):
+            if stage and stage[-1] == 'export' and not cancel_called:
+                cancel_called.append(progress)
+                worker.cancel()
+        worker.progress.connect(cancel_during_export)
         worker.run()
+        self.assertTrue(cancel_called)
         self.assertEqual(self.errors, [])
         self.assertFalse(self.finished)
         self.assertEqual(self.output.read_bytes(), b"existing")

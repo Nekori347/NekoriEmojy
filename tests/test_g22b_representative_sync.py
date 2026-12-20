@@ -67,7 +67,7 @@ def test_actual_save_crop_reedit_reset_updates_all_occurrences_and_existing_pane
     panel=QuickPanel(s.storage,s.clipboard,s.config,representative_source=s.g)
     panel._perform_search();panel.show();panel._trigger_responsive_layout()
     try:
-        wait_until(lambda:len(gallery_cards(s,path))==2)
+        wait_until(lambda:len(gallery_cards(s,path))==2 and bool(panel._all_card_widgets))
         card=panel._all_card_widgets[0];identity=id(card);notifications=[]
         s.g.representative_changed.connect(notifications.append)
         monkeypatch.setattr(panel,'_perform_search',Mock(side_effect=AssertionError('single-resource change must not search')))
@@ -147,6 +147,7 @@ def test_picker_snapshot_and_backfill_each_preserve_newer_metadata(surface,monke
         # Enrichment while a stale picker is open must survive its actual save.
         assert idx.set_animation_attribute(idx.resource(path),True)
         picker.preview.crop=(.55,.1,.95,.9);picker.slider.setValue(1);picker._apply()
+        wait_until(lambda: picker.saved)
         assert idx.resource_metadata(record['id'])['animation']['animated'] is True
         assert s.storage.representative_crop(path)==(.55,.1,.95,.9)
         legacy();original=probe_animation

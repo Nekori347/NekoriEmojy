@@ -8,14 +8,23 @@ import json
 import os
 import sqlite3
 import uuid
-import itertools
+from concurrent.futures import CancelledError
+from threading import Lock, RLock
 import math
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 ROOT = "__library__"
 SCHEMA_VERSION = 3
+# Storage keys are not UI ordinals. Leave room between committed entries so a
+# sequential import can fill one ordinal gap without moving the entire suffix.
+_POSITION_GAP = 1024
 _DAY_NS = 86_400 * 1_000_000_000
+
+
+class SortTargetChanged(ValueError):
+    """Selected occurrence or destination vanished while waiting to commit."""
 
 
 def _usage_decay(elapsed_ns, days):
@@ -33,10 +42,50 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
     ELSE 1 END"""
 
 
+class StaleTagDrop(ValueError):
+    """The queued edit no longer matches the tag or scope the user chose."""
+
+
+class CategoryPromotionConflict(ValueError):
+    """A promoted child name is already occupied by a surviving sibling."""
+
+
+class ResourceBinding:
+    """In-flight consumers can observe media changes without opening the database."""
+    def __init__(self):
+        self._publication_gate = RLock()
+        self.state = (0, 0)  # attempt number, writes in progress
+
+    @contextmanager
+    def publication(self, captured):
+        # Never hold this across storage IO or database work. A writer which
+        # began first invalidates the offer; a writer which begins second
+        # cannot change the immutable file already offered to the receiver.
+        with self._publication_gate:
+            yield self.unchanged(captured)
+
+    @contextmanager
+    def changing(self):
+        with self._publication_gate:
+            generation, writers = self.state
+            self.state = generation + 1, writers + 1
+        try:
+            yield
+        finally:
+            with self._publication_gate:
+                generation, writers = self.state
+                self.state = generation, writers - 1
+
+    def unchanged(self, captured):
+        return captured[1] == 0 and self.state == captured
+
+
 class LibraryIndex:
     def __init__(self, root):
-        self._changes = itertools.count()
-        self.search_revision = 0
+        self._revision_lock = Lock()
+        self._binding_lock = Lock()
+        self._bindings = WeakValueDictionary()
+        self.catalog_revision = self.search_revision = self.recent_revision = 0
         self._search_projections = {}
         self._search_snapshot = None
         self.root = Path(root).expanduser().resolve()
@@ -120,7 +169,16 @@ class LibraryIndex:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
-    def connect(self, *, search=True, create=False):
+    def connect(self, *, search=True, create=False, change='catalog'):
+        """Publish only the projections affected by a committed change.
+
+        The default is conservative: new/renamed/retagged/moved/removed
+        resources affect membership, keyword results and recent row display.
+        OCR changes only searchable text; send history only recent ordering.
+        Existing search=False transactions hold auxiliary state, not projections.
+        """
+        if change not in ('catalog', 'text', 'history'):
+            raise ValueError(f'Unknown index change: {change}')
         activity = self.backup_activity
         db = sqlite3.connect(self.path.as_uri() + ('?mode=rwc' if create else '?mode=rw'), uri=True, timeout=30)
         db.row_factory = sqlite3.Row
@@ -136,10 +194,31 @@ class LibraryIndex:
             with db:
                 yield db
             if search and db.total_changes:
-                self.search_revision = next(self._changes) + 1
+                self._advance_revisions(change)
         finally:
             db.close()
             if writing:activity.writer(False)
+
+    def _advance_revisions(self, change):
+        with self._revision_lock:
+            if change == 'catalog':
+                self.catalog_revision += 1
+            if change != 'history':
+                self.search_revision += 1
+            if change != 'text':
+                self.recent_revision += 1
+
+    def watch_resource_binding(self, resource_id):
+        # Entries exist only while a sender or writer holds a strong reference.
+        with self._binding_lock:
+            return self._bindings.setdefault(resource_id, ResourceBinding())
+
+    @contextmanager
+    def changing_resource_binding(self, resource_id):
+        """Cover a delete, rebind or replacement, including storage commit/rollback."""
+        binding = self.watch_resource_binding(resource_id)
+        with binding.changing():
+            yield
 
     @staticmethod
     def increment_usage(db, resource_id, used_at):
@@ -207,6 +286,40 @@ class LibraryIndex:
         with self.connect() as db:
             row = self._resource_row(db, value)
             return dict(row) if row else None
+
+    def preview_snapshot(self, value):
+        """Resource and ordered category labels from one read transaction."""
+        with self.connect(search=False) as db:
+            db.execute('BEGIN')
+            row = self._resource_row(db, value)
+            if row is None:
+                return None, ()
+            categories = []
+            for (parent,) in db.execute(
+                    'SELECT parent_id FROM content WHERE resource_id=? AND parent_id!=?',
+                    (row['id'], ROOT)):
+                trail, visited = [], set()
+                while parent and parent != ROOT and parent not in visited:
+                    visited.add(parent)
+                    node = db.execute(
+                        'SELECT n.name,n.parent_id,c.position FROM nodes n JOIN content c '
+                        'ON c.node_id=n.id WHERE n.id=?', (parent,)).fetchone()
+                    if node is None:
+                        break
+                    trail.append((node['position'], node['name'].replace('%', '%25').replace('/', '%2F')))
+                    parent = node['parent_id']
+                if trail and parent == ROOT:
+                    ordered = tuple(reversed(trail))
+                    categories.append((tuple(i for i, _ in ordered), ' / '.join(n for _, n in ordered)))
+            return dict(row), tuple(label for _, label in sorted(categories))
+
+    def resource_path_ids(self, paths):
+        """A narrow scan snapshot; not one legacy-path lookup per result."""
+        from services.resource_identity import source_path_key
+        wanted = {source_path_key(path) for path in paths}
+        with self.connect() as db:
+            return {key: row['id'] for row in db.execute('SELECT id, relative_path FROM resources')
+                    if (key := source_path_key(self.root / row['relative_path'])) in wanted}
 
     def resource_ids(self, values):
         """Resolve one batch through a single catalog connection."""
@@ -325,33 +438,36 @@ class LibraryIndex:
         exists = db.execute(f'SELECT 1 FROM content WHERE parent_id=? AND {column}=?',
                             (parent, item)).fetchone()
         if exists:
-            # Repositioning an existing entry still uses the canonical mixed
-            # stream, including child nodes and resources.
-            entries = cls._entries(db, parent)
-            entries.remove((kind, item))
-            slot = len(entries) if position is None else max(0, min(position, len(entries)))
-            entries.insert(slot, (kind, item))
-            cls._write_order(db, parent, entries)
-            return
+            # A move's ordinal is in the mixed stream without the moving
+            # item. Leave every other membership in place.
+            db.execute(f'DELETE FROM content WHERE parent_id=? AND {column}=?', (parent, item))
         if position is None:
-            slot = db.execute('SELECT COALESCE(MAX(position)+1,0) FROM content WHERE parent_id=?',
-                              (parent,)).fetchone()[0]
+            slot = db.execute('SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                              (_POSITION_GAP, parent)).fetchone()[0]
         elif position <= 0:
-            slot = db.execute('SELECT COALESCE(MIN(position)-1,0) FROM content WHERE parent_id=?',
-                              (parent,)).fetchone()[0]
+            slot = db.execute('SELECT COALESCE(MIN(position)-?,0) FROM content WHERE parent_id=?',
+                              (_POSITION_GAP, parent)).fetchone()[0]
         else:
-            next_row = db.execute('SELECT position FROM content WHERE parent_id=? '
-                                  'ORDER BY position LIMIT 1 OFFSET ?', (parent, position)).fetchone()
-            if next_row is None:
-                slot = db.execute('SELECT COALESCE(MAX(position)+1,0) FROM content WHERE parent_id=?',
-                                  (parent,)).fetchone()[0]
+            neighbors = db.execute('SELECT position FROM content WHERE parent_id=? '
+                                   'ORDER BY position LIMIT 2 OFFSET ?', (parent, position-1)).fetchall()
+            if len(neighbors) < 2:
+                slot = db.execute('SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                                  (_POSITION_GAP, parent)).fetchone()[0]
             else:
-                previous = db.execute('SELECT position FROM content WHERE parent_id=? '
-                                      'ORDER BY position LIMIT 1 OFFSET ?', (parent, position-1)).fetchone()[0]
+                previous, following = (row[0] for row in neighbors)
                 slot = previous + 1
-                if slot >= next_row[0]:
-                    db.execute('UPDATE content SET position=position+1 WHERE parent_id=? AND position>=?',
-                               (parent, next_row[0]))
+                if slot >= following:
+                    # An old dense catalog can need a one-time shift for an
+                    # interior gap. Reserve a batch of slots, not one.
+                    tail = db.execute('SELECT COUNT(*) FROM content WHERE parent_id=? AND position>=?',
+                                      (parent, following)).fetchone()[0]
+                    if position < tail:
+                        db.execute('UPDATE content SET position=position-? WHERE parent_id=? AND position<=?',
+                                   (_POSITION_GAP, parent, previous))
+                        slot -= _POSITION_GAP
+                    else:
+                        db.execute('UPDATE content SET position=position+? WHERE parent_id=? AND position>=?',
+                                   (_POSITION_GAP, parent, following))
         db.execute('INSERT INTO content VALUES (?,?,?,?)',
                    (parent, item if kind == 'resource' else None,
                     item if kind == 'node' else None, slot))
@@ -392,13 +508,13 @@ class LibraryIndex:
             if mark_new and getattr(self, 'track_new_resources', lambda: True)():
                 db.execute('INSERT INTO resource_unseen VALUES (?)', (resource_id,))
             db.execute("UPDATE library_meta SET value=? WHERE key='next_resource_seq'", (str(max(next_seq, seq + 1)),))
-            self._insert(db, ROOT, "resource", resource_id, 0)
-            if target is not None:
-                if target.parent_node != ROOT:
-                    self._insert(db, target.parent_node, 'resource', resource_id,
-                                 0 if target.insert_position is None else target.insert_position)
-                elif target.insert_position is not None:
-                    self._insert(db, ROOT, 'resource', resource_id, target.insert_position)
+            root_position = (target.insert_position if target is not None
+                             and target.parent_node == ROOT and target.insert_position is not None
+                             else 0)
+            self._insert(db, ROOT, "resource", resource_id, root_position)
+            if target is not None and target.parent_node != ROOT:
+                self._insert(db, target.parent_node, 'resource', resource_id,
+                             0 if target.insert_position is None else target.insert_position)
             if checkpoint:
                 from services.task_recovery import write_checkpoint
                 write_checkpoint(db, checkpoint, state='done', resource=resource_id, duplicate=duplicate, kept=kept)
@@ -409,13 +525,16 @@ class LibraryIndex:
             return [dict(r) for r in db.execute("SELECT n.*,c.position FROM nodes n JOIN content c "
                 "ON c.node_id=n.id WHERE n.id!=? ORDER BY c.position", (ROOT,))]
 
-    def create_node(self, name, parent_id=ROOT, icon="", position=None, *, checkpoint=None, reuse=False):
+    def create_node(self, name, parent_id=ROOT, icon="", position=None, *, checkpoint=None, reuse=False, expected_library=None):
         name = name.strip()
         if not name:
             raise ValueError("Node name is required")
         node_id = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if expected_library is not None and not db.execute(
+                    "SELECT 1 FROM library_meta WHERE key='library_id' AND value=?", (expected_library,)).fetchone():
+                raise ValueError('目标图库已改变，无法安全继续')
             existing=db.execute('SELECT id FROM nodes WHERE parent_id=? AND name=?',(parent_id or ROOT,name)).fetchone() if reuse else None
             if existing:
                 node_id=existing[0]
@@ -471,14 +590,16 @@ class LibraryIndex:
             self._insert(db, parent_id, "node", node_id, position)
             if report_order:return before is not None and before!=self._entries(db,parent_id)
 
-    def move_nodes(self, node_ids, parent_id=ROOT, position=None):
+    def move_nodes(self, node_ids, parent_id=ROOT, position=None, *, report_parents=False,
+                   anchor=None, after=False, cancelled=None):
         """Commit an ordered category block in one transaction and one order write per parent."""
         moving = list(dict.fromkeys(node_ids))
         parent_id = parent_id or ROOT
         if not moving or ROOT in moving:
-            return
+            return (False, frozenset()) if report_parents else None
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+            from services.index_transaction import begin_interactive
+            begin_interactive(db, cancelled)
             parents = {row['id']: row['parent_id'] or ROOT for row in
                        db.execute('SELECT id,parent_id FROM nodes')}
             if any(node_id not in parents for node_id in moving):
@@ -492,45 +613,76 @@ class LibraryIndex:
                         raise ValueError('A node cannot be moved into its own subtree')
                     ancestor = parents[ancestor]
             affected = {parents[node_id] for node_id in moving} | {parent_id}
-            streams = {key: self._entries(db, key) for key in affected}
-            before_target=list(streams[parent_id])
-            same_parent=all(parents[node_id]==parent_id for node_id in moving)
+            before = {key: self._entries(db, key) for key in affected}
+            streams = dict(before)
+            same_parent = all(parents[node_id] == parent_id for node_id in moving)
             selected = set(moving)
             for key in affected:
                 streams[key] = [entry for entry in streams[key]
                                 if not (entry[0] == 'node' and entry[1] in selected)]
+            if anchor is not None:
+                remaining = [identity for _, identity in streams[parent_id]]
+                if anchor not in remaining:
+                    raise SortTargetChanged('Sort destination changed')
+                position = remaining.index(anchor) + int(after)
             from services.manual_order import insert_block
             streams[parent_id] = insert_block(streams[parent_id],
                                                [('node', node_id) for node_id in moving], position)
+            changed_parents = frozenset(key for key in affected if streams[key] != before[key])
+            if not changed_parents:
+                return (False, changed_parents) if report_parents else False
+            if same_parent:
+                self._write_permutation(db, parent_id, self._ordered_positions(db, parent_id), streams[parent_id])
+                self._check_sort_cancelled(cancelled)
+                return (True, changed_parents) if report_parents else True
             for node_id in moving:
+                if parents[node_id] == parent_id:
+                    continue
                 try:
                     db.execute('UPDATE nodes SET parent_id=? WHERE id=?', (parent_id, node_id))
                 except sqlite3.IntegrityError as exc:
                     raise ValueError('Same-level node already exists at the destination') from exc
-            for key in affected:
+            # Clear all changed parents before inserting: moved node IDs are
+            # globally unique, regardless of iteration order.
+            for key in changed_parents:
                 db.execute('DELETE FROM content WHERE parent_id=?', (key,))
-            for key, entries in streams.items():
+            for key in changed_parents:
                 db.executemany('INSERT INTO content VALUES (?,?,?,?)',
                                [(key, item if kind == 'resource' else None,
                                  item if kind == 'node' else None, index)
-                                for index, (kind, item) in enumerate(entries)])
-            return same_parent and before_target!=streams[parent_id]
+                                for index, (kind, item) in enumerate(streams[key])])
+            self._check_sort_cancelled(cancelled)
+            order_changed = same_parent and parent_id in changed_parents
+            return (order_changed, changed_parents) if report_parents else order_changed
 
-    def delete_node(self, node_id):
-        """Remove this node's relations; promote children without touching files."""
+    def delete_node(self, node_id, *, report_parent=False):
+        """Remove a category and promote its children in one transaction."""
         if node_id == ROOT:
             raise ValueError("Cannot delete the library root")
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT parent_id FROM nodes WHERE id=?", (node_id,)).fetchone()
             if not row:
                 return False
             parent = row[0]
-            for child in db.execute("SELECT id FROM nodes WHERE parent_id=?", (node_id,)).fetchall():
+            children = db.execute(
+                "SELECT n.id,n.name FROM content c JOIN nodes n ON c.node_id=n.id "
+                "WHERE c.parent_id=? ORDER BY c.position", (node_id,)).fetchall()
+            # A child with the deleted node's own name is valid: free that
+            # sibling name inside this transaction before promoting children.
+            collision = db.execute(
+                "SELECT child.name FROM nodes child JOIN nodes peer ON peer.parent_id=? "
+                "AND peer.name=child.name AND peer.id<>? WHERE child.parent_id=? LIMIT 1",
+                (parent, node_id, node_id)).fetchone()
+            if collision:
+                raise CategoryPromotionConflict(collision[0])
+            db.execute("UPDATE nodes SET parent_id=NULL WHERE id=?", (node_id,))
+            for child in children:
                 db.execute("UPDATE nodes SET parent_id=? WHERE id=?", (parent, child[0]))
                 db.execute("DELETE FROM content WHERE node_id=?", (child[0],))
                 self._insert(db, parent, "node", child[0])
             db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
-            return True
+            return parent if report_parent else True
 
     def content(self, parent_id=ROOT):
         with self.connect() as db:
@@ -550,24 +702,80 @@ class LibraryIndex:
             count = db.execute('SELECT COUNT(*) FROM content WHERE parent_id=?', (parent,)).fetchone()[0]
             return count if fallback is None else min(fallback, count)
 
+    @staticmethod
+    def _ordered_positions(db, parent):
+        return {('resource' if row['resource_id'] else 'node',row['resource_id'] or row['node_id']):row['position']
+                for row in db.execute('SELECT resource_id,node_id,position FROM content '
+                                      'WHERE parent_id=? ORDER BY position', (parent,))}
+
+    @staticmethod
+    def _write_permutation(db, parent, positions, entries):
+        # Keep membership rows and write only the positions that changed.
+        slots = sorted(positions.values())
+        if len(set(slots)) != len(slots):
+            slots = [i * _POSITION_GAP for i in range(len(entries))]
+        for kind, column in [('resource','resource_id'),('node','node_id')]:
+            updates = [(slot,parent,item) for slot,(entry_kind,item) in zip(slots,entries)
+                       if entry_kind == kind and positions[(entry_kind,item)] != slot]
+            db.executemany('UPDATE content SET position=? WHERE parent_id=? AND '+column+'=?', updates)
+
     def set_order(self, parent_id, entries):
         parent_id = parent_id or ROOT
         entries = [(e["kind"], e["id"]) if isinstance(e, dict) else tuple(e) for e in entries]
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            current = self._entries(db, parent_id)
-            if len(entries) != len(current) or set(entries) != set(current):
+            positions = self._ordered_positions(db, parent_id)
+            if len(entries) != len(positions) or set(entries) != positions.keys():
                 raise ValueError("Order must contain each direct content entry exactly once")
-            # A permutation changes positions only. Keep membership rows and
-            # update the affected span instead of deleting/reinserting a large
-            # Library on every one-card move.
-            positions={('resource' if row['resource_id'] else 'node',row['resource_id'] or row['node_id']):row['position']
-                       for row in db.execute('SELECT resource_id,node_id,position FROM content WHERE parent_id=?',(parent_id,))}
-            for kind,column in [('resource','resource_id'),('node','node_id')]:
-                updates=[(index,parent_id,item) for index,(entry_kind,item) in enumerate(entries)
-                         if entry_kind==kind and positions[(entry_kind,item)]!=index]
-                db.executemany('UPDATE content SET position=? WHERE parent_id=? AND '+column+'=?',updates)
-            return entries!=current
+            self._write_permutation(db, parent_id, positions, entries)
+            return entries != list(positions)
+
+    def move_resource_block(self, parent, resource_ids, *, anchor=None, after=False, fallback=None, cancelled=None):
+        """Resolve an existing mixed-stream drop and commit under the same write lock."""
+        wanted = {('resource', identity) for identity in resource_ids}
+        return bool(self._move_content_blocks(((parent, wanted, anchor, after, fallback),), cancelled))
+
+    def move_content_blocks_to_edge(self, groups, *, front, cancelled=None):
+        """Move selected resource and node occurrences in their own parent streams."""
+        return self._move_content_blocks(
+            ((parent, set(wanted), None, False, 0 if front else None)
+             for parent, wanted in groups.items()), cancelled)
+
+    @staticmethod
+    def _check_sort_cancelled(cancelled):
+        if cancelled is not None and cancelled.is_set():
+            from concurrent.futures import CancelledError
+            raise CancelledError()
+
+    def _move_content_blocks(self, movements, cancelled=None):
+        movements = tuple(move for move in movements if move[1])
+        if not movements:
+            return frozenset()
+        updates = {}
+        with self.connect() as db:
+            from services.index_transaction import begin_interactive
+            begin_interactive(db, cancelled)
+            for parent, wanted, anchor, after, fallback in movements:
+                positions = self._ordered_positions(db, parent)
+                if not wanted <= positions.keys():
+                    if cancelled is not None:
+                        raise SortTargetChanged('Selected item no longer occurs in this category')
+                    return frozenset()  # A selected occurrence disappeared; don't partially move.
+                current = list(positions)
+                if anchor is not None and not any(key[1] == anchor for key in current):
+                    raise SortTargetChanged('Sort destination changed')
+                moving = [key for key in current if key in wanted]
+                remaining = [key for key in current if key not in wanted]
+                ordinal = next((i + int(after) for i, key in enumerate(current) if key[1] == anchor),
+                               len(current) if fallback is None else fallback)
+                slot = sum(key not in wanted for key in current[:max(0, ordinal)])
+                updated = remaining[:slot] + moving + remaining[slot:]
+                if updated != current:
+                    updates[parent] = positions, updated
+            for parent, (positions, updated) in updates.items():
+                self._write_permutation(db, parent, positions, updated)
+            self._check_sort_cancelled(cancelled)
+        return frozenset(updates)
 
     def reorder_resources(self, parent_id, resource_ids):
         """Reorder only the resource slots, leaving interleaved child nodes in place."""
@@ -591,12 +799,41 @@ class LibraryIndex:
                 self._insert(db, node_id, "resource", resource_id, position)
             return not bool(exists)
 
-    def remove_membership(self, resource_id, node_id):
+    @staticmethod
+    def _membership_batches(resource_ids):
+        keys = tuple(dict.fromkeys(key for key in resource_ids if key is not None))
+        for offset in range(0, len(keys), 500):
+            batch = keys[offset:offset + 500]
+            yield batch, ",".join("?" for _ in batch)
+
+    def has_memberships(self, resource_ids, node_id):
+        if node_id == ROOT:
+            return False
+        batches = tuple(self._membership_batches(resource_ids))
+        if not batches:
+            return False
+        with self.connect() as db:
+            return all(db.execute(
+                f"SELECT COUNT(*) FROM content WHERE parent_id=? AND resource_id IN ({slots})",
+                (node_id, *batch)).fetchone()[0] == len(batch) for batch, slots in batches)
+
+    def remove_memberships(self, resource_ids, node_id):
+        """Return the actual removed stable IDs only after the whole batch commits."""
         if node_id == ROOT:
             raise ValueError("Use forget_resource to remove a library record")
+        batches = tuple(self._membership_batches(resource_ids))
+        if not batches:
+            return frozenset()
+        removed = set()
         with self.connect() as db:
-            return bool(db.execute("DELETE FROM content WHERE parent_id=? AND resource_id=?",
-                                   (node_id, resource_id)).rowcount)
+            for batch, slots in batches:
+                removed.update(row[0] for row in db.execute(
+                    f"DELETE FROM content WHERE parent_id=? AND resource_id IN ({slots}) "
+                    "RETURNING resource_id", (node_id, *batch)))
+        return frozenset(removed)
+
+    def remove_membership(self, resource_id, node_id):
+        return bool(self.remove_memberships((resource_id,), node_id))
 
     def move_membership(self, resource_id, source, target, position=None):
         if source == ROOT or source == target:
@@ -605,76 +842,84 @@ class LibraryIndex:
             self._insert(db, target, "resource", resource_id, position)
             db.execute("DELETE FROM content WHERE parent_id=? AND resource_id=?", (source, resource_id))
 
-    def assign_memberships(self, resource_ids, target, *, copy=True, source=None, position=None, sources=None):
-        """Apply a batch to the existing mixed content streams in one transaction."""
+    def assign_memberships(self, resource_ids, target, *, copy=True, source=None,
+                           position=None, sources=None, detailed=False):
+        """Return new target memberships; optionally report the exact committed streams."""
+        resource_ids = tuple(dict.fromkeys(rid for rid in resource_ids if rid is not None))
+        added, changed_parents = 0, set()
+        if not resource_ids:
+            return (0, resource_ids, frozenset()) if detailed else 0
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            target_entries = self._entries(db, target)
-            origins = {rid: (sources.get(rid) if sources else source) for rid in resource_ids}
-            source_streams = {parent:self._entries(db, parent) for parent in set(origins.values())
-                              if not copy and parent not in (None, ROOT, target)}
-            changed_sources = set()
-            target_changed = False
-            resource_ids = list(dict.fromkeys(rid for rid in resource_ids if rid is not None))
-            block = [('resource', rid) for rid in resource_ids]
-            # A numeric slot is measured in the original mixed stream. Remove
-            # the entire block once, then adjust that slot once.
-            if position is not None:
-                slot = max(0, min(position, len(target_entries)))
-                slot -= sum(entry in block for entry in target_entries[:slot])
-                added = sum(entry not in target_entries for entry in block)
-                target_entries = [entry for entry in target_entries if entry not in block]
-                target_entries[slot:slot] = block
-                target_changed = bool(block)
-            else:
-                added = 0
-            for offset, resource_id in enumerate(resource_ids):
-                if resource_id is None:
-                    continue
-                entry = ('resource', resource_id)
-                exists = entry in target_entries
-                if not exists and position is None:
+            if position is None:
+                # Existing rows and mixed child slots never move for append.
+                next_slot = None
+                for rid in resource_ids:
+                    if db.execute('SELECT 1 FROM content WHERE parent_id=? AND resource_id=?',
+                                  (target, rid)).fetchone():
+                        continue
+                    if next_slot is None:
+                        next_slot = db.execute(
+                            'SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                            (_POSITION_GAP, target)).fetchone()[0]
+                    db.execute('INSERT INTO content VALUES (?,?,NULL,?)', (target, rid, next_slot))
+                    next_slot += _POSITION_GAP
                     added += 1
-                if not exists:
-                    target_entries.append(entry)
-                    target_changed = True
-                parent = origins[resource_id]
-                source_entries = source_streams.get(parent)
-                if source_entries is not None and entry in source_entries:
-                    source_entries.remove(entry)
-                    changed_sources.add(parent)
-            if target_changed:
-                self._write_order(db, target, target_entries)
-            for parent in changed_sources:
-                self._write_order(db, parent, source_streams[parent])
-            return added
+                if added:
+                    changed_parents.add(target)
+            else:
+                current = self._entries(db, target)
+                block = [('resource', rid) for rid in resource_ids]
+                moving = set(block)
+                slot = max(0, min(position, len(current)))
+                slot -= sum(entry in moving for entry in current[:slot])
+                added = len(moving.difference(current))
+                order = [entry for entry in current if entry not in moving]
+                order[slot:slot] = block
+                if order != current:
+                    self._write_order(db, target, order)
+                    changed_parents.add(target)
 
-    def rebind(self, resource_id, path):
+            # Dropping a source is independent of adding the target: a Move
+            # to an existing membership still removes the original relation.
+            if not copy:
+                for rid in resource_ids:
+                    parent = sources.get(rid) if sources else source
+                    if parent not in (None, ROOT, target) and db.execute(
+                            'DELETE FROM content WHERE parent_id=? AND resource_id=?',
+                            (parent, rid)).rowcount:
+                        changed_parents.add(parent)
+        return (added, resource_ids, frozenset(changed_parents)) if detailed else added
+
+    def rebind(self, resource_id, path, *, connection=None):
+        if connection is None:
+            with self.changing_resource_binding(resource_id), self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                return self.rebind(resource_id, path, connection=db)
         relative = self.relative_path(path)
         if not Path(path).is_file():
             raise FileNotFoundError(path)
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM resources WHERE id=?', (resource_id,)).fetchone()
-            if row:
-                state = self._ocr_state(dict(row))
-                state.update(source=None, revision=state.get('revision',0)+1)
-                if not state.get('manual'):
-                    state['status']='unrecognized'
-                    db.execute("UPDATE resources SET ocr_text='' WHERE id=?", (resource_id,))
-                db.execute('UPDATE resources SET ocr_state_json=? WHERE id=?', (json.dumps(state,ensure_ascii=False),resource_id))
-            if not db.execute(
-                "UPDATE resources SET relative_path=?,status='normal',metadata_json="
-                "CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
-                "THEN json_remove(metadata_json,'$.animation') ELSE metadata_json END WHERE id=?",
-                (relative, resource_id),
-            ).rowcount:
-                raise KeyError(resource_id)
+        db = connection
+        row = db.execute('SELECT * FROM resources WHERE id=?', (resource_id,)).fetchone()
+        if row:
+            state = self._ocr_state(dict(row))
+            state.update(source=None, revision=state.get('revision',0)+1)
+            if not state.get('manual'):
+                state['status']='unrecognized'
+                db.execute("UPDATE resources SET ocr_text='' WHERE id=?", (resource_id,))
+            db.execute('UPDATE resources SET ocr_state_json=? WHERE id=?', (json.dumps(state,ensure_ascii=False),resource_id))
+        if not db.execute(
+            "UPDATE resources SET relative_path=?,status='normal',metadata_json="
+            "CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
+            "THEN json_remove(metadata_json,'$.animation') ELSE metadata_json END WHERE id=?",
+            (relative, resource_id),
+        ).rowcount:
+            raise KeyError(resource_id)
 
     def forget_resource(self, resource_id, *, connection=None):
         if connection is not None:
             return bool(connection.execute("DELETE FROM resources WHERE id=?", (resource_id,)).rowcount)
-        with self.connect() as db:
+        with self.changing_resource_binding(resource_id), self.connect() as db:
             return self.forget_resource(resource_id, connection=db)
 
     def _representative_metadata(self, resource):
@@ -823,15 +1068,92 @@ class LibraryIndex:
             try:before=json.loads(row[0]) if row else []
             except (ValueError,TypeError):before=[]
             before=[str(name) for name in before] if isinstance(before,list) else []
-            db.execute("INSERT INTO library_meta(key,value) VALUES ('tag_order',?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (json.dumps(ordered,ensure_ascii=False),))
-            return before!=ordered
+            if before == ordered:
+                return False
+            self._store_tag_order(db, ordered)
+            return True
+
+    @staticmethod
+    def _store_tag_order(db, names):
+        db.execute("INSERT INTO library_meta(key,value) VALUES ('tag_order',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                   "WHERE value!=excluded.value",
+                   (json.dumps(names, ensure_ascii=False),))
+
+    @staticmethod
+    def subtree_resources(db, node_id):
+        return db.execute(
+            "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL "
+            "SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id) "
+            "SELECT DISTINCT r.* FROM resources r JOIN content c ON c.resource_id=r.id "
+            "JOIN tree t ON c.parent_id=t.id", (node_id,)).fetchall()
+
+    def edit_tags(self, transform, *, resources=None, order=None, cancelled=None,
+                  known_tags=(), subtree=None):
+        """Commit one tag edit; queued drops revalidate the user-approved target."""
+        from services.index_transaction import begin_interactive
+        changed = []
+        with self.connect(search=False) as db:
+            begin_interactive(db, cancelled)
+            if known_tags:
+                row = db.execute("SELECT value FROM library_meta WHERE key='tag_order'").fetchone()
+                try:
+                    ordered = json.loads(row[0]) if row else []
+                except ValueError:
+                    ordered = []
+                names = {name for name in ordered if isinstance(name, str)} if isinstance(ordered, list) else set()
+                unknown = set(known_tags) - names
+                if unknown:
+                    # A projected/imported tag need not be in the manually
+                    # saved order. Verify actual use in the canonical catalog,
+                    # inside the same transaction, before applying it.
+                    for resource in db.execute("SELECT DISTINCT tags FROM resources WHERE tags!=''"):
+                        unknown.difference_update(resource['tags'].split(' '))
+                        if not unknown:
+                            break
+                if unknown:
+                    raise StaleTagDrop()
+            if subtree is not None:
+                current = {row['id'] for row in self.subtree_resources(db, subtree)}
+                if current != set(resources):
+                    raise StaleTagDrop()
+            if resources is None:
+                rows = db.execute("SELECT id,tags FROM resources WHERE tags!=''").fetchall()
+            else:
+                rows = []
+                seen = set()
+                for value in resources:
+                    if known_tags:
+                        row = db.execute("SELECT id,tags FROM resources WHERE id=?", (value,)).fetchone()
+                        if row is None:
+                            raise StaleTagDrop()
+                    else:
+                        row = self._resource_row(db, value)
+                        if row is None:
+                            raise KeyError(value)
+                    if row['id'] not in seen:
+                        seen.add(row['id'])
+                        rows.append(row)
+            for row in rows:
+                current = row['tags'] or ''
+                updated = transform(current)
+                if updated != current:
+                    db.execute("UPDATE resources SET tags=? WHERE id=?", (updated, row['id']))
+                    changed.append(row['id'])
+            if order is not None:
+                self._store_tag_order(db, order)
+            if cancelled is not None and cancelled.is_set():
+                # Roll back the entire edit, including any rows already updated.
+                raise CancelledError()
+        if changed:
+            self._advance_revisions('catalog')
+        return tuple(changed)
 
     def set_search_fields(self, resource_id, *, tags=None, ocr_text=None):
-        with self.connect() as db:
+        with self.connect(change='text' if tags is None else 'catalog') as db:
             if tags is not None:
-                db.execute("UPDATE resources SET tags=? WHERE id=?", (tags, resource_id))
+                db.execute("UPDATE resources SET tags=? WHERE id=? AND tags IS NOT ?",
+                           (tags, resource_id, tags))
             if ocr_text is not None:
                 db.execute("UPDATE resources SET ocr_text=? WHERE id=?", (ocr_text, resource_id))
 
@@ -841,6 +1163,7 @@ class LibraryIndex:
         if self._search_snapshot is not None and self._search_snapshot[0]==revision:
             return self._search_snapshot[1]
         with self.connect() as db:
+            db.execute("BEGIN")
             names = {}
             for resource_id, name in db.execute("SELECT c.resource_id,n.name FROM content c "
                     "JOIN nodes n ON c.parent_id=n.id WHERE c.resource_id IS NOT NULL AND n.id!=?", (ROOT,)):
@@ -873,7 +1196,7 @@ class LibraryIndex:
         return dict(text=record['ocr_text'],**self._ocr_state(record)) if record else None
 
     def edit_ocr_text(self, resource_id, text):
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:raise KeyError(resource_id)
@@ -884,7 +1207,7 @@ class LibraryIndex:
 
     def commit_ocr(self, resource_id, result, *, revision, source, version, overwrite=False, error='', checkpoint=None):
         """Compare-and-set protects edits, rebinds and deletions during inference."""
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:return False
@@ -904,7 +1227,7 @@ class LibraryIndex:
     def restore_ocr(self, resource_id, text, incoming):
         """Package text is portable; a local manual edit always wins a merge."""
         from services.ocr_data import source_stamp
-        with self.connect() as db:
+        with self.connect(change='text') as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
             if not row:return

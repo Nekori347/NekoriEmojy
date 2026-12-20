@@ -2,7 +2,7 @@
 from bisect import bisect_left, bisect_right
 from time import perf_counter
 import os
-from PySide6.QtCore import QPoint, QRect, Qt, QSignalBlocker, QTimer, QAbstractAnimation
+from PySide6.QtCore import QPoint, QRect, Qt, QSignalBlocker, QTimer
 from PySide6.QtWidgets import QWidget, QLabel, QApplication
 from fluent_ui.components.gallery_model import occurrence_id
 from fluent_ui.components.gallery_thumbnails import GalleryThumbnails
@@ -163,6 +163,8 @@ class VirtualGallery:
             # Hiding a focused flow row otherwise traverses other cards and
             # QScrollArea scrolls to those new focus targets during recycling.
             self.gallery.scroll_area.viewport().setFocus(Qt.OtherFocusReason)
+        if isinstance(card, EmojiCard):
+            card.cancel_pointer_press()
         if isinstance(card, EmojiCard) and getattr(self.gallery, 'preview_controller', None):
             self.gallery.preview_controller.leave(card)
             if hasattr(self.gallery,'new_markers'):self.gallery.new_markers.cancel()
@@ -170,9 +172,10 @@ class VirtualGallery:
         self.pool[card.content_entry['kind']].append(card)
 
     def bind(self, card, entry):
-        changed = getattr(card, 'content_entry', None) != entry
+        previous = card.interaction_identity() if isinstance(card, EmojiCard) else None
         card.content_entry = entry
         if isinstance(card, EmojiCard):
+            card.entry_index = self.gallery.storage.index
             card.thumbnail_library_id = os.path.normcase(str(self.gallery.storage.index.root))
             if card.image_path != entry['path']:
                 card.set_hovered(False)
@@ -181,6 +184,8 @@ class VirtualGallery:
                 card._gallery_thumbnail_key = None
             card._animated = self.loader.animation_for(entry)
             card.entry_id = entry['id']
+            if previous != card.interaction_identity():
+                card.cancel_pointer_press()
             state = 'missing' if entry.get('status') == 'missing' else 'normal'
             if card.property('state') != state:
                 card.setProperty('state', state)
@@ -288,12 +293,9 @@ class VirtualGallery:
         g = self.gallery
         started = perf_counter()
         batch = []
-        tree=g.sidebar.tree;navigation=tree.itemDelegate()
-        # Keep GUI-only card construction out of the short navigation motion.
-        # The selected location/data are already updated; only render prep yields.
-        navigation_busy=tree.isVisible() and (navigation._selection_timer.isActive() or
-                         navigation._selection_motion.state()==QAbstractAnimation.Running)
-        while self._pending and not navigation_busy:
+        # The work is already viewport-ordered and time-sliced. Do not wait
+        # for a decorative sidebar animation before making cards usable.
+        while self._pending:
             key = self._pending.pop(0)
             index = self._wanted[key]
             entry = g._entries[index]
@@ -304,6 +306,8 @@ class VirtualGallery:
             self.bind(card, entry)
             rect = self.index.rects[index]
             if card._renderer.geometry() != rect:
+                if isinstance(card, EmojiCard):
+                    card.cancel_pointer_press()
                 card._renderer.setGeometry(rect)
             if card._renderer.isHidden():
                 card._renderer.show()

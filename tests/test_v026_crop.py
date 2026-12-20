@@ -53,9 +53,11 @@ def test_picker_resize_preserves_frame_and_metadata_reset(surface):
     QTest.mousePress(d.preview,Qt.LeftButton,pos=start);QTest.mouseMove(d.preview,target);QTest.mouseRelease(d.preview,Qt.LeftButton,pos=target)
     assert d.preview.crop and d.preview.crop[0]>0 and d.preview.crop[1]>0
     crop=d.preview.crop;d.slider.setValue(1);assert d.preview.crop==crop;d._apply()
+    assert wait_until(lambda: d.saved)
     assert s.storage.resource_metadata(s.paths[4])['thumb_frame']==1
     assert tuple(s.storage.resource_metadata(s.paths[4])['thumb_crop'])==crop
     reset=FramePickerDialog(s.g,s.storage,s.paths[4]);reset._reset()
+    assert wait_until(lambda: reset.saved)
     assert s.storage.representative_crop(s.paths[4]) is None
     assert s.storage.representative_frame(s.paths[4])==0
     d.deleteLater();reset.deleteLater()
@@ -63,3 +65,5 @@ def test_picker_resize_preserves_frame_and_metadata_reset(surface):
 
 def test_invalid_crop_is_ignored():
     for value in ([0,0,0,1],[0,0,float('nan'),1],[-1,0,1,1],{},[0,0,1,1]):assert normalized_crop(value) is None
+
+from test_phase2_interaction import wait_until

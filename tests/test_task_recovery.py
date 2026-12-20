@@ -97,7 +97,8 @@ def test_ocr_kill_resume_preserves_committed_and_manual_results(setup,boundary):
         def recognize(self,path,*_):calls.append(path);return dict(text='resumed',raw_text='resumed')
         def close(self):pass
     service=OcrService(storage,process=Process())
-    assert service.jobs['ocr-test']['state']=='interrupted' and not service.busy
+    wait(app,lambda:not service.busy)
+    assert service.jobs['ocr-test']['state']=='interrupted'
     first=storage.index.resources()[0]['id']
     if boundary=='ocr-before':storage.index.edit_ocr_text(first,'user correction')
     service.resume('ocr-test');wait(app,lambda:not service.busy)
@@ -118,7 +119,7 @@ def test_missing_and_changed_sources_keep_checkpoint_and_abandon_keeps_data(setu
     assert not worker.recovery_waiting and len(storage.index.resources())==3
     from fluent_ui.components.import_queue import ImportQueue
     queue=ImportQueue(storage,app);owner=QWidget();queue.restore(owner)
-    queue.abandon('import-test');assert not ImportCheckpoint.discover(storage.index)
+    queue.abandon('import-test').result(timeout=3);assert not ImportCheckpoint.discover(storage.index)
     assert len(storage.index.resources())==3
     queue.shutdown();queue.ocr.close();owner.deleteLater()
 
@@ -162,6 +163,8 @@ def test_changed_source_and_explicit_cancel_are_not_silently_recovered(setup):
     assert worker.recovery_waiting and not storage.index.resources()
     from fluent_ui.components.import_queue import ImportQueue
     queue=ImportQueue(storage,app);owner=QWidget();queue.restore(owner);queue.cancel('import-test')
+    from test_ocr_queue import wait
+    wait(app,lambda:queue.requests['import-test'].state=='cancelled')
     assert not ImportCheckpoint.discover(storage.index)
     assert all(Path(p).exists() for p in sources)
     queue.shutdown();queue.ocr.close();owner.deleteLater()
@@ -209,7 +212,7 @@ def test_ocr_source_unavailable_waits_then_resumes(setup):
     for name in ['python.exe','worker.py','python312._pth']:(folder/name).write_text('test')
     path=Path(storage.index.absolute_path(storage.index.resource_by_id(rid)))
     hidden=path.with_suffix('.unavailable');path.rename(hidden)
-    service.enqueue([rid],job_id='source-test');wait(app,lambda:service.jobs['source-test']['state']=='waiting_source')
+    service.enqueue([rid],job_id='source-test');wait(app,lambda:service.jobs.get('source-test',{}).get('state')=='waiting_source')
     wait(app,lambda:not service.busy)
     assert service._items('source-test') and service.jobs['source-test']['failed']==0
     hidden.rename(path);service.resume('source-test');wait(app,lambda:not service.busy)
@@ -255,3 +258,124 @@ def test_delete_after_keeps_existing_live_directory_contract_and_blocks_replay(s
 
 # Reuse the existing real gallery fixture for the small UI acceptance above.
 from test_phase2_interaction import surface
+
+@pytest.mark.parametrize('boundary',['handoff-before','handoff-after'])
+def test_import_ocr_atomic_handoff_across_process_termination(setup,boundary):
+    app,root,storage,sources=setup
+    kill_at(root,boundary)
+    storage=StorageService(root/'library',storage.config)
+    storage.config.config['ocr_auto']=True
+    seen=[]
+    class Process:
+        def recognize(self,path,*_):
+            seen.append(path)
+            return dict(text='from import',raw_text='from import')
+        def close(self):pass
+    service=storage.ocr=OcrService(storage,process=Process())
+    from fluent_ui.components.import_queue import ImportQueue
+    queue=ImportQueue(storage,app)
+    owner=QWidget()
+    try:
+        with storage.index.connect(search=False) as db:
+            owners={row[0] for row in db.execute('SELECT DISTINCT kind FROM task_checkpoints WHERE task_id=?',('import-test',))}
+        queue.restore(owner)
+        assert len(storage.index.resources())==3
+        if boundary=='handoff-before':
+            assert owners=={'import'} and 'import-test' not in service.jobs
+            assert queue.requests['import-test'].state=='interrupted'
+            queue.resume('import-test')
+            wait(app,lambda:queue.requests['import-test'].state=='completed')
+        else:
+            assert owners=={'ocr'} and 'import-test' not in queue.requests
+            assert service.jobs['import-test']['state']=='interrupted'
+            service.resume('import-test')
+            wait(app,lambda:not service.busy)
+        assert service.jobs['import-test']['state']=='completed'
+        assert len(seen)==len(set(seen))==len(sources)
+        assert len(storage.index.resources())==len(sources)
+        assert not ImportCheckpoint.discover(storage.index) and not service.has_checkpoints('import-test')
+    finally:
+        queue.shutdown();service.close();owner.deleteLater()
+
+
+@pytest.mark.parametrize('state',['running','completed','partial'])
+def test_legacy_mixed_handoff_routes_recovery_without_reading_other_kinds(setup,state):
+    app,root,storage,sources=setup
+    job=ImportCheckpoint(storage,'import-test')
+    job.create(sources,ImportTarget(),None,False)
+    worker,_=run_remaining(storage,sources)
+    ids=job.accepted_resource_ids();assert len(ids)==len(sources)
+    from services.task_recovery import write_checkpoint
+    with storage.index.connect(search=False) as db:
+        if state=='partial':write_checkpoint(db,(job.id,'0'),state='pending')
+        checkpoint=dict(state='pending',force=False,overwrite=False,automatic=True)
+        if state!='completed':db.executemany('INSERT INTO task_checkpoints VALUES (?,?,?,?)',
+                                            [(job.id,rid,'ocr',json.dumps(checkpoint)) for rid in ids])
+        row=dict(id=job.id,origin='import',state='running' if state=='partial' else state,
+                 total=len(ids),done=0 if state!='completed' else len(ids),failed=0,skipped=0,generation=0)
+        db.execute("INSERT INTO library_meta VALUES ('ocr_task_jobs',?)",(json.dumps([row]),))
+    # Discover runs on GUI before completion of the legacy repair worker.
+    assert bool(ImportCheckpoint.discover(storage.index))==(state=='partial')
+    if state=='partial':
+        assert len(job.prepare())==len(sources)  # OCR payloads do not have import 'id' and 'directory'
+    service=OcrService(storage)
+    try:
+        wait(app,lambda:not service.busy)
+        with storage.index.connect(search=False) as db:
+            kinds={row[0] for row in db.execute('SELECT DISTINCT kind FROM task_checkpoints WHERE task_id=?',(job.id,))}
+        assert kinds==({'import','ocr'} if state=='partial' else {'ocr'} if state=='running' else set())
+        if state=='partial':
+            job.forget()
+            assert service.has_checkpoints(job.id)  # abandon never deletes the other kind
+        elif state=='running':
+            assert service.jobs[job.id]['state']=='interrupted' and service.has_checkpoints(job.id)
+        else:
+            assert service.jobs[job.id]['state']=='completed'
+    finally:service.close()
+
+def test_portable_handoff_uses_accepted_ids_and_preserves_legacy_done_units(setup):
+    import threading
+    from services.task_recovery import write_checkpoint
+    from services.ocr_data import OCR_VERSION
+    from fluent_ui.components.import_queue import ImportQueue
+    app,root,storage,sources=setup
+    source=ImportCheckpoint(storage,'import-test')
+    source.create(sources[:2],ImportTarget(),None,False)
+    worker,_=run_remaining(storage,sources[:2])
+    accepted=source.accepted_resource_ids()
+    assert len(accepted)==2
+    unrelated=storage.save_file(sources[2])[0]
+    # A later path lookup is allowed to disagree with the accepted original.
+    # A portable import must never OCR this substitute.
+    worker.result_paths=[unrelated]
+    with storage.index.connect(search=False) as db:
+        write_checkpoint(db,(source.id,'0'),state='pending')
+        old=dict(state='done',outcome='done',force=False,overwrite=False,automatic=True)
+        db.execute('INSERT INTO task_checkpoints VALUES (?,?,?,?)',(source.id,accepted[0],'ocr',json.dumps(old)))
+        metadata=dict(id=source.id,origin='import',state='running',total=1,done=0,failed=0,skipped=0,generation=0)
+        db.execute("INSERT INTO library_meta VALUES ('ocr_task_jobs',?)",(json.dumps([metadata]),))
+    calls=[]
+    class Process:
+        def recognize(self,path,*_):
+            calls.append(storage.index.resource(path)['id'])
+            return dict(text='new OCR',raw_text='new OCR')
+        def close(self):pass
+    service=storage.ocr=OcrService(storage,process=Process())
+    folder=service.component.root;folder.mkdir(parents=True,exist_ok=True)
+    (folder/'nekori-ocr.json').write_text(json.dumps(dict(protocol=1,version=OCR_VERSION)))
+    for name in ['python.exe','worker.py','python312._pth']:(folder/name).write_text('test')
+    queue=ImportQueue(storage,app)
+    try:
+        wait(app,lambda:not service.busy)
+        assert ImportCheckpoint.discover(storage.index)
+        with storage.index.connect(search=False) as db:
+            write_checkpoint(db,(source.id,'0'),state='done')
+        storage.config.config['ocr_auto']=True
+        result=[]
+        importer=threading.Thread(target=lambda:result.append(queue._finish_storage(worker)))
+        importer.start();importer.join(5)
+        wait(app,lambda:not service.busy)
+        assert result==[source.id] and calls==accepted[1:]
+        assert service.jobs[source.id]['state']=='completed' and service.jobs[source.id]['done']==2
+        assert not ImportCheckpoint.discover(storage.index) and not service.has_checkpoints(source.id)
+    finally:queue.shutdown();service.close()

@@ -71,7 +71,7 @@ def test_pointer_send_select_and_context_menu(surface, monkeypatch, ocr_state):
     monkeypatch.setattr(g, '_send_to_clipboard', send)
     s.config.set('gallery_click_action', 'send')
     QTest.mouseClick(target, Qt.LeftButton)
-    send.assert_called_once_with(c.image_path)
+    send.assert_called_once_with(c.image_path, expected=(c.entry_id, s.storage.index))
     assert not g.selected_keys
     s.config.set('gallery_click_action', 'select')
     QTest.mouseClick(target, Qt.LeftButton)
@@ -95,7 +95,7 @@ def test_pointer_send_select_and_context_menu(surface, monkeypatch, ocr_state):
     s.config.set('gallery_click_action', 'send')
     send.reset_mock()
     QTest.mouseClick(target, Qt.LeftButton)
-    send.assert_called_once_with(c.image_path)
+    send.assert_called_once_with(c.image_path, expected=(c.entry_id, s.storage.index))
     assert not g.selected_keys
     release.set()
     service.close()

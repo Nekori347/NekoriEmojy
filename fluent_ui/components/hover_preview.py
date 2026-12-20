@@ -233,14 +233,14 @@ class HoverPreviewPopup(QWidget):
                            f"border-radius: {visual.PANEL_RADIUS}px; }}")
 
     def show_preview(self, image_path, global_pos, size_config=320, category_str="",
-                     keyword_str="", info=None, anchor_rect=None, container_rect=None):
+                     keyword_str="", info=None, anchor_rect=None, container_rect=None, prepared=None):
         """
         显示预览窗口，并更新元数据
 
         `info` 提供文件名 / 相对路径等低权重文字；`container_rect` 非空时按
         固定模式把预览放进内容面板的角落（右下，被占用则左下），不再跟随鼠标。
         """
-        if not os.path.exists(image_path):
+        if prepared is None and not os.path.exists(image_path):
             return
 
         self.update_theme()
@@ -300,8 +300,7 @@ class HoverPreviewPopup(QWidget):
         self.setFixedSize(display_size, total_height)
         
         # 只读取图片尺寸，不载入原图像素数据。
-        reader = QImageReader(image_path)
-        original_size = reader.size()
+        original_size = prepared[0] if prepared is not None else QImageReader(image_path).size()
         
         target_size = self.calculate_scaled_size(original_size, max(1, display_size-8))
         
@@ -377,9 +376,14 @@ class HoverPreviewPopup(QWidget):
         else:
             # 直接按预览尺寸解码，避免 QPixmap(image_path) 先把超大原图
             # 完整载入内存后再缩放。target_size 已按原图比例计算。
-            reader = QImageReader(image_path)
-            reader.setScaledSize(target_size)
-            image = reader.read()
+            if prepared is not None:
+                image = prepared[1]
+                if image.size() != target_size:
+                    image = image.scaled(target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            else:
+                reader = QImageReader(image_path)
+                reader.setScaledSize(target_size)
+                image = reader.read()
 
             if not image.isNull():
                 pixmap = QPixmap.fromImage(image)

@@ -118,7 +118,7 @@ def test_effective_send_once(storage, tmp_path, scenario, expected):
     clipboard.callback(object(), '')
     clipboard.callback(object(), '')
     complete.assert_called_once_with(expected)
-    effective = scenario in {'sent', 'fallback'}
+    effective = scenario in {'sent', 'fallback', 'failed'}
     assert injector.paste.call_count == (1 if scenario == 'sent' else 0)
     if effective:
         service._history_tail.result(timeout=5)

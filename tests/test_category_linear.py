@@ -4,6 +4,7 @@ from PySide6.QtGui import QEnterEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from test_phase2_interaction import surface,settle
+from test_phase2_interaction import wait_for_write
 import pytest
 
 
@@ -151,12 +152,14 @@ def test_category_drop_placements_use_existing_feedback_and_data(surface):
     # The same contract commits persistent order and parentage, not a visual-only move.
     point=g.grid_container.mapTo(g,QPoint(rect.center().x(),rect.top()+1))
     before_target=g._resolve_drop(point,mime)[0];g._apply_node_drop([s.child],before_target);settle(s.app)
+    wait_for_write(s.storage)
     ids=[e['id'] for e in s.storage.index.content(s.parent)]
     assert ids.index(s.child)+1==ids.index(target)
     g.refresh_content_incremental(reason='fixture',parents={s.parent});settle(s.app)
     i=next(i for i,e in enumerate(g._entries) if e['id']==target)
     point=g.grid_container.mapTo(g,g.renderer.index.rects[i].center())
     g._apply_node_drop([s.child],g._resolve_drop(point,mime)[0]);settle(s.app)
+    wait_for_write(s.storage)
     assert s.storage.node(s.child)['parent_id']==target
     assert [e['id'] for e in s.storage.index.content(target)]==[s.child]
 

@@ -7,6 +7,8 @@ manual order; the left tree is a projection of the same node tree.
 from services.i18n import t, bind_text, translated
 import json
 import os
+import sqlite3
+from concurrent.futures import CancelledError
 from bisect import bisect_right
 from time import time_ns
 
@@ -28,14 +30,14 @@ from fluent_ui.components.node_card import NodeCard, NODE_MIME, RESOURCE_MIME
 from fluent_ui.components.gallery_model import occurrence_id
 from fluent_ui.components.library_tree import LibraryTree, ALL_RESOURCES, HOVER_EXPAND_MS
 from fluent_ui.components.hover_preview import HoverPreviewPopup
-from fluent_ui.components.hover_preview_controller import HoverPreviewController
+from fluent_ui.components.hover_preview_controller import CatalogPreviewSource, HoverPreviewController
 from fluent_ui.components.keycap_label import KeycapLabel
 from fluent_ui.components import dialogs
 from fluent_ui.components.drop_contract import (
     APPLY_TAG, APPLY_TAG_TO_SUBTREE, APPEND, COPY, EdgeAutoScroller, DropFeedback, DropCancelZone, DropTarget, IMPORT,
     INSERT_AFTER, INSERT_BEFORE, INTO, INVALID, INVALID_TARGET, MOVE, TAG_MIME,
     axis_ratio, edge_placement, parse_list_payload, parse_node_payload,
-    viewport_rect, tag_drop_target,
+    viewport_rect, tag_drop_target, current_drop_operation, DropReceipt,
 )
 from fluent_ui.components.tag_model import TagModel
 from fluent_ui.components.tag_panel import TagPanel
@@ -46,7 +48,7 @@ from fluent_ui.components.section_index import SectionIndexModel, SectionNavigat
 from services.i18n import t, i18n_engine, bind_text, translated
 from fluent_ui import visual
 from fluent_ui.components.navigation import TabStrip, ContentPane, HierarchyLocationHeader, SortCycleButton, AttachedTabRow
-from services.library_index import ROOT
+from services.library_index import ROOT, CategoryPromotionConflict
 from services.action_policy import ActionContext, ActionPolicy
 from services.resource_sort import ResourceSort
 from services.send_target import SendTargetService, SendResult
@@ -133,6 +135,7 @@ class ImportThread(QThread):
         self.target_node = target_node or ALL_RESOURCES
         self.insert_position = insert_position
         self.delete_after = delete_after
+        self.inbox_sources = {}; self.inbox_skipped = set()
         import threading
         self.cancel_event=threading.Event();self.job_id='';self.duplicate_resolver=None
         self.result_paths=[];self.errors=[];self.cancelled_count=0
@@ -148,10 +151,20 @@ class ImportThread(QThread):
 
     def cancel(self):self.cancel_event.set()
 
+    def _inbox_source_matches(self, source):
+        if source not in self.inbox_sources:
+            return True
+        from services.inbox_source import inbox_stamp
+        return inbox_stamp(source) == self.inbox_sources[source]
+
+    def _discard_imported_source(self, source):
+        if self.delete_after and isinstance(source, str) and os.path.isfile(source) and self._inbox_source_matches(source):
+            os.remove(source)
+
     def _handle_failed_import(self, filepath):
         import shutil
         from datetime import datetime
-        if self.delete_after and os.path.exists(filepath):
+        if self.delete_after and os.path.exists(filepath) and self._inbox_source_matches(filepath):
             abs_filepath = os.path.normcase(os.path.abspath(filepath))
             abs_inbox = os.path.normcase(os.path.abspath(self.storage.inbox_dir))
             if abs_filepath.startswith(abs_inbox) and not abs_filepath.startswith(
@@ -190,6 +203,14 @@ class ImportThread(QThread):
                 if self.trace:self.trace.failure(exc,stage='cleanup')
 
     def run(self):
+        from services.import_covers import ImportCovers
+        covers = ImportCovers(self.storage)
+        from services.resource_import import ProgressiveImport
+        if self.operation is None or isinstance(self.operation, ProgressiveImport):
+            self.storage.import_context.category_covers = covers
+            self.storage.import_context.animation_updates = {}
+        if isinstance(self.operation, ProgressiveImport):
+            self.storage.import_context.held_animations = []
         try:self._run_import()
         except Exception as exc:
             if self.trace:self.trace.failure(exc,stage='finalize')
@@ -197,6 +218,14 @@ class ImportThread(QThread):
             saved,duplicates,failed=self.outcome
             self.outcome=(saved,duplicates,failed+int(not self.cancel_event.is_set()))
         finally:
+            try:
+                self.storage.importer.finish_held_animations()
+                self.storage.importer.publish_animation_updates()
+                covers.finish(self.cancel_event.is_set, lambda node: self.committed.emit([], {node}))
+            finally:
+                self.storage.import_context.category_covers = None
+                self.storage.import_context.animation_updates = None
+                self.storage.import_context.held_animations = None
             try:self._cleanup_temporaries()
             finally:
                 context=self.storage.import_context
@@ -205,7 +234,7 @@ class ImportThread(QThread):
                     if isinstance(source,ImportBytes):source.data=b'';source.fallback_url=''
                 for name,value in (('job_id',''),('duplicate_resolver',None),('cancelled',None),
                     ('normalized',None),('checkpoint',None),('deferred_duplicates',None),
-                    ('duplicate_choice',''),('committed',None),('import_trace',None),('accepted',None)):
+                    ('duplicate_choice',''),('committed',None),('import_trace',None),('accepted',None),('registered_id',None)):
                     setattr(context,name,value)
         if self.finish_storage is not None:
             try:
@@ -279,6 +308,8 @@ class ImportThread(QThread):
                     self.recovery_waiting=str(exc);break
             temporary=None;pending_before=len(pending);paths_before=len(self.result_paths)
             try:
+                if isinstance(source, str) and not self._inbox_source_matches(source):
+                    raise ImportSkipped()
                 if not unit:
                     position=self.storage.index.insertion_slot(self.target_node,before)
                     target=ImportTarget(self.target_node,position)
@@ -321,7 +352,7 @@ class ImportThread(QThread):
                     self.errors.extend(result.errors.values())
                     if unit and result.errors:self.recovery.mark(unit,state='failed')
                     if result.errors:self._handle_failed_import(source)
-                    elif self.delete_after and not result.cancelled and len(pending)==pending_before and os.path.isfile(source):os.remove(source)
+                    elif not result.cancelled and len(pending)==pending_before:self._discard_imported_source(source)
                 if unit and len(self.result_paths)>paths_before:
                     # register() committed the receipt; mirror it for this run's
                     # next sibling slot, including an initially empty category.
@@ -356,7 +387,12 @@ class ImportThread(QThread):
                     unit=self.recovery.units[candidate.checkpoint[1]] if self.recovery and candidate.checkpoint else None
                     if decision=='skip':
                         self.cancelled_count+=1
+                        if isinstance(candidate.source, str) and candidate.source in self.inbox_sources:
+                            self.inbox_skipped.add(candidate.source)
                         if unit:self.recovery.mark(unit,state='skipped')
+                        continue
+                    if isinstance(candidate.source, str) and not self._inbox_source_matches(candidate.source):
+                        self.cancelled_count+=1
                         continue
                     if unit:
                         self.recovery.validate(unit)
@@ -375,7 +411,7 @@ class ImportThread(QThread):
                         self.result_paths.append(saved);skipped_count+=int(duplicate);saved_count+=int(not duplicate)
                         self.new_resource_count+=int(not duplicate)
                         self.kept_count+=int(decision=='keep' and not duplicate)
-                        if self.delete_after and isinstance(candidate.source,str) and os.path.isfile(candidate.source):os.remove(candidate.source)
+                        self._discard_imported_source(candidate.source)
                     except InterruptedError:break
                     except RecoveryWait as exc:self.recovery_waiting=str(exc);break
                     except Exception as exc:
@@ -389,20 +425,27 @@ class ImportThread(QThread):
 
     def _run_operation(self,context):
         context.accepted=[];context.skipped=0
-        before={r['id'] for r in self.storage.index.resources()}
+        from services.resource_import import ProgressiveImport
+        progressive = isinstance(self.operation, ProgressiveImport)
+        before=None if progressive else {r['id'] for r in self.storage.index.resources()}
         failed=0
         def progress(done,total,message=''):
             if self.cancel_event.is_set():raise InterruptedError()
             if message:self.stage.emit(str(message))
             self.progress.emit(done,total+1 if total>0 else 0)
-        try:self.result=self.operation(progress)
+        try:
+            if progressive:
+                self.result=self.operation.run(progress, self.committed.emit)
+            else:
+                self.result=self.operation(progress)
         except InterruptedError:pass
         except Exception as exc:
             if not self.cancel_event.is_set():failed=1;self.errors.append(str(exc))
         finally:
             accepted=context.accepted;self.result_paths=list(dict.fromkeys(path for path,_ in accepted))
             self.cancelled_count=context.skipped
-            saved=len({r['id'] for path in self.result_paths if (r:=self.storage.index.resource(path))}-before)
+            saved=(len({path for path,duplicate in accepted if not duplicate}) if progressive else
+                   len({r['id'] for path in self.result_paths if (r:=self.storage.index.resource(path))}-before))
             self.new_resource_count=saved
             duplicates=sum(int(duplicate) for _,duplicate in accepted)
             if isinstance(self.result,dict):
@@ -470,8 +513,10 @@ class CategorySidebar(Surface):
         build_sidebar(self)
 
     # -- compatibility surface ----------------------------------------
-    def refresh_list(self, select_category=None):
-        node_id = self._as_node_id(select_category)
+    def refresh_list(self, select_category=None, *, node_id=None):
+        """A verified ID need not go through the legacy display-path adapter."""
+        if node_id is None:
+            node_id = self._as_node_id(select_category)
         self.tree.set_icon_size(self.config.get("sidebar_icon_size", 20) if self.config else 20)
         self.tree.refresh(select=node_id)
         if hasattr(self, 'icons'):
@@ -583,22 +628,45 @@ class CategorySidebar(Surface):
     def _on_node_reparented(self, node_id, parent_id, position):
         self._on_nodes_dropped([node_id], parent_id, position)
 
-    def _on_nodes_dropped(self, node_ids, parent_id, position):
-        old_parents = {self.tree._parent_of(node_id) for node_id in node_ids}
-        try:
-            self.storage.move_nodes(node_ids, parent_id, position)
-        except (KeyError, ValueError) as exc:
-            self._error(t('无法移动分类'), str(exc))
+    def _on_nodes_dropped(self, node_ids, parent_id, position, *, target=None):
+        ids = tuple(node_ids)
+        if not ids:
             return False
+        anchored = target is not None and target.placement in (INSERT_BEFORE, INSERT_AFTER)
+        anchor = target.target_id if anchored else None
+        after = anchored and target.placement == INSERT_AFTER
+        if target is not None and target.placement == APPEND:
+            position = None
+        def apply(outcome):
+            reordered, parents = outcome
+            self.storage._drag_order_completed(reordered, 'node')
+            if parents:
+                self._project_nodes_dropped(ids, parent_id, parents)
+            return bool(parents)
+        return self.gallery_view._submit_sort(
+            lambda index, cancel: index.move_nodes(ids, parent_id, position, report_parents=True,
+                                                   anchor=anchor, after=after, cancelled=cancel),
+            apply, t('无法移动分类'), is_change=lambda outcome: bool(outcome[1]))
+
+    def _project_nodes_dropped(self, node_ids, parent_id, changed_parents):
         self.tree.patch_nodes(node_ids, parent_id)
+        counts = self.storage.node_counts(changed_parents)
+        self.tree.patch_direct_counts(counts)
         self.icons.refresh()
         self._update_section_index()
-        self.gallery_view.refresh_content_incremental(reason='structure', parents=old_parents | {parent_id})
+        gallery = self.gallery_view
+        scope = getattr(gallery, 'active_view_node', gallery.current_node)
+        if scope != gallery.content_scope_node():
+            gallery.set_node(gallery.current_node, force=True)
+        else:
+            gallery.refresh_content_incremental(reason='structure', parents=changed_parents,
+                                                counts=counts, partial_counts=True)
         return True
 
     def _on_resources_dropped(self, node_id, paths, global_pos, sources=None):
         if self.gallery_view:
-            self.gallery_view.request_resource_drop(paths, node_id, global_pos=global_pos, sources=sources)
+            return self.gallery_view.request_resource_drop(paths, node_id, global_pos=global_pos, sources=sources)
+        return False
 
     def _on_files_dropped(self, node_id, paths):
         if self.gallery_view:
@@ -713,23 +781,44 @@ class CategorySidebar(Surface):
             self.gallery_view.import_paths_to([directory], parent_id or ALL_RESOURCES)
 
     def delete_node(self, node_id):
-        node = self.storage.node(node_id)
-        if not node:
+        index = self.storage.index
+        node = index.node(node_id)
+        if not node or node_id == ROOT:
             return
-        stats = self.storage.node_counts().get(node_id, {"resources": 0, "children": 0})
+        stats = self.storage.node_counts((node_id,))[node_id]
+        gallery = self.gallery_view
+        old_scope = gallery.content_scope_node() if gallery else None
         confirmed = dialogs.confirm(
             self.window(), t("删除分类"),
             t('删除分类“{value_0}”？').format(value_0=node['name']),
             ok_text=t("删除"), danger=True, code="NODE/DELETE",
             hint=(t('分类本身将被删除，表情文件不会删除。\n其下 {child_count} 个子分类将提升到上一级。\n直接属于该分类的 {emote_count} 张表情将移出分类。').format(child_count=stats['children'], emote_count=stats['resources'])))
-        if not confirmed:
+        if (not confirmed or index is not self.storage.index
+                or getattr(self.storage, '_library_switching', False)):
             return
-        self.storage.delete_node(node_id)
-        if self.gallery_view and self.gallery_view.current_node == node_id:
-            self.gallery_view.set_node(ALL_RESOURCES)
-        self.refresh_list(self.tree.current_node_id)
-        if self.gallery_view:
-            self.gallery_view.show_success(t("分类已删除"), quiet=True)
+        import sqlite3
+        try:
+            parent = self.storage.delete_node(node_id, report_parent=True)
+        except CategoryPromotionConflict as exc:
+            self._error(t("无法删除分类"), t("上一级已存在同名分类“{name}”，子分类无法提升。原分类和表情均未改动。").format(name=str(exc)))
+            return
+        except sqlite3.Error as exc:
+            self._error(t("无法删除分类"), str(exc))
+            return
+        if not parent:
+            return
+        nodes = index.nodes()
+        counts = self.storage.node_counts()
+        self.sync_nodes(nodes, counts)
+        if gallery:
+            if gallery.current_node == node_id:
+                gallery.set_node(ALL_RESOURCES)
+            elif old_scope == node_id:
+                gallery.set_node(gallery.current_node, force=True)
+            else:
+                gallery.refresh_content_incremental(reason='delete_node', parents={parent},
+                                                    nodes=nodes, counts=counts)
+            gallery.show_success(t("分类已删除"), quiet=True)
 
     def export_node(self, node_id):
         from PySide6.QtCore import QUrl
@@ -821,7 +910,7 @@ class CategorySidebar(Surface):
         menu.exec(global_pos)
 
 
-class GalleryInterface(QWidget):
+class GalleryInterface(QWidget, CatalogPreviewSource):
     """Library view: left node tree + right mixed content grid."""
 
     setting_requested = Signal()
@@ -834,19 +923,31 @@ class GalleryInterface(QWidget):
     send_finished = Signal(object)
     representative_changed = Signal(str)
     location_read = Signal(object, object)
+    projection_read = Signal(object, object)
     frequent_read = Signal(object, object)
+    recent_read = Signal(object, object)
+    statistics_read = Signal(object, object)
 
     def __init__(self, storage_service, clipboard_service, config_service, parent=None, *, send_target_service=None, defer_background=False):
         super().__init__(parent=parent)
         from concurrent.futures import ThreadPoolExecutor
         self._location_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Gallery read')
-        self._location_future = None
+        # No slow statistics read can delay a later category or Recent read.
+        self._statistics_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Gallery statistics')
+        self._location_future = self._statistics_future = None
+        self._visible_count_context = self._visible_tag_context = None
+        self.statistics_read.connect(self._apply_statistics_read, Qt.QueuedConnection)
         self._resource_lens = None
         self._frequent_entries = None
         self._frequent_future = None
         self._frequent_again = False
+        self._recent_ids = ()
+        self._recent_future = None
+        self._recent_again = False
+        self.recent_read.connect(self._apply_recent_read, Qt.QueuedConnection)
         self.frequent_read.connect(self._apply_frequent_read, Qt.QueuedConnection)
         self.location_read.connect(self._apply_location_read, Qt.QueuedConnection)
+        self.projection_read.connect(self._apply_projection_read, Qt.QueuedConnection)
         QApplication.instance().aboutToQuit.connect(self.stop_location_reads)
         self._defer_background = defer_background
         self.storage = storage_service
@@ -906,6 +1007,7 @@ class GalleryInterface(QWidget):
         # Signature of the view the current cards were built for; an incremental
         # update is only valid while it is unchanged.
         self._view_signature_at_build = None
+        self._rendered_location = None
         self._display_mode = "mixed"
         # Manual order is canonical; a display sort is temporary and never
         # writes back, so position-level actions must fall back to append.
@@ -961,8 +1063,10 @@ class GalleryInterface(QWidget):
         # Tracked in memory: writing the session file on every wheel tick would
         # turn scrolling the sidebar into a stream of disk writes.
         self.sidebar.tree.verticalScrollBar().valueChanged.connect(self._remember_sidebar_scroll)
-        # Loading belongs to startup/mutations, never to palette refresh.
-        self.sidebar.refresh_list(self.current_node)
+        # The restored ID was already resolved by index.node. The cold tree
+        # has no cached nodes yet; treating this ID as a legacy label would
+        # scan every category just to pass exactly the same ID downstream.
+        self.sidebar.refresh_list(node_id=self.current_node)
         self._load_location()
         self.storage.availability.changed.connect(self._availability_changed)
         self.storage.availability.scan_failed.connect(self._availability_scan_failed)
@@ -976,13 +1080,13 @@ class GalleryInterface(QWidget):
         self._ocr_refresh_timer.setSingleShot(True);self._ocr_refresh_timer.setInterval(600)
         self._ocr_refresh_timer.timeout.connect(self._refresh_ocr_results)
         self.ocr.text_changed.connect(self._ocr_text_changed)
+        self.ocr.control_failed.connect(self.show_error)
         from fluent_ui.components.import_queue import import_queue
         self.imports=import_queue(self.storage)
         self._task_refresh_timer=QTimer(self);self._task_refresh_timer.setSingleShot(True);self._task_refresh_timer.setInterval(80)
         self._task_refresh_timer.timeout.connect(self._sync_background_tasks)
         self.imports.changed.connect(self._schedule_task_refresh)
         self.ocr.changed.connect(self._schedule_task_refresh)
-        self.imports.files_finished.connect(self._queued_files_finished)
         self.imports.resources_committed.connect(self._queued_resources_committed)
         from services.task_recovery import ImportCheckpoint
         self._dismissed_recovery_notices=ImportCheckpoint.dismissed_notifications(self.storage.index)
@@ -1137,7 +1241,7 @@ class GalleryInterface(QWidget):
         self.tag_panel_host.occlusion_changed.connect(self._tag_overlay_changed)
         self.tag_panel.tags_changed.connect(self._on_tags_changed)
         self.tag_panel.filter_requested.connect(self._toggle_tag)
-        self.tag_panel.apply_requested.connect(self.apply_tag_to_paths)
+        self.tag_panel.commit_resource_drop = self.apply_tag_to_paths
         self.tag_panel.message_requested.connect(self._on_tag_panel_message)
         flow = self.tag_panel.flow
         flow.manual_required.connect(lambda: self.feedback_host.hint(
@@ -1380,7 +1484,9 @@ class GalleryInterface(QWidget):
         node_id = node_id or ALL_RESOURCES
         if node_id != ROOT and node_id not in self.sidebar.tree._node_records:
             node_id = ALL_RESOURCES
-        if not force and node_id == self.current_node and self.content_scope_node() == node_id and self._view_state_is_default() and self.scroll_area.isEnabled():
+        if (not force and node_id == self.current_node and self.content_scope_node() == node_id
+                and self._view_state_is_default() and self.scroll_area.isEnabled()
+                and self._view_signature_at_build == self._view_signature()):
             self.finish_selection()
             return
         if node_id != self.current_node:
@@ -1399,7 +1505,7 @@ class GalleryInterface(QWidget):
         self._search_timer.stop()
         self.filter_state = FilterState()
         self.active_tags.clear()
-        self._load_location(location_anchor=self._decode_anchor(self._location_anchors.get(node_id)))
+        self._load_location(force_read=force, location_anchor=self._decode_anchor(self._location_anchors.get(node_id)))
         self._save_view_state()
 
     def set_category(self, category_name):
@@ -1411,11 +1517,14 @@ class GalleryInterface(QWidget):
         self.set_node(labels.get(category_name, category_name))
 
     def set_search_keyword(self, keyword):
+        if self.search_keyword.strip() != keyword.strip():
+            self._cancel_view_gestures()
         self.search_keyword = keyword
         self._search_timer.start(280)
 
     def _execute_search(self):
         self._request_frequent_read()
+        self._request_recent_read()
         self.refresh_content()
 
     def _ocr_text_changed(self,rid):
@@ -1431,99 +1540,46 @@ class GalleryInterface(QWidget):
         if paths and self.search_keyword.strip():
             self.refresh_content_incremental(reason='ocr',paths=paths,parents=set())
 
+    def _projection_input(self):
+        # All mutable view inputs are captured on the GUI thread.
+        from copy import copy
+        return (self.content_scope_node(), self.search_keyword, self.search_scope,
+                copy(self.filter_state), frozenset(self.active_tags), frozenset(self._expanded_nodes),
+                self.content_sort, t('全部表情'))
+
     def _collect_entries(self):
         from services.search_text import search_query
-        content_node = self.content_scope_node()
-        query = search_query(self.search_keyword)
-        keyword = query.text
-        self._display_mode = 'search' if keyword else ('resources' if content_node == ROOT else 'mixed')
-        projections = self.storage.index.search_projections() if keyword else {}
-        categories = self.storage.get_image_to_categories_map() if self.filter_state.unclassified else {}
-        def matches(entry):
-            tags = set(self.storage.parse_tags(entry['tags']))
-            return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
-        # HERE/ALL are keyword search scopes, even while a library view is open.
+        from fluent_ui.components.gallery_model import project_gallery
+        keyword = search_query(self.search_keyword).text
+        self._display_mode = 'search' if keyword else ('resources' if self.content_scope_node() == ROOT else 'mixed')
         if self._resource_lens and not keyword:
             self._display_mode = self._resource_lens
+            categories = self.storage.get_image_to_categories_map() if self.filter_state.unclassified else {}
+            def matches(entry):
+                tags = set(self.storage.parse_tags(entry['tags']))
+                return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
             if self._resource_lens == 'frequent':
                 return [entry for entry in self._frequent_entries or () if matches(entry)]
-            entries = {e['path']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
-            return [dict(entries[path], _parent=ROOT, _depth=0) for path in self.storage.get_recent_images()
-                    if path in entries and matches(entries[path])]
-        def collect(parent, depth):
-            result = []
-            for original in self.entry_model.entries_of(parent):
-                entry = dict(original, _parent=parent, _depth=depth)
-                if entry['kind'] == 'resource' and not matches(entry):
-                    continue
-                if parent == ROOT and entry['kind'] == 'node':
-                    continue
-                result.append(entry)
-                if entry['kind'] == 'node' and entry['id'] in self._expanded_nodes:
-                    result.extend(collect(entry['id'], depth+1))
-            return result
-        if not keyword:
-            return self._apply_content_sort(collect(content_node, 0))
-        search_node = ROOT if self.search_scope == 'all' else content_node
-        scope = ({n['id'] for n in self.storage.index.subtree(search_node)} | {search_node}
-                 if search_node != ROOT else set())
-        memberships = {}
-        for member in self.storage.index.memberships():
-            if search_node == ROOT or member['node_id'] in scope:
-                memberships.setdefault(member['resource_id'], []).append(member['node_id'])
-        # One pass over the (small) node tree instead of a per-hit ancestor
-        # walk, which opened a database connection for every result row.
-        node_paths = {row['id']: row['path'] for row in self.storage.node_choice_rows()}
-        result = []
-        ranks = {}
-        for original in self.entry_model.entries_of(ROOT):
-            if original['kind'] != 'resource' or not matches(original):
-                continue
-            rank = query.rank(projections.get(original['id']))
-            if rank is None:
-                continue
-            ranks[original['id']] = rank
-            parents = memberships.get(original['id'], [])
-            if search_node != ROOT and not parents:
-                continue
-            parent = ROOT if search_node == ROOT else (content_node if content_node in parents else parents[0])
-            names = [node_paths[p] for p in parents if p in node_paths]
-            source_label = ' · '.join(names) if names else t('全部表情')
-            result.append(dict(original, _parent=parent, _depth=0, _source_label=source_label, _unclassified_source=not parents))
-        return sorted(self._apply_content_sort(result), key=lambda entry: ranks[entry['id']])
-
-    def _apply_content_sort(self, entries):
-        """Apply the temporary display sort to what is rendered.
-
-        Only resources are reordered, and only inside each contiguous run
-        between two nodes: node entries are structural section breaks and keep
-        their slots. Nothing is written back, so the manual order is intact
-        when the user returns to it.
-        """
-        return ResourceSort(self.content_sort).project(entries)
+            entries = {e['id']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
+            return [dict(entries[identity], _parent=ROOT, _depth=0) for identity in self._recent_ids
+                    if identity in entries and matches(entries[identity])]
+        return project_gallery(self.storage, self.entry_model.entries_of, *self._projection_input())
 
     def _matches_filter(self, entry, tags, categories_map):
-        state = self.filter_state
-        if not state.is_active():
-            return True
-        if state.no_tag and tags:
-            return False
-        if state.unclassified and categories_map.get(entry["path"]):
-            return False
-        if state.missing:
-            return entry["status"] == "missing"
-        animated = self.storage.is_animated(entry["path"])
-        if state.is_gif and not state.is_static and not animated:
-            return False
-        if state.is_static and not state.is_gif and animated:
-            return False
-        return True
+        from fluent_ui.components.gallery_model import matches_filter
+        return matches_filter(self.filter_state, self.storage, entry, tags, bool(categories_map.get(entry["path"])))
 
     def _view_signature(self):
         return (self.content_scope_node(), self.search_keyword.strip(), self.content_sort,
                 self.search_scope if self.search_keyword.strip() else None,
                 tuple(vars(self.filter_state).values()), tuple(sorted(self.active_tags)),
                 tuple(sorted(self._expanded_nodes)), self._resource_lens)
+
+    def _projection_epoch(self, signature):
+        index = self.storage.index
+        return (index, index.catalog_revision,
+                index.search_revision if signature[1] else None,
+                index.recent_revision if signature[-1] and not signature[1] else None)
 
     @property
     def _recent_view(self):
@@ -1565,12 +1621,55 @@ class GalleryInterface(QWidget):
             self._frequent_entries = None
             self.entry_model.invalidate_projections(lens='frequent')
             self._request_frequent_read()
+        elif lens == 'recent':
+            self.entry_model.invalidate_projections(lens='recent')
+            self._request_recent_read()
         self.refresh_content()
 
     def _recent_changed(self):
         self.entry_model.invalidate_projections(lens='recent')
-        if self._recent_view and not self.search_keyword.strip():
-            self.refresh_content(reason='recent')
+        self._request_recent_read()
+
+    def _request_recent_read(self):
+        if not self._recent_view or self.search_keyword.strip() or self._location_executor is None:
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_recent_read = True
+            return
+        if self._recent_future is not None:
+            self._recent_again = True
+            return
+        self._recent_again = False
+        index = self.storage.index
+        limit = self.config.get('recent_limit', 30)
+        revision = index.recent_revision
+        future = self._location_executor.submit(self.storage.recent_records, limit)
+        self._recent_future = future
+        future.add_done_callback(lambda done: self.recent_read.emit((index, limit, revision), done))
+
+    def _apply_recent_read(self, scope, future):
+        if future is not self._recent_future:
+            return
+        self._recent_future = None
+        index, limit, revision = scope
+        if index is not self.storage.index or not self._recent_view or self.search_keyword.strip():
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_recent_read = True
+            return
+        if self._recent_again or revision != index.recent_revision or limit != self.config.get('recent_limit', 30):
+            self._request_recent_read()
+            return
+        try:
+            identities = tuple(row['id'] for row in future.result())
+        except Exception as error:
+            if not future.cancelled():
+                self.show_error(t('无法访问资源库'), str(error))
+        else:
+            if identities != self._recent_ids:
+                self._recent_ids = identities
+                self.entry_model.invalidate_projections(lens='recent')
+                self.refresh_content(reason='recent')
 
     def _usage_changed(self):
         self.entry_model.invalidate_projections(lens='frequent')
@@ -1615,19 +1714,28 @@ class GalleryInterface(QWidget):
         if not self.search_keyword.strip():
             self.refresh_content(reason='frequent')
 
-    def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None, counts=None):
-        self._request_frequent_read()
+    def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None,
+                                    counts=None, partial_counts=False):
+        if reason not in {'remove_membership', 'delete_node'}:
+            self._request_frequent_read()
+        if self._requires_projection():
+            # Import/OCR cannot run a second synchronous projection while a
+            # find/filter request already owns the latest-view read token.
+            self.refresh_content(reason=reason, invalidate=reason != 'ocr')
+            return
         if self._view_signature_at_build != self._view_signature() or not self.storage.index.node(self.current_node):
             self.refresh_content(reason=reason, invalidate=True)
             return
         anchors = tuple(self.renderer.visible_anchors())
         old_scroll = self.scroll_area.verticalScrollBar().value()
-        node_records=self.entry_model.sync(parents=parents, paths=paths, nodes=nodes, counts=counts)
+        node_records=self.entry_model.sync(parents=parents, paths=paths, nodes=nodes, counts=counts,
+                                          partial_counts=partial_counts)
         plain = not self._resource_lens and not self.search_keyword.strip() and not self.filter_state.is_active() and not self.active_tags and self.content_sort == 'manual'
         if plain:
             first = self.entry_model.patch_normal(self._entries, self.content_scope_node(), self._expanded_nodes)
         else:
             first = self.entry_model.patch(self._entries, self._collect_entries())
+        self._painted_projection_epoch = self._projection_epoch(self._view_signature_at_build)
         surviving = {occurrence_id(entry) for entry in self._entries}
         anchor = next((candidate for candidate in anchors if candidate[0] in surviving), None)
         self._reconcile_selection()
@@ -1641,14 +1749,28 @@ class GalleryInterface(QWidget):
 
         self._update_back_top()
 
+    def library_read_executors(self):
+        """All serial reads owned by this view, for both draining and disposal."""
+        return tuple(executor for executor in (getattr(self, '_location_executor', None),
+                     getattr(self, '_statistics_executor', None)) if executor is not None)
+
     def stop_location_reads(self):
-        executor, self._location_executor = self._location_executor, None
-        self._location_future = None
-        self._frequent_future = None
-        if executor is not None:
+        writes = getattr(self.storage, 'interactive_writes', None)
+        if writes is not None:
+            writes.close()
+        executors = self.library_read_executors()
+        self._location_executor = self._statistics_executor = None
+        self._location_future = self._frequent_future = self._recent_future = self._statistics_future = None
+        for executor in executors:
             executor.shutdown(wait=True, cancel_futures=True)
 
     def resume_library_reads(self):
+        if getattr(self, '_deferred_statistics_read', False):
+            self._deferred_statistics_read = False
+            self._request_context_statistics()
+        if getattr(self, '_deferred_recent_read', False):
+            self._deferred_recent_read = False
+            self._request_recent_read()
         if getattr(self, '_deferred_frequent_read', False):
             self._deferred_frequent_read = False
             self._request_frequent_read()
@@ -1656,7 +1778,7 @@ class GalleryInterface(QWidget):
             self._deferred_library_read=False
             QTimer.singleShot(0,self,self._load_location)
 
-    def _load_location(self, *, location_anchor=None):
+    def _load_location(self, *, location_anchor=None, force_read=False):
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
@@ -1665,18 +1787,36 @@ class GalleryInterface(QWidget):
             return
         if self._location_executor is None:
             return
-        if self._location_future is not None:
-            self._location_future.cancel()
-        self.preview_controller.cancel()
-        self.scroll_area.setEnabled(False)
-        self.command_bar.setEnabled(False)
-        self.tag_panel.setEnabled(False)
+        previous, self._location_future = self._location_future, None
+        if previous is not None:
+            previous.cancel()
         signature = self._view_signature()
-        revision = self.storage.index.search_revision
+        index = self.storage.index
+        revision = index.catalog_revision
+        scope = self.content_scope_node()
+        expanded = frozenset(self._expanded_nodes)
+        cached = {} if force_read else self.entry_model.location_cache(index, revision)
+        if self.current_node in cached and scope in cached:
+            # The current painted projection covers exactly this signature,
+            # including formerly expanded descendants below collapsed nodes.
+            if (signature == self._view_signature_at_build and
+                    self._rendered_location == (index, revision, self.current_node)):
+                self._set_location_interactive(True)
+                return
+            if expanded.issubset(cached):
+                # Do not queue a fully cached location behind an obsolete read.
+                self.refresh_content(location_anchor=location_anchor)
+                self._rendered_location = index, revision, self.current_node
+                return
+        # A same-scope read may refresh data without disabling the current view.
+        # Leave a different scope inert until the requested location is known.
+        if signature != self._view_signature_at_build:
+            self._cancel_view_gestures()
+            self._set_location_interactive(False)
         future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
-                    self.content_scope_node(), frozenset(self._expanded_nodes), dict(self.entry_model.direct))
+                                                scope, expanded, cached)
         self._location_future = future
-        state = (signature, revision, location_anchor)
+        state = (index, signature, revision, location_anchor)
         future.add_done_callback(lambda done: self.location_read.emit(state, done))
 
     def _apply_location_read(self, state, future):
@@ -1686,30 +1826,125 @@ class GalleryInterface(QWidget):
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
-        signature, revision, anchor = state
-        if signature != self._view_signature() or revision != self.storage.index.search_revision:
-            self._load_location(location_anchor=anchor)
+        index, signature, revision, anchor = state
+        current = self._view_signature()
+        if index is not self.storage.index or signature != current or revision != index.catalog_revision:
+            self._load_location(location_anchor=anchor if index is self.storage.index and signature == current else None)
             return
         try:
-            direct, counts, tag_usage = future.result()
+            direct = future.result()
         except Exception as error:
-            self.show_error(t('无法访问资源库'), str(error))
+            if signature != self._view_signature_at_build:
+                # Do not make an old category's cards interactive in the newly
+                # selected location. Clear that stale projection and allow retry.
+                self.clear_gallery()
+                self._entries = []
+                self._view_signature_at_build = None
+                self._reconcile_selection()
+                self._layout_position((None, 0))
+                self._update_placeholder()
+            self._set_location_interactive(True)
+            if not future.cancelled():
+                self.show_error(t('无法访问资源库'), str(error))
             return
-        self.entry_model.direct.update(direct)
-        self.refresh_content(location_anchor=anchor, prepared=(counts, tag_usage))
+        self.entry_model.accept_location(index, revision, direct)
+        self.refresh_content(location_anchor=anchor, fresh_rows=True)
+        self._rendered_location = index, revision, self.current_node
 
-    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, prepared=None):
+    def _cancel_view_gestures(self):
+        self.preview_controller.cancel()
+        markers = getattr(self, "new_markers", None)
+        if markers is not None:
+            markers.cancel()
+        for card in self.renderer.active.values():
+            if isinstance(card, EmojiCard):
+                card.cancel_pointer_press()
+
+    def _set_location_interactive(self, enabled):
+        self.scroll_area.setEnabled(enabled)
+        self.command_bar.setEnabled(enabled)
+        self.tag_panel.setEnabled(enabled)
+
+    def _requires_projection(self):
+        return bool(self.search_keyword.strip() or (not self._resource_lens and
+                    (self.filter_state.is_active() or self.active_tags)))
+
+    def _request_projection(self, options):
+        from fluent_ui.components.gallery_model import project_gallery
+        if self._location_executor is None:
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_library_read = True
+            return
+        previous = self._location_future
+        if previous is not None:
+            previous.cancel()
+        index, storage = self.storage.index, self.storage
+        signature, read_input = self._view_signature(), self._projection_input()
+        epoch = index.catalog_revision, index.search_revision if signature[1] else None
+        if options.get('invalidate'):
+            self.entry_model.invalidate()
+        if signature != self._view_signature_at_build:
+            self._cancel_view_gestures()
+            self._set_location_interactive(False)
+        def read():
+            rows = {}
+            def direct(parent):
+                if parent not in rows:
+                    rows[parent] = storage.entries_of(parent)
+                return rows[parent]
+            return project_gallery(storage, direct, *read_input)
+        future = self._location_executor.submit(read)
+        self._location_future = future
+        state = index, signature, epoch, options
+        future.add_done_callback(lambda done: self.projection_read.emit(state, done))
+
+    def _apply_projection_read(self, state, future):
+        if future is not self._location_future:
+            return
+        self._location_future = None
+        index, signature, epoch, options = state
+        if index is not self.storage.index or signature != self._view_signature():
+            # The next debounce (if typing) or explicit refresh owns the view.
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_library_read = True
+            return
+        if epoch != (index.catalog_revision, index.search_revision if signature[1] else None):
+            self._request_projection(options)
+            return
+        try:
+            prepared = future.result()
+        except Exception as error:
+            if signature != self._view_signature_at_build:
+                self.clear_gallery()
+                self._entries = []
+                self._view_signature_at_build = None
+                self._reconcile_selection()
+                self._layout_position((None, 0))
+                self._update_placeholder()
+            self._set_location_interactive(True)
+            if not future.cancelled():
+                self.show_error(t('无法访问资源'), str(error))
+            return
+        self.refresh_content(**options, prepared=prepared)
+
+    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, fresh_rows=False, prepared=None):
         """Rebuild the entry list; `anchor` keeps one entry fixed on screen.
 
         `first_key` names the entry that changed: everything from its row on is
         relaid out, everything above it is reused.
         """
-        if self._location_future is not None:
-            self._location_future.cancel()
-            self._location_future = None
-        self.scroll_area.setEnabled(True)
-        self.command_bar.setEnabled(True)
-        self.tag_panel.setEnabled(True)
+        if prepared is None and self._requires_projection():
+            self._request_projection(dict(reason=reason, anchor=anchor, first_key=first_key,
+                                          invalidate=invalidate, location_anchor=location_anchor,
+                                          fresh_rows=fresh_rows))
+            return
+        previous, self._location_future = self._location_future, None
+        if previous is not None:
+            previous.cancel()
+        self._rendered_location = None
+        self._set_location_interactive(True)
         nodes = self.sidebar.tree._node_records
         if self.current_node != ROOT and self.current_node not in nodes:
             self.current_node = ROOT
@@ -1731,12 +1966,17 @@ class GalleryInterface(QWidget):
         current_position = self._pending_position or self._position()
         if old is not None and old != signature:
             self._remember_location_anchor()
-            self.entry_model.remember_view(old, self._entries, current_position)
+            self.entry_model.remember_view(old, self._entries, current_position,
+                                           getattr(self, "_painted_projection_epoch", None))
         if invalidate:
             self.entry_model.invalidate()
-        snapshot = self.entry_model.snapshots.get(signature) if old != signature else None
+        self.entry_model.validate_search_snapshots(self.storage.index)
+        epoch = self._projection_epoch(signature)
+        snapshot = self.entry_model.location_snapshot(signature, epoch) if old != signature else None
         self._display_mode = 'search' if self.search_keyword.strip() else ('resources' if self.content_scope_node() == ROOT else 'mixed')
-        if snapshot is not None and snapshot[0] is not None:
+        if prepared is not None:
+            self._entries = prepared
+        elif not fresh_rows and snapshot is not None and snapshot[0] is not None:
             self._entries = list(snapshot[0])
         else:
             self._entries = self._collect_entries()
@@ -1752,8 +1992,9 @@ class GalleryInterface(QWidget):
         self._pending_position = None
         self._reconcile_selection()
         self._view_signature_at_build = signature
+        self._painted_projection_epoch = epoch
         self._layout_position(position or (None, 0), first=self._first_index(first_key))
-        self._rebuild_context_strip(nodes=nodes, prepared=prepared)
+        self._rebuild_context_strip(nodes=nodes)
         self._sync_command_bar()
         self._update_placeholder()
 
@@ -1839,7 +2080,7 @@ class GalleryInterface(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _rebuild_context_strip(self, *, nodes=None, prepared=None):
+    def _rebuild_context_strip(self, *, nodes=None):
         self._clear_layout(self.chip_layout)
         path = ([dict(id=ROOT, name=t('全部表情'))] if self.current_node == ROOT
                 else [n for n in self.storage.node_path(self.current_node,nodes=nodes) if n['id'] != ROOT])
@@ -1855,11 +2096,6 @@ class GalleryInterface(QWidget):
             self.location_rail.set_counts(t('表情 {count} 张').format(count=len(self._entries)))
         else:
             self.location_rail.set_path(path, return_node)
-            location_entries = self.entry_model.entries_of(self.current_node)
-            resources = (prepared[0] if prepared else self.storage.subtree_resource_counts()).get(self.current_node,0)
-            children = 0 if self.current_node == ROOT else sum(e['kind'] == 'node' for e in location_entries)
-            self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
-                                       t('{value_0} 个子分类').format(value_0=children))
         for field, label in (('no_tag', '无标签'), ('unclassified', '未分类'),
                              ('is_gif', '动图'), ('is_static', '静态表情'), ('missing', '找不到文件的表情')):
             if getattr(self.filter_state, field):
@@ -1869,7 +2105,72 @@ class GalleryInterface(QWidget):
         title = path[-1]["name"] if path else self.current_category
         self._rebuild_category_tabs(title, nodes=nodes)
         self.chip_layout.addStretch()
-        self._rebuild_tag_panel(usage=prepared[1] if prepared else None)
+        self._request_context_statistics()
+
+    def _context_statistics_key(self):
+        index = self.storage.index
+        scope = None if (self._resource_lens or self.search_keyword.strip()
+                         or self.filter_state.is_active()) else self.content_scope_node()
+        return index, index.catalog_revision, scope, not bool(self._resource_lens)
+
+    def _request_context_statistics(self):
+        if self._statistics_executor is None or self._view_signature_at_build != self._view_signature():
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_statistics_read = True
+            return
+        key = self._context_statistics_key()
+        index, revision, scope, need_counts = key
+        seed = self.entry_model.statistics_seed(index, revision, scope)
+        self._present_context_statistics(key, seed)
+        if seed.ready(scope, need_counts) or self._statistics_future is not None:
+            return
+        future = self._statistics_executor.submit(self.entry_model.read_statistics, scope, need_counts, seed)
+        self._statistics_future = future
+        future.add_done_callback(lambda done: self.statistics_read.emit(key, done))
+
+    def _apply_statistics_read(self, key, future):
+        if future is not self._statistics_future:
+            return
+        self._statistics_future = None
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_statistics_read = True
+            return
+        index, revision, scope, _ = key
+        if index is self.storage.index and revision == index.catalog_revision:
+            try:
+                data = future.result()
+            except Exception:
+                # This is auxiliary display only; an error cannot disable the
+                # projection or erase the last valid same-location statistics.
+                if key == self._context_statistics_key():
+                    return
+            else:
+                # From a different, now hidden location we can still reuse the
+                # same-revision library totals; scope tags stay bound to their key.
+                self.entry_model.accept_statistics(index, revision, scope, data)
+        # Recompute the desired key now, not when the older query was queued.
+        self._request_context_statistics()
+
+    def _present_context_statistics(self, key, data):
+        index, _, scope, need_counts = key
+        count_context = index, self.current_node, self._resource_lens
+        if need_counts and (data.counts is not None or self._visible_count_context != count_context):
+            resources = '…' if data.counts is None else data.counts.get(self.current_node, 0)
+            nodes = self.sidebar.tree._node_records.values()
+            children = 0 if self.current_node == ROOT else sum(n['parent_id'] == self.current_node for n in nodes)
+            self.location_rail.set_counts(t('{value_0} 项表情').format(value_0=resources) + '\n' +
+                                          t('{value_0} 个子分类').format(value_0=children))
+        self._visible_count_context = count_context
+        tag_context = index, scope, self._view_signature_at_build if scope is None else None
+        if data.global_tags is not None and (scope is None or data.scope_tags is not None):
+            tags = (self.storage.count_tags(e['resource']['tags'] for e in self._entries
+                                           if e['kind'] == 'resource') if scope is None else data.scope_tags)
+            self._rebuild_tag_panel(usage=(tags, data.global_tags))
+        elif self._visible_tag_context != tag_context:
+            # Don't let the last location's tags act on the new category.
+            self._show_tag_items([])
+        self._visible_tag_context = tag_context
 
     def _rebuild_tag_panel(self, *, usage=None):
         """Project the tags of the effective location onto the panel.
@@ -1880,14 +2181,13 @@ class GalleryInterface(QWidget):
         """
         if not hasattr(self, 'tag_panel'):
             return
-        if self._resource_lens or self.search_keyword.strip() or self.filter_state.is_active():
-            # The result set already carries its tag text; counting it needs no
-            # query at all.
-            texts = [e['resource']['tags'] for e in self._entries
-                     if e['kind'] == 'resource']
-            items = self.tag_model.project(tag_texts=texts)
-        else:
-            items = self.tag_model.project(node_id=self.content_scope_node(), usage=usage)
+        if usage is None:
+            self._request_context_statistics()
+            return
+        items = self.tag_model.project(usage=usage)
+        self._show_tag_items(items)
+
+    def _show_tag_items(self, items):
         # Active filters remain controllable even if another filter empties the
         # result set. Their chips disappear only when the tag/scope is removed.
         from fluent_ui.components.tag_model import TagItem
@@ -1896,10 +2196,32 @@ class GalleryInterface(QWidget):
         self.tag_panel.set_items(items, self.tag_panel.selected())
         self.tag_panel.set_active_filters(self.active_tags)
 
-    def _on_tags_changed(self):
-        """Tag identity or order changed: the gallery data did not."""
+    def _on_tags_changed(self, changed_ids):
+        """Update affected rows, or just the tag panel for order-only changes."""
+        previous_filters = self.active_tags.copy()
         self.active_tags.intersection_update(self.tag_model.names())
-        self.refresh_content_incremental(reason='tag_panel', parents=set())
+        if changed_ids or previous_filters != self.active_tags:
+            self.refresh_content_incremental(reason='tag_panel', paths=changed_ids, parents=set())
+        else:
+            self._rebuild_tag_panel()
+
+    def _commit_resource_tags(self, resources, tags, reason):
+        if not tags:
+            return DropReceipt.REJECTED, ()
+        if not resources:
+            return DropReceipt.UNCHANGED, ()
+        try:
+            changed_ids = self.storage.apply_tags(resources, tags, 'add')
+        except (KeyError, OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return DropReceipt.FAILED, ()
+        if not changed_ids:
+            return DropReceipt.UNCHANGED, ()
+        self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
+        return DropReceipt.COMMITTED, changed_ids
+
+    def _apply_resource_tags(self, resources, tags, reason):
+        return self._commit_resource_tags(resources, tags, reason)[1]
 
     def _on_tag_panel_message(self, title, content, is_error):
         if is_error:
@@ -1909,52 +2231,123 @@ class GalleryInterface(QWidget):
 
     def apply_tag_to_paths(self, paths, tag):
         """A resource dropped onto a tag: add the relation, then refresh."""
-        paths = self.apply_tags(paths, [tag])
-        if not paths:
-            return
-        self.show_success(t('标签已更新'),
-                          t('已为 {value_0} 项表情添加标签「{value_1}」').format(
-                              value_0=len(paths), value_1=tag), quiet=True)
+        def report(changed_ids):
+            self.show_success(t('标签已更新'),
+                              t('已为 {value_0} 项表情添加标签「{value_1}」').format(
+                                  value_0=len(changed_ids), value_1=tag), quiet=True)
+
+        tags = [tag] if tag in self.tag_model.names() else []
+        return self._submit_tag_drop(paths, tags, 'apply_tag', report=report)
+
+    def _submit_tag_drop(self, resources, tags, reason, *, subtree=None, report=None):
+        operation = current_drop_operation()
+        if operation is None:
+            receipt, ids = self._commit_resource_tags(resources, tags, reason)
+            if report and ids:
+                report(ids)
+            return receipt
+        if not tags:
+            return DropReceipt.REJECTED
+        if not resources:
+            return DropReceipt.UNCHANGED
+
+        from services.interactive_write import interactive_writes
+        from services.library_index import StaleTagDrop
+
+        storage = self.storage
+        try:
+            identities = tuple(resources if subtree is not None else storage.index.resource_ids(resources))
+        except (OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return DropReceipt.FAILED
+        if not all(identities):
+            return DropReceipt.REJECTED
+        tags = tuple(tags)
+
+        def work(index, cancelled):
+            return storage.write_queued_tag_drop(index, cancelled, identities, tags, subtree=subtree)
+
+        def finished(value, error):
+            if isinstance(error, CancelledError):
+                operation.complete(lambda: DropReceipt.CANCELLED)
+                return
+            if isinstance(error, StaleTagDrop):
+                operation.complete(lambda: DropReceipt.REJECTED)
+                self.show_error(t('操作未完成'), t('来源已改变，无法安全继续'))
+                return
+            if error is not None:
+                operation.complete(lambda: DropReceipt.FAILED)
+                self.show_error(t('操作未完成'), str(error))
+                return
+            changed_ids, changed_names = value
+            if not changed_ids:
+                operation.complete(lambda: DropReceipt.UNCHANGED)
+                return
+            operation.complete(lambda: DropReceipt.COMMITTED)
+            storage.publish_tag_edit(changed_ids, changed_names)
+            try:
+                self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
+            except (OSError, sqlite3.Error) as error:
+                # The database already committed; a failing projection cannot
+                # change that receipt or invite the user to re-apply the edit.
+                self.show_error(t('操作未完成'), str(error))
+            if report:
+                report(changed_ids)
+
+        cancel = interactive_writes(storage).submit(work, finished)
+        if cancel is None:
+            return DropReceipt.REJECTED
+        operation.defer_write(cancel)
+        return True
+
+    def _commit_tag_selection(self, resource_ids, tag_ids):
+        names = set(self.tag_model.names())
+        tags = [name for name in dict.fromkeys(tag_ids) if name in names]
+        return self._commit_resource_tags(resource_ids, tags, 'apply_tag')
 
     def apply_tags(self, resource_ids, tag_ids):
-        """One relation commit for either drag direction and selection blocks."""
-        tags = [name for name in dict.fromkeys(tag_ids) if name in self.tag_model.names()]
-        paths = []
-        for value in dict.fromkeys(resource_ids):
-            path = self.storage.resource_path(value) or value
-            if self.storage.resource_of(path):
-                paths.append(path)
-        if paths and tags:
-            self.storage.apply_tags(paths, tags, 'add')
-            self.refresh_content_incremental(reason='apply_tag', paths=paths, parents=set())
-        return paths if tags else []
+        return self._commit_tag_selection(resource_ids, tag_ids)[1]
 
     def apply_tags_to_category(self, node_id, tags):
         tags = list(dict.fromkeys(tag for tag in tags if tag in self.tag_model.names()))
-        node = self.storage.node(node_id)
-        if not tags or not node or node_id == ROOT:
-            return
-        # Scope/count is deliberately resolved only at commit, never dragMove.
-        records = self.storage.resources_in_subtree(node_id)
+        if not tags or node_id == ROOT:
+            return DropReceipt.REJECTED
+        try:
+            node = self.storage.node(node_id)
+            if not node:
+                return DropReceipt.REJECTED
+            # Scope/count is resolved only at commit, never dragMove.
+            records = self.storage.resources_in_subtree(node_id)
+        except (KeyError, OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return DropReceipt.FAILED
+        if not records:
+            return DropReceipt.UNCHANGED
         question = t('将 {tags} 个标签添加到「{category}」中的 {resources} 个表情？').format(
             tags=len(tags), category=node['name'], resources=len(records))
         if not dialogs.confirm(self.window(), t('添加标签到分类'), question,
                                hint=t('已存在的标签关系会跳过，不会修改或删除任何表情文件。')):
-            return
-        paths = [self.storage.index.absolute_path(record) for record in records]
-        self.storage.apply_tags(paths, tags, 'add')
-        self.refresh_content_incremental(reason='category_tags', paths=paths, parents=set())
+            return DropReceipt.CANCELLED
+        # A nested dialog event loop can destroy the receiver while prompting.
+        operation = current_drop_operation()
+        if operation is not None and operation.state != 'committing':
+            return DropReceipt.CANCELLED
+        return self._submit_tag_drop([record['id'] for record in records], tags,
+                                     'category_tags', subtree=node_id)
 
     def _commit_tag_drop(self, target, tags):
         if target.effect == APPLY_TAG_TO_SUBTREE:
-            self.apply_tags_to_category(target.container_id, tags)
-            return
+            return self.apply_tags_to_category(target.container_id, tags)
         entry = next((entry for entry in self._entries if entry['kind'] == 'resource' and entry['id'] == target.target_id), None)
         if entry is None:
-            return
-        paths = self.get_selected_paths() if self._entry_key(entry) in self.selected_keys else [entry['path']]
-        self.apply_tags([resource['id'] for resource in
-                         (self.storage.resource_of(path) for path in paths) if resource], tags)
+            return DropReceipt.REJECTED
+        if self._entry_key(entry) in self.selected_keys:
+            resources = [row['id'] for row in self._selected_entries() if row['kind'] == 'resource']
+        else:
+            resources = [entry['id']]
+        names = set(self.tag_model.names())
+        tags = [name for name in dict.fromkeys(tags) if name in names]
+        return self._submit_tag_drop(resources, tags, 'apply_tag')
 
     def _rebuild_category_tabs(self, title, *, nodes=None):
         self.tab_row.setVisible(True)
@@ -2066,6 +2459,8 @@ class GalleryInterface(QWidget):
         for key in (Qt.Key_Home,Qt.Key_End,Qt.Key_Return,Qt.Key_Enter):
             shortcut=QShortcut(QKeySequence(key),self)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            if key in (Qt.Key_Return,Qt.Key_Enter):
+                shortcut.setAutoRepeat(False)
             shortcut.activated.connect(lambda k=key:self._view_key(k))
             self._view_shortcuts[key]=shortcut
         QApplication.instance().focusChanged.connect(self._sync_view_shortcuts)
@@ -2089,8 +2484,9 @@ class GalleryInterface(QWidget):
         if key==Qt.Key_Home:bar.setValue(bar.minimum())
         elif key==Qt.Key_End:bar.setValue(bar.maximum())
         elif self.mode=='normal' and self.config.get('gallery_click_action','select')=='select' and len(self.selected_keys)==1:
-            paths=self.get_selected_paths()
-            if len(paths)==1:self.use_resource(paths[0])
+            entries = self._selected_entries()
+            if len(entries) == 1 and entries[0]['kind'] == 'resource':
+                self._activate_resource_entry(entries[0])
 
     def consume_escape(self):
         if self.mode == 'manage' or self.selected_keys or self.tag_panel.flow.selected():
@@ -2260,13 +2656,18 @@ class GalleryInterface(QWidget):
             card = EmojiCard(entry['path'], size=size, frame=frame, load_image=False,
                              availability=self.storage.availability,status=entry.get('status'))
             card.entry_id = entry['id']
+            card.entry_index = self.storage.index
             card.drag_payload_provider = lambda path, w=card: self._drag_from_entry(w.content_entry, path)
             card.drag_sources_provider = self._resource_sources
             card.drag_identity_provider = self._resource_drag_snapshot
+            card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths, snapshot)
             card.recycle_requested.connect(self._recycle_drag_completed)
             card.customContextMenuRequested.connect(lambda pos, w=card: self.show_context_menu(w, pos))
-            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(w.content_entry, mods))
-            card.activated.connect(self.use_resource)
+            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(
+                w.content_entry, mods, index=w.entry_index, pointer_target=w.pointer_send_target()))
+            card.double_clicked.connect(lambda key, mods, w=card: self._resource_double_clicked(
+                w.content_entry, mods, w.entry_index, pointer_target=w.pointer_send_target()))
+            card.activated.connect(lambda key, w=card: self._activate_resource_entry(w.content_entry, index=w.entry_index))
             card.drag_started.connect(self._show_drag_cancel)
             card._drag_cleanup=self._hide_drag_cancel
             card.drag_finished.connect(self._hide_drag_cancel)
@@ -2448,8 +2849,12 @@ class GalleryInterface(QWidget):
             if hasattr(self, 'btn_back_top'):
                 self._update_back_top()
             self._schedule_responsive_layout()
-        if obj == self.scroll_area.viewport() and event.type() == event.Type.Wheel:
-            if QApplication.keyboardModifiers() & Qt.ControlModifier:
+        if event.type() == QEvent.Wheel and (obj == self.scroll_area.viewport()
+                or getattr(obj, 'property', lambda *_: False)('galleryDropSurface')):
+            for card in self.renderer.active.values():
+                if isinstance(card, EmojiCard):
+                    card.cancel_pointer_press()
+            if obj == self.scroll_area.viewport() and QApplication.keyboardModifiers() & Qt.ControlModifier:
                 delta = event.angleDelta().y()
                 step = 10 if delta > 0 else -10
                 current = self.config.get("thumbnail_size", 120)
@@ -2462,7 +2867,7 @@ class GalleryInterface(QWidget):
     # ==================================================================
     # Activation
     # ==================================================================
-    def on_image_clicked(self, image_path, modifiers=Qt.NoModifier):
+    def on_image_clicked(self, image_path, modifiers=Qt.NoModifier, *, expected=None):
         self.setFocus(Qt.MouseFocusReason)
         if (self.mode != 'manage' and len(self.selected_keys) <= 1
                 and modifiers == Qt.NoModifier
@@ -2473,9 +2878,25 @@ class GalleryInterface(QWidget):
             if self.selected_keys:
                 self._drop_selection_only()
             self._selection_parents.pop(image_path,None)
-            self.use_resource(image_path)
+            self.use_resource(image_path, expected=expected)
             return
         self._select_key(image_path,modifiers)
+
+    def _activate_resource_entry(self, entry, *, index=None, pointer_target=None):
+        if len(self.selected_keys) <= 1:
+            expected = (entry['id'], self.storage.index if index is None else index)
+            if pointer_target is not None:
+                expected += (pointer_target,)
+            self.use_resource(entry['path'], expected=expected)
+
+    def _resource_double_clicked(self, entry, modifiers, index, *, pointer_target=None):
+        if self.mode == 'manage':
+            return
+        if self.config.get('gallery_click_action', 'select') == 'send' or modifiers:
+            self._entry_clicked(entry, modifiers, index=index, pointer_target=pointer_target)
+        else:
+            # Select mode: first release selected the card, second release sends once.
+            self._activate_resource_entry(entry, index=index, pointer_target=pointer_target)
 
     def _select_key(self,key,modifiers):
         self._explicit_selection=bool(modifiers & (Qt.ControlModifier|Qt.ShiftModifier)) or self.mode=='manage'
@@ -2492,15 +2913,18 @@ class GalleryInterface(QWidget):
             self._select_single(key)
         self._last_clicked_key=key
 
-    def _send_to_clipboard(self, image_path):
+    def _send_to_clipboard(self, image_path, *, expected=None):
         def completed(result):
             outcome = getattr(self.send_target_service, 'last_outcome', None)
             if result == SendResult.COPY_FAILED and getattr(outcome, 'reason', None) == 'resource_missing':
                 self._handle_missing_click(image_path)
             else:
                 self._on_send_finished(result)
+        guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
+        if expected is not None and len(expected) > 2:
+            guard['pointer_target'] = expected[2]
         self.send_target_service.send(image_path, self.clipboard, self.storage,
-                                      completed, self.config.get('recent_limit', 30))
+                                      completed, self.config.get('recent_limit', 30), **guard)
 
     def _on_send_finished(self, result):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)
@@ -2551,25 +2975,21 @@ class GalleryInterface(QWidget):
     # Assignment and batch operations
     # ==================================================================
     def assign_resources(self, paths, node_id, copy=True, position=None, source_node=None, sources=None):
-        groups = {}
+        paths = tuple(paths)
         visible_sources = {e['path']: e['_parent'] for e in self._selected_entries() if e['kind'] == 'resource'}
+        origins = {}
         for path in paths:
-            parent = (sources.get(path) if sources else source_node) or visible_sources.get(path, self._selection_parents.get(path, self.content_scope_node()))
-            groups.setdefault(parent, []).append(path)
-        added = 0
-        completed, errors = set(), []
+            origins[path] = (sources.get(path) if sources else source_node) or visible_sources.get(
+                path, self._selection_parents.get(path, self.content_scope_node()))
         try:
-            with self.storage.lock:
-                origins = {path:parent for parent,subset in groups.items() for path in subset}
-                added = self.storage.move_resources_to(paths, node_id, copy=copy,
-                    sources=origins, position=position)
-                # Confirm handled paths from one stream read, including
-                # memberships already present before this atomic block move.
-                target_paths = {e['path'] for e in self.storage.entries_of(node_id)
-                                if e['kind'] == 'resource'}
-                completed.update(set(paths) & target_paths)
+            added, completed, changed_parents, icon_changed = self.storage.move_resources_to(
+                paths, node_id, copy=copy, sources=origins, position=position, detailed=True)
         except Exception as error:
-            errors.append(str(error))
+            from fluent_ui.components.drop_contract import current_drop_operation
+            if current_drop_operation() is not None:
+                raise  # A chosen deferred drop must record failure, not successful completion.
+            self.show_error(t('分类操作未完成'), str(error))
+            return False
         self.selected_keys.difference_update(completed)
         self._shift_touched.difference_update(completed)
         if hasattr(self, '_shift_base'):
@@ -2578,13 +2998,19 @@ class GalleryInterface(QWidget):
             self._shift_anchor = None
         if self._last_clicked_key in completed:
             self._last_clicked_key = None
-        self.sidebar.refresh_list(self.current_node)
-        self.refresh_content_incremental(reason='assign_resources', parents=set(groups)|{node_id})
+        if changed_parents or icon_changed:
+            nodes = self.storage.index.nodes()
+            counts = self.storage.node_counts() if changed_parents else None
+            if counts is not None:
+                self.sidebar.sync_nodes(nodes, counts)
+            else:
+                self.sidebar.refresh_list(node_id=self.current_node)
+            self.refresh_content_incremental(reason='assign_resources', parents=changed_parents,
+                                             nodes=nodes, counts=counts)
         self._commit_selection_visuals()
-        if errors:
-            self.show_error(t('分类操作未完成'), '\n'.join(dict.fromkeys(errors)))
-        elif completed:
+        if completed:
             self.show_success(t('分类已更新'), t('{value_0} 项').format(value_0=added), quiet=True)
+        return bool(completed)
 
     def _drag_from_entry(self, entry, path):
         self._selection_parents[path]=entry['_parent']
@@ -2646,19 +3072,34 @@ class GalleryInterface(QWidget):
             self.assign_resources([e['path'] for e in entries],node_id,copy=copy)
 
     def _batch_remove_membership(self):
-        if self._resource_command_entries() is None:return
-        paths = self.get_selected_paths()
-        if not ActionPolicy.enabled('remove_from_category', self._action_context(paths)):
+        entries = self._resource_command_entries()
+        scope = self.content_scope_node()
+        if not entries or scope == ROOT:
+            return
+        index = self.storage.index
+        ids = tuple(entry['id'] for entry in entries)
+        if not index.has_memberships(ids, scope):
             return
         if not dialogs.confirm(self.window(), t('移出分类'), t('移出选中表情的当前分类关系？'),
             ok_text=t('移出'), hint=t('只删除分类关系，表情文件仍保留在表情库中。')):
             return
-        if not ActionPolicy.enabled('remove_from_category', self._action_context(paths)):
+        # A modal confirmation can run a nested event loop: never retarget a
+        # confirmed operation to a newer view or library.
+        if (index is not self.storage.index or self.content_scope_node() != scope
+                or getattr(self.storage, '_library_switching', False)):
             return
-        for path in paths:
-            self.storage.remove_image_from_category(path, self.content_scope_node())
-        self.sidebar.refresh_list(self.current_node)
-        self.refresh_content_incremental(reason='remove_membership')
+        import sqlite3
+        try:
+            changed = self.storage.remove_resource_memberships(ids, scope)
+        except sqlite3.Error as exc:
+            self.show_error(t('无法执行'), str(exc))
+            return
+        if not changed:
+            return
+        counts = self.storage.node_counts((scope,))
+        self.sidebar.tree.patch_direct_counts(counts)
+        self.refresh_content_incremental(reason='remove_membership', parents={scope},
+                                         counts=counts, partial_counts=True)
 
     def _batch_tags(self):
         if self._resource_command_entries() is None:return
@@ -2668,8 +3109,9 @@ class GalleryInterface(QWidget):
             self.show_error(t("无法执行"), t("请先选择表情"))
             return
         dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
-        if dialog.exec():
-            self.refresh_content_incremental(reason="batch_tags", paths=paths, parents=set())
+        if dialog.exec() and dialog.changed_resource_ids:
+            self.refresh_content_incremental(
+                reason="batch_tags", paths=dialog.changed_resource_ids, parents=set())
             self.show_success(t("标签已更新"), quiet=True)
 
     def _batch_delete(self):
@@ -2684,16 +3126,18 @@ class GalleryInterface(QWidget):
         if self._delete_worker is not None:
             return
         resource_ids = tuple(dict.fromkeys(resource_ids))
-        def current_paths():
-            records = self.storage.index.resource_records(resource_ids)
-            return [self.storage.index.absolute_path(record) for record in records]
-        paths = current_paths()
-        if not paths:
+        storage = self.storage
+        try:
+            reviews = storage.review_resource_deletion(resource_ids)
+        except (OSError, sqlite3.Error) as error:
+            self.show_error(t('删除失败'), str(error))
             return
-        context = self._action_context(paths, revalidate=True)
-        if not ActionPolicy.enabled('delete', context):
+        if not reviews:
             return
-        missing_only = not context.existing
+        paths = [review.path for review in reviews]
+        existing = [review.path for review in reviews if review.stamp is not None]
+        context = ActionContext(tuple(paths), tuple(existing), self.content_scope_node(), False)
+        missing_only = not existing
         hint = ('只删除索引记录，磁盘文件不会被改动。' if missing_only else
                 '文件会进入 Windows 系统回收站，索引记录同时移除。' if len(context.existing) == len(paths) else
                 '现有文件进入 Windows 回收站；失效表情只移除索引记录。')
@@ -2705,19 +3149,15 @@ class GalleryInterface(QWidget):
                                ok_text=t('移除记录' if missing_only else '删除'), danger=True, code="DELETE",
                                hint=hint):
             return
-        # The dialog has its own event loop. Re-resolve the drag's IDs rather
-        # than deleting current selection or stale paths after background work.
-        paths = current_paths()
-        if not paths:
-            return
+        # A modal still allows changes in the old catalogue and on disk.
+        # Keep the reviewed paths and the original per-item permission.
         if self._delete_worker is not None:
             return
         from fluent_ui.components.exchange_task_dialog import ExchangeWorker
-        storage = self.storage
         title = t('正在删除所选表情…')
         worker = ExchangeWorker(lambda progress: storage.delete_images_batch(
             paths, progress_callback=lambda done, total: progress(done, total, title),
-            expected_ids=resource_ids), self)
+            reviews=reviews), self)
         self._delete_worker = worker
         self._deletion_progress(0, len(paths), title)
         worker.progress.connect(self._deletion_progress)
@@ -2742,7 +3182,6 @@ class GalleryInterface(QWidget):
             return
         result = worker.result
         if result['removed_paths']:
-            self.renderer.loader.invalidate(result['removed_paths'])
             self._queued_resources_committed(result['removed_paths'], result['affected_parents'])
         if result['failed']:
             self.feedback_host.notice(t('部分删除失败'),
@@ -2754,6 +3193,13 @@ class GalleryInterface(QWidget):
         if not resource_ids or any(key is None for key in resource_ids):
             return None
         return (str(self.storage.index.root), tuple(dict.fromkeys(resource_ids)))
+
+    def _capture_drag_usage(self, card, paths, snapshot):
+        from services.resource_usage import capture_drag_completion
+        if card.entry_id not in snapshot[1]:
+            return None
+        return capture_drag_completion(self.storage, self.send_target_service, snapshot[1],
+                                       self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
     def _recycle_drag_completed(self, snapshot):
         library, resource_ids = snapshot
@@ -2814,16 +3260,29 @@ class GalleryInterface(QWidget):
 
     def _move_selection_extreme(self, front):
         if not self._manual_order_available():
-            return
+            return False
         grouped = {}
         for entry in self._structural_selection(self._selected_entries()):
-            grouped.setdefault(entry['_parent'], set()).add((entry['kind'],entry['id']))
-        for parent, ids in grouped.items():
-            stream = self.storage.entries_of(parent)
-            moving = [e for e in stream if (e['kind'],e['id']) in ids]
-            remaining = [e for e in stream if (e['kind'],e['id']) not in ids]
-            self.storage.set_content_order(parent, moving+remaining if front else remaining+moving)
-        self.refresh_content_incremental(reason='move_extreme')
+            grouped.setdefault(entry['_parent'], set()).add((entry['kind'], entry['id']))
+        if not grouped:
+            return False
+        return self._submit_sort(lambda index, cancel: index.move_content_blocks_to_edge(
+            grouped, front=front, cancelled=cancel),
+            lambda parents: self._project_edge_order(grouped, parents), t('无法排序'))
+
+    def _project_edge_order(self, grouped, parents):
+        if parents:
+            sidebar_changed = False
+            for parent in parents:
+                node_ids = [identity for kind, identity in grouped[parent] if kind == 'node']
+                if node_ids:
+                    sidebar_changed |= self.sidebar.tree.sync_arranged_children(parent, node_ids)
+            if sidebar_changed:
+                self.sidebar.icons.refresh()
+                self.sidebar._update_section_index()
+            self.refresh_content_incremental(reason='move_extreme', parents=parents,
+                                             counts={}, partial_counts=True)
+        return bool(parents)
 
     def _execute_batch_export(self):
         paths = self.get_selected_paths()
@@ -2866,6 +3325,7 @@ class GalleryInterface(QWidget):
 
     def _update_filter(self, key, value):
         setattr(self.filter_state, key, value)
+        self.filter_flyout.sync(self.filter_state)
         self.refresh_content()
 
     def _clear_filter(self):
@@ -2930,7 +3390,8 @@ class GalleryInterface(QWidget):
         single = len(paths) == 1
         context = self._action_context(paths, revalidate=True)
         if self.mode == 'normal' and ActionPolicy.enabled('send', context):
-            action(FIF.SEND, '发送表情', lambda: self.use_resource(path))
+            expected = widget.entry_id, self.storage.index
+            action(FIF.SEND, '发送表情', lambda: self.use_resource(path, expected=expected))
             menu.addSeparator()
         from fluent_ui.components.category_menu import CategoryTargetMenu
         nodes = self.storage.index.nodes()
@@ -2975,12 +3436,14 @@ class GalleryInterface(QWidget):
         return ActionContext.build(self.storage, self.get_selected_paths() if paths is None else paths,
                                    self.content_scope_node(), revalidate=revalidate)
 
-    def _availability_changed(self, path, status):
-        self.renderer.loader.invalidate([path])
+    def _availability_changed(self, changes):
+        self.renderer.loader.invalidate([path for _, path, _ in changes])
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
-        self.refresh_content_incremental(reason='availability', paths=[path], parents=set())
+        # The model accepts resource IDs as well as paths; IDs avoid path scans.
+        self.refresh_content_incremental(
+            reason='availability', paths=[identity for identity, _, _ in changes], parents=set())
 
     def _copy_paths(self, paths):
         if ActionPolicy.enabled('copy_path', self._action_context(paths)):
@@ -2988,15 +3451,16 @@ class GalleryInterface(QWidget):
             self.feedback_host.toast(t('已复制文件路径'))
 
     def _quick_tag(self, path, tag):
-        self.storage.apply_tags([path], [tag], "add")
-        self.refresh_content_incremental(reason='quick_tag', paths=[path], parents=set())
-        self.show_success(t("标签已更新"), tag, quiet=True)
+        if self._apply_resource_tags([path], [tag], 'quick_tag'):
+            self.show_success(t("标签已更新"), tag, quiet=True)
 
     def _open_tag_editor(self, paths):
         if not ActionPolicy.enabled('tag_edit', self._action_context(paths)):
             return
-        if dialogs.TagEditorDialog(self.window(), self.storage, paths).exec():
-            self.refresh_content_incremental(reason='tag_editor', paths=paths, parents=set())
+        dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
+        if dialog.exec() and dialog.changed_resource_ids:
+            self.refresh_content_incremental(
+                reason='tag_editor', paths=dialog.changed_resource_ids, parents=set())
 
     def _reload_resource_thumbnail(self, path):
         self.renderer.loader.invalidate([path])
@@ -3006,7 +3470,8 @@ class GalleryInterface(QWidget):
     def _choose_thumbnail_frame(self, path):
         if not ActionPolicy.enabled('thumbnail_frame', self._action_context([path], revalidate=True)):
             return
-        if not dialogs.FramePickerDialog(self.window(), self.storage, path).exec():
+        dialog = dialogs.FramePickerDialog(self.window(), self.storage, path)
+        if not dialog.exec() or not getattr(dialog, 'changed', True):
             return
         # One resource mutation, one projection/cache refresh, irrespective of
         # how many category occurrences currently display this resource.
@@ -3057,26 +3522,14 @@ class GalleryInterface(QWidget):
         if not chosen:
             return
         try:
-            target = self._ensure_inside_library(chosen)
-            self.storage.rebind_resource(record["id"], target)
+            target = self.storage.rebind_resource(record["id"], chosen)
         except Exception as exc:
             self.show_error(t("重新绑定失败"), str(exc))
             return
         self.renderer.loader.invalidate([path, target])
-        self.refresh_content_incremental(reason='rebind', paths=[target])
+        self.refresh_content_incremental(reason='rebind', paths=[record['id']], parents=set())
+        self._request_recent_read()
         self.show_success(t("重新绑定成功"), t("分类、排序、标签与已有元数据均已保留"), quiet=True)
-
-    def _ensure_inside_library(self, path):
-        """Rebinding accepts library files; outside files are imported first."""
-        try:
-            self.storage.index.relative_path(path)
-            return path
-        except ValueError:
-            pass
-        result = self.storage.import_paths([path])
-        if not result.paths:
-            raise RuntimeError("无法把该文件导入表情库")
-        return result.paths[0]
 
     def forget_resource(self, path):
         if not ActionPolicy.enabled('forget', self._action_context([path], revalidate=True)):
@@ -3112,12 +3565,10 @@ class GalleryInterface(QWidget):
         from services.resource_import import ImportTarget
         return self.imports.submit(paths,ImportTarget(node_id or ALL_RESOURCES,insert_position),self,source_kind=source_kind)
 
-    def _queued_files_finished(self,request):
-        self.renderer.loader.invalidate(request.paths)
-        parents={ROOT,request.target.parent_node}
-        self._queued_resources_committed(request.paths,None if request.operation else parents)
-
     def _queued_resources_committed(self,paths,parents):
+        # The queue flushes committed resources at one boundary, including
+        # terminal-only and replacement results. Task completion is not another refresh.
+        self.renderer.loader.invalidate(paths)
         nodes=self.storage.index.nodes();counts=self.storage.node_counts()
         self.sidebar.sync_nodes(nodes,counts)
         self.refresh_content_incremental(reason='queued_import',paths=set(paths),parents=parents,nodes=nodes,counts=counts)
@@ -3143,6 +3594,8 @@ class GalleryInterface(QWidget):
             elif state=='decision':
                 title=t('等待处理重复表情（{count}）').format(count=request.conflicts)
                 outcome='waiting';done=0;total=0
+            elif state=='stopping':title=t('正在取消…');outcome='waiting';done=0;total=0
+            elif state=='stop_failed':title=t('导入失败');outcome='error';done=request.done;total=request.total
             elif state=='finalizing':title=t('正在更新图库');outcome='running';done=0;total=0
             elif state=='running':title=t('正在导入表情');outcome='running';done=request.done;total=request.total
             elif state=='recognizing':
@@ -3163,7 +3616,7 @@ class GalleryInterface(QWidget):
                     phase=getattr(request,'phase','')
                     if phase in {'恢复分类关系','整理资源顺序','完成迁移收尾'}:title+=' · '+t(phase)
                     summary+='\n'+t('迁移期间请保持源数据可用，不要移动或删除源文件；Nekori 只读取源数据，不会修改它。')
-            if job.get('failed'):
+            if job.get('failed') and state!='failed':
                 summary+=' · '+t('文字识别失败 {count} 张').format(count=job['failed'])
                 details+='\n'+job.get('error','')
                 if outcome=='success':outcome='partial'
@@ -3174,8 +3627,8 @@ class GalleryInterface(QWidget):
                     caption=t('处理完成 · 跳过 {skipped} 张').format(skipped=request.skipped)
             host.upsert_task(key,title,current=done,total=total,state=outcome,content=summary,kind='import',caption=caption,
                 cancel=lambda k=key:self.imports.cancel(k),details=details.strip(),
-                resume=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._recovery_options(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
-                action_text=t('查看恢复选项') if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
+                resume=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._recovery_options(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else (lambda k=key:self.imports.cancel(k)) if state=='stop_failed' else None,
+                action_text=t('查看恢复选项') if state in {'interrupted','waiting_source','ocr_interrupted'} else t('重试') if state=='stop_failed' else None,
                 abandon=(lambda k=key,kind='ocr' if state=='ocr_interrupted' else 'import':self._confirm_abandon_recovery(k,kind)) if state in {'interrupted','waiting_source','ocr_interrupted'} else None,
                 dismiss=(lambda k=key:self._dismiss_import_recovery(k)) if state in {'interrupted','waiting_source'} else None,
                 phase=request.phase if request.phase in {'恢复分类关系','整理资源顺序','完成迁移收尾'} else state)
@@ -3187,7 +3640,11 @@ class GalleryInterface(QWidget):
         elif group in host.named_tasks:
             host.remove_task(group)
         for key,job in tuple(self.ocr.jobs.items()):
-            if key in self.imports.requests:continue
+            request=self.imports.requests.get(key)
+            if request is not None and not (request.state=='failed' and job.get('origin')=='import'):continue
+            # A partial QQ import can fail to attach resources and still hand
+            # off valid images. Preserve both outcomes under separate UI keys.
+            notice_key='ocr:'+key if request is not None else key
             if job['state'] in {'completed','cancelled'} and key not in self.ocr.session_jobs:continue
             done=sum(job.get(k,0) for k in ('done','failed','skipped'));state=job['state']
             outcome=state if state in {'cancelled','interrupted'} else 'running' if state=='running' else ('partial' if job.get('done') or job.get('skipped') else 'error') if job.get('failed') else 'success' if state=='completed' else state
@@ -3199,7 +3656,7 @@ class GalleryInterface(QWidget):
                 title=t('发现未完成 OCR 任务');outcome='interrupted'
                 resume=lambda k=key:self._recovery_options(k,'ocr')
                 if job.get('error'):content+='\n'+str(job['error'])
-            host.upsert_task(key,title,current=done,total=job.get('total',0),state=outcome,content=content,kind='ocr',
+            host.upsert_task(notice_key,title,current=done,total=job.get('total',0),state=outcome,content=content,kind='ocr',
                 cancel=lambda k=key:self.ocr.cancel(job_id=k),resume=resume,details=job.get('error',''),phase=state,
                 abandon=(lambda k=key:self._confirm_abandon_recovery(k,'ocr')) if state in {'interrupted','waiting_source'} else None)
 
@@ -3274,14 +3731,24 @@ class GalleryInterface(QWidget):
         dialog.deleteLater()
         if not confirmed or not pending():return False
         try:
-            service.abandon(key)
+            receipt=service.abandon(key)
+            if kind=='import' and receipt is None:return False
+            if receipt is not None:
+                from fluent_ui.components.ocr_controls import on_ocr_commit
+                request=self.imports.requests.get(key)
+                notice_key='ocr:'+key if kind=='ocr' and request is not None and request.state=='failed' else key
+                on_ocr_commit(receipt,self,lambda err:self._forget_abandoned_notice(notice_key) if err is None else None)
+                return True
         except (RuntimeError,OSError,sqlite3.Error,ValueError) as exc:
             self.show_error(t(str(exc)))
             return False
+        self._forget_abandoned_notice(key)
+        return True
+
+    def _forget_abandoned_notice(self,key):
         self._dismissed_recovery_notices.discard(key)
         self._sync_background_tasks()
         if key in self.feedback_host.named_tasks:self.feedback_host.remove_task(key)
-        return True
 
     def _recovery_options(self,key,kind):
         from fluent_ui.components.dialogs import NekoriDialog
@@ -3289,19 +3756,24 @@ class GalleryInterface(QWidget):
         service=self.imports if kind=='import' else self.ocr
         dialog=NekoriDialog(self.window(),t('未完成任务'))
         label=QLabel(t('继续仅处理未完成部分；放弃不会删除已完成成果。'),dialog)
-        reason=self.imports.recovery_block_reason(key) if kind=='import' else '' if self.ocr._items(key) else '此任务没有可靠的恢复清单'
+        reason=self.imports.recovery_block_reason(key) if kind=='import' else '' if self.ocr.has_checkpoints(key) else '此任务没有可靠的恢复清单'
         if reason:label.setText(t(reason)+'\n'+label.text())
         label.setWordWrap(True);dialog.add_widget(label)
         def resume():
-            try:service.resume(key)
+            try:
+                receipt=service.resume(key)
+                if kind=='ocr' and receipt is not None:
+                    from fluent_ui.components.ocr_controls import on_ocr_commit
+                    dialog.setEnabled(False)
+                    def committed(error):
+                        dialog.setEnabled(True)
+                        if error is None:dialog.accept()
+                        else:label.setText(str(error))
+                    on_ocr_commit(receipt,dialog,committed)
+                    return
             except RuntimeError as exc:
                 label.setText(t(str(exc)));return
             if kind=='import' and key in self._dismissed_recovery_notices:
-                import sqlite3
-                from services.task_recovery import ImportCheckpoint
-                try:ImportCheckpoint(self.storage,key).dismiss_notification(False)
-                except (OSError,sqlite3.Error,ValueError):
-                    self.show_error(t('保存设置失败'))
                 self._dismissed_recovery_notices.discard(key)
             dialog.accept()
         dialog.add_button('继续任务',on_click=resume,enabled=not reason)
@@ -3537,7 +4009,7 @@ class GalleryInterface(QWidget):
     def _activate_drag_tab(self):
         session = self._tab_drag_session
         node_id = self._tab_hover_node
-        if session is None or session.committed or node_id not in self._tab_nodes:
+        if session is None or session.operation.state != 'dragging' or node_id not in self._tab_nodes:
             return
         from PySide6.QtCore import QMimeData
         mime = QMimeData()
@@ -3553,7 +4025,11 @@ class GalleryInterface(QWidget):
         this widget: a drag that none of them accepts must not silently become
         a gallery drop measured from a point in another panel.
         """
-        return viewport_rect(self.scroll_area, self).contains(position)
+        # A cold location change deliberately leaves the old projection
+        # visible but inert. Drag events can still reach its viewport or
+        # bubble to this widget; the old rows must not name a drop target.
+        return (self.scroll_area.isEnabled()
+                and viewport_rect(self.scroll_area, self).contains(position))
 
     def _dragged_kind(self, mime):
         """What is travelling, in the contract's terms."""
@@ -3606,12 +4082,13 @@ class GalleryInterface(QWidget):
 
     def _node_insert_index(self, parent, target_node, placement, moving):
         """Canonical slot next to `target_node` once the moving block is out."""
-        stream = [entry for entry in self.storage.entries_of(parent)
-                  if entry['id'] not in moving]
-        for index, entry in enumerate(stream):
-            if entry['id'] == target_node:
-                return index + (1 if placement in (INSERT_AFTER, APPEND) else 0)
-        return len(stream)
+        session = getattr(self, '_gallery_drag_session', None)
+        streams = session.streams if session is not None else {}
+        if parent not in streams:
+            streams[parent] = tuple(row['id'] for row in self.storage.index.content(parent))
+        from services.manual_order import insertion_position
+        return insertion_position(streams[parent], moving, target_node,
+                                  placement in (INSERT_AFTER, APPEND))
 
     def _category_insertion_rect(self, index, placement, rect):
         """Keep the existing line painter at the actual mixed-flow boundary."""
@@ -3823,8 +4300,11 @@ class GalleryInterface(QWidget):
     def _complete_drop(self, event, position):
         session=getattr(self, '_gallery_drag_session', None)
         try:
+            if not session or not self._over_content(position):
+                event.ignore()
+                return
             target,_rect,_vertical=self._resolve_drop(position,event.mimeData())
-            if session and self._over_content(position) and session.commit(target,
+            if session.commit(target,
                     lambda resolved,block:self._commit_drop_payload(
                         resolved,event.mimeData(),block,self.mapToGlobal(position), sources=session.sources)):
                 event.acceptProposedAction()
@@ -3848,11 +4328,49 @@ class GalleryInterface(QWidget):
         if not node_ids:
             return False
         parent = target.container_id
-        # Match the resource commit's stable-anchor rule when concurrent
-        # imports changed the numeric slot after the last dragMove event.
-        index = (self._node_insert_index(parent, target.target_id, target.placement, set(node_ids))
-                 if target.placement in (INSERT_BEFORE, INSERT_AFTER) else target.index)
-        return self.sidebar._on_nodes_dropped(node_ids, parent, index)
+        return self.sidebar._on_nodes_dropped(node_ids, parent, target.index, target=target)
+
+    def _submit_sort(self, write, project, error_title, *, is_change=bool):
+        from concurrent.futures import CancelledError
+        from fluent_ui.components.drop_contract import current_drop_operation, DropReceipt
+        from services.interactive_write import interactive_writes
+        from services.library_index import SortTargetChanged
+        from shiboken6 import isValid
+        operation = current_drop_operation()
+        def finished(value, error):
+            def deliver():
+                if isinstance(error, CancelledError):
+                    return DropReceipt.CANCELLED
+                if error is not None:
+                    if isValid(self):
+                        self.show_error(error_title, t('目标分类已改变，无法安全继续')
+                                        if isinstance(error, SortTargetChanged) else str(error))
+                    if isinstance(error, (KeyError, ValueError)):
+                        return DropReceipt.REJECTED
+                    if operation is not None:
+                        raise error  # preserve the error and failed state in the drag diagnostic
+                    return DropReceipt.FAILED
+                receipt = DropReceipt.COMMITTED if is_change(value) else DropReceipt.UNCHANGED
+                if isValid(self):
+                    try:
+                        project(value)
+                    except Exception:
+                        # SQL already committed. Recover the view from SQLite;
+                        # never re-run the write or turn a paint failure into a false failure receipt.
+                        import logging
+                        logging.getLogger(__name__).exception('Could not project committed library order')
+                        QTimer.singleShot(0, self, self.on_images_changed)
+                return receipt
+            if operation is not None:
+                operation.complete(deliver)
+            else:
+                deliver()
+        cancel = interactive_writes(self.storage).submit(write, finished)
+        if cancel is None:
+            return False
+        if operation is not None:
+            operation.defer_write(cancel)
+        return True  # drop admission, not a commit receipt
 
     def _reorder_by_drop(self, paths, target, global_pos=None, sources=None):
         if not paths:
@@ -3865,29 +4383,33 @@ class GalleryInterface(QWidget):
         if any(source != parent for source in sources.values()):
             return self.request_resource_drop(paths, parent, position=target.index, global_pos=global_pos, sources=sources,
                                        anchor=(target.target_id,target.placement) if target.target_id else None)
-        with self.storage.lock:
-            stream = self.storage.entries_of(parent)
-            keys = set(paths)
-            moving = [e for e in stream if e['kind'] == 'resource' and e['path'] in keys]
-            if not moving:
-                self.assign_resources(paths, parent, position=target.index)
-                return
-            # The worker may prepend imports while the user drags over a
-            # still-visible card. Resolve against that card's stable ID, not
-            # the old numeric slot captured by the viewport.
-            anchor = next((i for i, e in enumerate(stream)
-                           if e['id'] == target.target_id), None)
-            position = (anchor + (target.placement in (INSERT_AFTER, APPEND))) if anchor is not None else (
-                target.index if target.index is not None else len(stream))
-            before = stream[:position]
-            position = sum(not(e['kind'] == 'resource' and e['path'] in keys) for e in before)
-            remaining = [e for e in stream if not(e['kind'] == 'resource' and e['path'] in keys)]
-            from services.manual_order import insert_block
-            self.storage.set_content_order(parent, insert_block(remaining, moving, position))
-        if (len(paths)==1 and self.selected_keys==set(paths)
+        keys = set(paths)
+        identities = {entry['path']: entry['id'] for entry in self._entries
+                      if entry['kind'] == 'resource' and entry['path'] in keys}
+        missing = keys - identities.keys()
+        for row in self.storage.index.resource_records(missing) if missing else ():
+            identities[self.storage.index.absolute_path(row)] = row['id']
+        if not keys <= identities.keys():
+            return False
+        selection_context = self._view_signature()
+        resource_ids = tuple(identities[path] for path in paths)
+        paths = tuple(paths)
+        anchor = target.target_id if target.placement in (INSERT_BEFORE, INSERT_AFTER) else None
+        after = target.placement == INSERT_AFTER
+        fallback = None if target.placement == APPEND else target.index
+        return self._submit_sort(lambda index, cancel: index.move_resource_block(
+            parent, resource_ids, anchor=anchor, after=after, fallback=fallback, cancelled=cancel),
+            lambda changed: self._project_resource_order(paths, parent, changed, selection_context), t('无法排序'))
+
+    def _project_resource_order(self, paths, parent, changed, selection_context):
+        self.storage._drag_order_completed(changed, 'resource')
+        if (self._view_signature() == selection_context and len(paths)==1 and self.selected_keys==set(paths)
                 and not getattr(self,'_explicit_selection',False)):
             self._drop_selection_only()
-        self.refresh_content_incremental(reason='drop_order', parents={parent})
+        if changed:
+            self.refresh_content_incremental(reason='drop_order', parents={parent},
+                                             counts={}, partial_counts=True)
+        return changed
 
     def _import_urls(self, mime, target):
         from services.clipboard import ClipboardService
@@ -3972,16 +4494,6 @@ class GalleryInterface(QWidget):
         keywords = self.storage.get_image_keywords(image_path)
         return ", ".join(categories), keywords or ""
 
-    def get_preview_info(self, image_path):
-        """File identity for the preview, shown there instead of as a tooltip."""
-        try:
-            relative = self.storage.index.relative_path(image_path)
-        except ValueError:
-            relative = os.path.basename(image_path)
-        record=self.storage.index.resource(image_path) or {}
-        return {'name': os.path.basename(image_path), 'path': relative,
-                'ocr_text':record.get('ocr_text','')}
-
     def apply_preview_position(self):
         """Fixed preview overlays the gallery workspace; floating stays a tool window.
 
@@ -3996,51 +4508,42 @@ class GalleryInterface(QWidget):
         self._check_inbox()
 
     def _check_inbox(self):
-        if self._inbox_scanning:
+        if self._inbox_scanning or getattr(self.storage, '_library_switching', False):
             return
         import time
+        from services.inbox_source import inbox_stamp
         current_time = time.time()
         if current_time - self._last_cleanup_time > CLEANUP_THROTTLE_HOURS * 3600:
             self._last_cleanup_time = current_time
             self._cleanup_failed_inbox()
-        if not os.path.exists(self.storage.inbox_dir):
+        pending = {}
+        present = set()
+        try:
+            with os.scandir(self.storage.inbox_dir) as entries:
+                for entry in entries:
+                    if not entry.name.lower().endswith(self.storage.SUPPORTED_FORMATS):
+                        continue
+                    present.add(entry.path)
+                    if entry.path in self.imports._inbox_claims:
+                        continue
+                    stamp = inbox_stamp(entry.path)
+                    if self.imports.inbox_candidate(entry.path, stamp):
+                        pending[entry.path] = stamp
+        except OSError:
             return
-        self._inbox_scanning = True
-        pending_files = []
-        for filename in os.listdir(self.storage.inbox_dir):
-            filepath = os.path.join(self.storage.inbox_dir, filename)
-            if not os.path.isfile(filepath):
-                continue
-            if not filename.lower().endswith(self.storage.SUPPORTED_FORMATS):
-                continue
-            try:
-                with open(filepath, 'a'):
-                    pass
-            except Exception:
-                continue
-            pending_files.append(filepath)
-        if not pending_files:
-            self._inbox_scanning = False
-            return
-        initial_sizes = {}
-        for filepath in pending_files:
-            try:
-                initial_sizes[filepath] = os.path.getsize(filepath)
-            except FileNotFoundError:
-                pass
-        QTimer.singleShot(1000, lambda: self._verify_and_import_inbox(initial_sizes))
+        self.imports.prune_inbox_skips(present)
+        if pending:
+            self._inbox_scanning = True
+            QTimer.singleShot(1000, self, lambda: self._verify_and_import_inbox(pending))
 
-    def _verify_and_import_inbox(self, initial_sizes):
-        ready_files = []
-        for filepath, size1 in initial_sizes.items():
-            try:
-                if os.path.getsize(filepath) == size1 and size1 > 0:
-                    ready_files.append(filepath)
-            except FileNotFoundError:
-                pass
-        if ready_files:
-            self._start_background_import(ready_files, delete_after=True, silent=True)
+    def _verify_and_import_inbox(self, pending):
+        from services.inbox_source import inbox_stamp
         self._inbox_scanning = False
+        if getattr(self.storage, '_library_switching', False) or self.imports._closing:
+            return
+        ready = {path:stamp for path,stamp in pending.items() if inbox_stamp(path) == stamp}
+        if ready:
+            self.imports.submit_inbox(ready, self)
 
     def _cleanup_failed_inbox(self):
         if not os.path.exists(self.storage.inbox_failed_dir):
@@ -4156,13 +4659,18 @@ class GalleryInterface(QWidget):
         self.refresh_content(anchor=anchor, first_key=node_id)
         self._save_view_state()
 
-    def _entry_clicked(self, entry, modifiers):
+    def _entry_clicked(self, entry, modifiers, *, index=None, pointer_target=None):
+        if index is not None and index is not self.storage.index:
+            return
         key = self._entry_key(entry)
         self._selection_parents[key] = entry['_parent']
         if entry['kind'] == 'node':
             self._select_key(key, modifiers)
         else:
-            self.on_image_clicked(key, modifiers)
+            expected = (entry['id'], self.storage.index)
+            if pointer_target is not None:
+                expected += (pointer_target,)
+            self.on_image_clicked(key, modifiers, expected=expected)
 
     def _select_single(self, key):
         changed=self.selected_keys ^ {key}
@@ -4172,12 +4680,16 @@ class GalleryInterface(QWidget):
         self._last_clicked_key=key
         self._commit_selection_visuals(changed)
 
-    def use_resource(self, path):
-        if self.mode == 'manage':
+    def use_resource(self, path, *, expected=None):
+        if (self.mode == 'manage' or getattr(self.storage, '_library_switching', False)
+                or expected is not None and (expected[1] is not self.storage.index
+                                              or self._view_signature_at_build != self._view_signature())):
             return
-        # The sender confirms the leaf at the real action boundary, on its
-        # existing preparation worker. Do not make GUI wait on the same disk.
-        self._send_to_clipboard(path)
+        # The sender rechecks the gesture's identity on the preparation worker.
+        if expected is None:
+            self._send_to_clipboard(path)
+        else:
+            self._send_to_clipboard(path, expected=expected)
 
     def _sort_for_node(self, node_id):
         return self._content_sorts.get(node_id, 'recent_added' if node_id == ROOT else 'manual')
@@ -4261,8 +4773,7 @@ class GalleryInterface(QWidget):
         return True
 
     def _apply_quick_tags(self, paths, tag):
-        self.storage.apply_tags(paths, [tag], 'add')
-        self.refresh_content_incremental(reason='apply_tags', paths=paths, parents=set())
+        self._apply_resource_tags(paths, [tag], 'apply_tags')
 
 
     def navigate_up(self):
@@ -4402,9 +4913,11 @@ class GalleryInterface(QWidget):
     def _apply_drop_action(self, paths, target, copy, sources, position, anchor=None):
         if not self._resource_drop_available(paths,target,sources):return False
         if not self._drop_order_exact(target):position=anchor=None
-        with self.storage.lock:
-            if anchor and anchor[1] in (INSERT_BEFORE,INSERT_AFTER,APPEND):
-                position = self._node_insert_index(target,anchor[0],anchor[1],set())
-            self.assign_resources(paths, target, copy=copy, position=position, sources=sources)
-        if hasattr(self, '_drop_action_menu'):
-            self._drop_action_menu.close()
+        try:
+            with self.storage.lock:
+                if anchor and anchor[1] in (INSERT_BEFORE,INSERT_AFTER,APPEND):
+                    position = self._node_insert_index(target,anchor[0],anchor[1],set())
+                return self.assign_resources(paths, target, copy=copy, position=position, sources=sources)
+        finally:
+            if hasattr(self, '_drop_action_menu'):
+                self._drop_action_menu.close()

@@ -7,10 +7,12 @@ import shutil
 import tempfile
 import subprocess
 import zipfile
+import sqlite3
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from services.resource_import import ImportSkipped
+from services.library_index import ROOT
+from services.resource_import import ImportSkipped, ImportTarget, ProgressiveImport, StableImportDestination
 
 from PySide6.QtCore import (
     Qt, QSize, Signal, QCoreApplication, QRect, QThread,
@@ -479,6 +481,8 @@ class ImportPackThread(QThread):
         source_url: str = "",
         prepared_sources=None,
         cancel_event=None,
+        category_destination=None,
+        publish=None,
     ):
         super().__init__(parent)
         self.downloader = downloader
@@ -487,6 +491,10 @@ class ImportPackThread(QThread):
         self.source_url = source_url
         self.prepared_sources = prepared_sources
         self.cancel_event = cancel_event
+        self.category_destination = category_destination
+        self.publish = publish
+        self.cancel_check = None
+        self.target_lost = False
         self.skipped_count = 0
         self.skipped_details = []
         self.imported_count = 0
@@ -500,7 +508,7 @@ class ImportPackThread(QThread):
         self._is_cancelled = True
 
     def _cancelled(self):
-        cancelled=getattr(getattr(self.storage,'import_context',None),'cancelled',None)
+        cancelled=self.cancel_check or getattr(getattr(self.storage,'import_context',None),'cancelled',None)
         return self._is_cancelled or (self.cancel_event is not None and self.cancel_event.is_set()) or bool(cancelled and cancelled())
 
     def run(self):
@@ -519,8 +527,14 @@ class ImportPackThread(QThread):
             if self._cancelled():
                 return
             self.stage_changed.emit("import")
-            # 创建/确保分类存在
-            self.storage.add_category(self.category_name)
+            destination = self.category_destination
+            if destination is None:
+                self.storage.add_category(self.category_name)
+                target = None
+            else:
+                target = destination.bind(self.storage.index)
+                if destination.node_id is None and self.publish:
+                    self.publish([], {ROOT, target})
 
             def _download_single(sticker: StickerItem):
                 if self._cancelled():
@@ -564,17 +578,40 @@ class ImportPackThread(QThread):
                     try:
                         if self._cancelled():
                             break
+                        if destination is not None and not destination.still_present(self.storage.index, target):
+                            self.target_lost=True
+                            raise ValueError(t('目标分类已改变，无法安全继续'))
                         dest_path, is_dup = self.storage.save_file(src_file, strict=True)
                         if not dest_path:
                             raise RuntimeError("清洗入库失败")
-                        try:
-                            result = self.storage.add_image_to_category(
-                                dest_path, self.category_name, strict=True,
-                            )
-                            if result not in ("success", "already_exists"):
-                                raise RuntimeError("收藏夹关联未保存")
-                        except Exception as exc:
-                            raise RuntimeError(f"加入收藏夹失败: {exc}") from exc
+                        if target is None:
+                            try:
+                                result = self.storage.add_image_to_category(
+                                    dest_path, self.category_name, strict=True,
+                                )
+                                if result not in ("success", "already_exists"):
+                                    raise RuntimeError("收藏夹关联未保存")
+                            except Exception as exc:
+                                raise RuntimeError(f"加入收藏夹失败: {exc}") from exc
+                        else:
+                            identity = self.storage.import_context.registered_id
+                            if self._cancelled():
+                                self.publish([dest_path], {ROOT})
+                                break
+                            try:
+                                self.storage.index.add_membership(identity, target)
+                            except Exception:
+                                # Root already owns the resource; don't pretend
+                                # that a deleted/recreated category accepted it.
+                                self.publish([dest_path], {ROOT})
+                                if not destination.still_present(self.storage.index, target):
+                                    self.target_lost = True
+                                    raise ValueError(t('目标分类已改变，无法安全继续'))
+                                raise
+                            self.publish([dest_path], {ROOT, target})
+                            covers = getattr(self.storage.import_context, 'category_covers', None)
+                            if covers is not None:
+                                covers.offer(target, identity, dest_path)
                         res = True, is_dup, sticker.index, None
                     except ImportSkipped:
                         done_count+=1
@@ -583,7 +620,13 @@ class ImportPackThread(QThread):
                         break
                     except Exception as exc:
                         failures.append(f"贴纸 #{sticker.index + 1}: {exc}")
+                        if self.target_lost:
+                            fail_count += 1
+                            break
                         res = False, False, sticker.index, str(exc)
+                    finally:
+                        if target is not None:
+                            self.storage.importer.finish_held_animations()
                     done_count += 1
                     if res:
                         ok, is_dup, idx, err = res
@@ -2027,26 +2070,33 @@ class TGStickerInterface(QWidget):
         if total_count == 0:
             return
 
+        try:
+            destination=StableImportDestination.capture(storage.index,category_name)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            notify(self,t('错误'),str(exc),kind='error')
+            return
         downloader = self._get_configured_downloader()
         stickers=list(target_stickers)
-        def operation(progress):
-            worker=ImportPackThread(downloader,storage,stickers,category_name,max_workers=4)
+        def operation(progress,publish):
+            worker=ImportPackThread(downloader,storage,stickers,category_name,max_workers=4,
+                                    category_destination=destination,publish=publish)
             errors=[];worker.failed.connect(errors.append)
             counts=[0,len(stickers)]
             def update(done,total,message=''):
                 counts[:]=[done,total]
                 progress(done,total,message)
             worker.progress.connect(update, Qt.DirectConnection)
-            # Reuse ImportThread.stage -> ImportQueue task identity/feedback.
+            # The pool stages report through this same queue task identity.
             downloader.recovery_callback=lambda stage:progress(*counts,RECOVERY_MESSAGES[stage])
-            downloader.cancel_check=getattr(storage.import_context,'cancelled',None)
+            worker.cancel_check=downloader.cancel_check=getattr(storage.import_context,'cancelled',None)
             worker.run()
             if errors:raise RuntimeError('\n'.join(errors))
             return {'skipped':getattr(worker,'failed_count',0)+worker.skipped_count,
+                    'target_lost':worker.target_lost,
                     'errors':getattr(worker,'errors',[])+worker.skipped_details}
         from fluent_ui.components.import_queue import import_queue
-        from services.resource_import import ImportTarget
-        return import_queue(storage).submit([s.file_id for s in stickers],ImportTarget(),self,operation=operation)
+        return import_queue(storage).submit([s.file_id for s in stickers],ImportTarget(),self,
+                                             operation=ProgressiveImport(operation))
 
     def _onImportProgress(self, done: int, total: int, msg: str):
         if not self._current_worker_signal('_import_thread'):return

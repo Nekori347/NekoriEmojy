@@ -157,7 +157,10 @@ class HotfixTests(unittest.TestCase):
         from unittest.mock import Mock
         backup = Mock(pending=True)
         ocr = SimpleNamespace(busy=True, installing=False)
-        imports = SimpleNamespace(worker=None, waiting=[object()], _decisions={})
+        class ImportQueueStub(SimpleNamespace):
+            @property
+            def busy(self):return bool(self.worker or self.waiting or self._decisions)
+        imports = ImportQueueStub(worker=None, waiting=[object()], _decisions={})
         storage = SimpleNamespace(backup_service=backup, ocr=ocr, desktop_imports=imports)
         self.dialog.installing = True
         self.dialog._phase = 'launching'

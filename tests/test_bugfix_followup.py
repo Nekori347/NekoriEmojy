@@ -1,7 +1,7 @@
 """Follow-up reproductions; isolated data, no desktop input."""
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from test_phase2_interaction import surface
+from test_phase2_interaction import surface, wait_until
 from test_concentrated_bugs import long_view
 from services.library_index import ROOT
 from test_wpa_import_diagnostics import web
@@ -103,7 +103,10 @@ def test_waiting_virtual_cancel_discards_payload(surface):
     from services.resource_import import ImportBytes,ImportTarget
     payload=ImportBytes(b'owned','http://127.0.0.1/never-read')
     rid=surface.g.imports.submit([payload],ImportTarget(surface.parent),surface.g)
-    surface.g.imports.cancel(rid);QTest.qWait(30)
+    queue=surface.g.imports
+    queue.cancel(rid)
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda:queue.requests[rid].state=='cancelled' and not queue.busy)
     assert payload.data==b'' and payload.fallback_url==''
 
 
@@ -163,13 +166,16 @@ def test_invalidation_keeps_current_and_inactive_search_positions(long_view):
     g.set_search_keyword('.png')
     g._search_timer.stop()
     g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     bar.setValue(bar.maximum() // 2)
     search_anchor = g.renderer.anchor()
     g.on_images_changed()
+    assert wait_until(lambda: g._location_future is None)
     assert g.renderer.anchor() == search_anchor
     g.set_search_keyword('')
     g._search_timer.stop()
     g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert g.renderer.anchor() == normal_anchor
     from fluent_ui.components.gallery_model import occurrence_id
     old_anchors = tuple(g.renderer.visible_anchors())

@@ -16,6 +16,7 @@ from fluent_ui.components.controls import PushButton, PrimaryPushButton, ComboBo
 
 from services.i18n import t, bind_text, i18n_engine
 from services.similarity import scan, group_features, ScanCancelled
+from services.resource_identity import DeletionReview, source_path_key
 from fluent_ui.components.exchange_task_dialog import ExchangeWorker
 from fluent_ui.visual import colors
 
@@ -42,11 +43,13 @@ def similarity_icon():
 class SimilarityWorker(QThread):
     progress = Signal(str, int, int)
 
-    def __init__(self, paths, cache_path, kind, threshold, features=None, parent=None):
+    def __init__(self, paths, cache_path, kind, threshold, features=None, parent=None, *, catalog=None):
         super().__init__(parent)
         self.paths, self.cache_path, self.kind = paths, cache_path, kind
         self.threshold = threshold
         self.features = features
+        self.catalog = catalog
+        self.reviews = None
         self.groups, self.failures = [], []
         self.error = None
         self.cancelled = False
@@ -61,9 +64,16 @@ class SimilarityWorker(QThread):
     def run(self):
         try:
             if self.features is None:
+                # Snapshot IDs at scan time, not when a stale checkbox is used.
+                identities = self.catalog.resource_path_ids(self.paths)
                 self.features, self.failures = scan(
                     self.paths, self.cache_path, self.kind, self.isInterruptionRequested,
                     lambda n, total: self.report('扫描', n, total))
+                self.reviews = {
+                    feature.path: DeletionReview(self.catalog, resource_id, feature.path, feature.source_stamp)
+                    for feature in self.features if feature.source_stamp
+                    and (resource_id := identities.get(source_path_key(feature.path))) is not None
+                }
             self.groups = group_features(
                 self.features, self.threshold, self.isInterruptionRequested,
                 lambda n, total: self.report('匹配', n, total))
@@ -169,7 +179,7 @@ class GroupPreview(dialogs.NekoriDialog):
             shortcut.activated.connect(lambda step=step: self.navigate(step))
         shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self)
         shortcut.setAutoRepeat(False)
-        shortcut.activated.connect(self.selection.toggle)
+        shortcut.activated.connect(lambda: self.selection.toggle() if self.selection.isEnabled() else None)
         self.navigate(0)
 
     def select_current(self, checked):
@@ -197,6 +207,7 @@ class GroupPreview(dialogs.NekoriDialog):
                              + description(feature, self.categories))
         self.previous.setEnabled(self.index > 0)
         self.following.setEnabled(self.index + 1 < len(self.entries))
+        self.selection.setEnabled(feature.path in self.owner.deletion_reviews)
         self.selection.blockSignals(True)
         self.selection.setChecked(feature.path in self.owner.selected)
         self.selection.blockSignals(False)
@@ -234,6 +245,7 @@ class SimilarityDialog(QDialog):
         self.features = None
         self.groups, self.entries = [], []
         self.selected = set()
+        self.deletion_reviews = {}
         self.page = 0
         self.deleting = False
         self.delete_worker = None
@@ -299,6 +311,7 @@ class SimilarityDialog(QDialog):
         self.features = None
         self.groups, self.entries, self.failures = [], [], []
         self.selected.clear()
+        self.deletion_reviews.clear()
         self.page = 0
         self._set_status('范围已变更，请点击开始扫描。')
         self.render_page()
@@ -339,6 +352,8 @@ class SimilarityDialog(QDialog):
     def start_worker(self, paths, features):
         self.rematch_timer.stop()
         self.selected.clear()
+        if features is None:
+            self.deletion_reviews.clear()
         self.groups, self.entries = [], []
         self.page = 0
         self.render_page()
@@ -348,7 +363,8 @@ class SimilarityDialog(QDialog):
         self.feedback_host.action_button.setEnabled(True)
         self.feedback_host.task(self.status.text(), cancel=self.cancel)
         self.worker = SimilarityWorker(paths, os.path.join(self.storage.data_dir, 'cache', 'similarity-v1.db'),
-                                       self.kind.currentData(), self.threshold.value(), features, self)
+                                       self.kind.currentData(), self.threshold.value(), features, self,
+                                       catalog=self.storage.index)
         self.worker.progress.connect(self.on_progress)
         self.worker.finished.connect(self.worker_finished)
         self.worker.start()
@@ -379,6 +395,8 @@ class SimilarityDialog(QDialog):
             self._set_status('已取消，已完成的特征缓存可在下次扫描时复用。')
         else:
             self.features = worker.features
+            if worker.reviews is not None:
+                self.deletion_reviews = worker.reviews
             self.groups = worker.groups
             self.failures = worker.failures or self.failures
             self.entries = [(g, i) for g, group in enumerate(self.groups) for i in range(len(group))]
@@ -441,6 +459,7 @@ class SimilarityDialog(QDialog):
             card_layout.addWidget(details)
             checkbox = CheckBox(t('选择删除'), card)
             checkbox.setChecked(feature.path in self.selected)
+            checkbox.setEnabled(feature.path in self.deletion_reviews)
             checkbox.toggled.connect(lambda checked, p=feature.path: self.select(p, checked))
             card_layout.addWidget(checkbox)
             grid.addWidget(card, column // columns, column % columns, Qt.AlignTop)
@@ -478,6 +497,8 @@ class SimilarityDialog(QDialog):
         self.scroll.verticalScrollBar().setValue(0)
 
     def select(self, path, checked):
+        if checked and path not in self.deletion_reviews:
+            return
         if checked:
             self.selected.add(path)
         else:
@@ -503,10 +524,14 @@ class SimilarityDialog(QDialog):
     def delete_selected(self):
         if not self.selected or self.worker or self.deleting:
             return
+        reviews = tuple(self.deletion_reviews[path] for path in sorted(self.selected)
+                        if path in self.deletion_reviews)
+        if not reviews:
+            return
+        paths = [review.path for review in reviews]
         answer = (QMessageBox.Yes if dialogs.confirm(self, t('确认删除'), t('将把所选表情移入 Windows 回收站，并移除索引及分类关系。\n已选择 {count} 张表情。\n疑似相似不代表内容相同，请确认已逐张比较。').format(count=len(self.selected))) else QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        paths = sorted(self.selected)
         self.deleting = True
         self.rematch_timer.stop()
         for picture in self.pictures:
@@ -517,7 +542,8 @@ class SimilarityDialog(QDialog):
         try:
             self.delete_worker = ExchangeWorker(
                 lambda report: self.storage.delete_images_batch(
-                    paths, progress_callback=lambda n, total: report(n, total, t('正在删除所选表情…'))),
+                    paths, progress_callback=lambda n, total: report(n, total, t('正在删除所选表情…')),
+                    reviews=reviews),
                 self)
             self.delete_worker.progress.connect(self.deletion_progress)
             self.delete_worker.finished.connect(self.deletion_finished)
@@ -545,7 +571,8 @@ class SimilarityDialog(QDialog):
         self.set_busy(False)
         self.features = [f for f in (self.features or []) if os.path.isfile(f.path)]
         try:
-            self.gallery.on_images_changed()
+            if result.get('removed_paths'):
+                self.gallery._queued_resources_committed(result['removed_paths'], result['affected_parents'])
         except Exception as refresh_error:
             error = error or refresh_error
         if self.closing:

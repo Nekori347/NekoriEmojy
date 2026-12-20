@@ -1,5 +1,6 @@
 """Concrete mixed-flow gaps and category projection drop regressions."""
 import json
+from test_phase2_interaction import wait_for_write
 import pytest
 from PySide6.QtCore import QMimeData,QPoint,Qt
 from PySide6.QtTest import QTest
@@ -82,6 +83,7 @@ def test_node_before_resource_removes_moving_block_before_counting_slot(gallery)
     p=view.grid_container.mapTo(view,QPoint(rect.left()+1,rect.center().y()))
     target,_,_=view._resolve_drop(p,node_mime([children[0]]))
     view._apply_node_drop([children[0]],target)
+    wait_for_write(storage)
     assert [e['id'] for e in storage.entries_of(parent)[:4]]==[
         storage._resource_id(paths[0]),children[1],children[0],d]
 
@@ -100,6 +102,10 @@ def test_shared_boundary_feedback_and_qt_surface_commit_persist(gallery):
     from fluent_ui.components.drop_contract import indicator_rect,INSERT_AFTER,INSERT_BEFORE
     from services.storage import StorageService
     view,storage,parent,children,paths=mixed(gallery,expanded=True)
+    # The selected block keeps the source category's manual order, not the
+    # MIME list's serialization order. New imports prepend in the fixture.
+    selected_ids = {storage._resource_id(path) for path in paths[5:7]}
+    selected = [row['id'] for row in storage.entries_of(parent) if row['id'] in selected_ids]
     mime=resource_mime(paths[5:7])
     pb,rb=point(view,children[0]);pc,rc=point(view,children[1])
     tb,fb,vb=view._resolve_drop(pb+QPoint(0,rb.height()-2),mime)
@@ -116,8 +122,9 @@ def test_shared_boundary_feedback_and_qt_surface_commit_persist(gallery):
     QApplication.sendEvent(card,move);assert move.isAccepted()
     drop=QDropEvent(QPointF(local),Qt.MoveAction,mime,Qt.LeftButton,Qt.NoModifier)
     QApplication.sendEvent(card,drop);assert drop.isAccepted()
+    wait_for_write(storage)
     ids=[e['id'] for e in storage.entries_of(parent)]
-    assert ids[1:5]==[children[0],storage._resource_id(paths[5]),storage._resource_id(paths[6]),children[1]]
+    assert ids[1:5]==[children[0],*selected,children[1]]
     assert [e['id'] for e in StorageService(config=view.config).entries_of(parent)]==ids
     assert {e['path'] for e in storage.entries_of(children[0])}==set(paths[2:4])
 

@@ -143,21 +143,25 @@ def test_menu_uses_actual_release_after_tab_scroll_and_screen_clamping(gallery):
 def test_actual_resource_source_mime_and_binding_survive_projection_change(gallery,monkeypatch):
     from PySide6.QtGui import QDrag,QMouseEvent
     from fluent_ui.components.drop_contract import DragSession
+    from test_phase2_interaction import wait_until
     view,storage,parent,children,paths=gallery
+    assert wait_until(lambda: view._location_future is None and any(
+        getattr(c,'image_path',None)==paths[0] for c in view._all_card_widgets))
     source=next(c for c in view._all_card_widgets if getattr(c,'image_path',None)==paths[0])
     observed=[]
     def drag_exec(drag,*a):
         session=DragSession(drag.mimeData())
         assert session.sources=={paths[0]:parent}
         assert view.drop_cancel_zone.isVisible()
-        enter(view,drag.mimeData(),1);QTest.qWait(760)
-        assert view.content_scope_node()==children[0]
-        assert source.image_path==paths[0] and not source._renderer.isVisible()
+        enter(view,drag.mimeData(),1)
+        assert wait_until(lambda: view.content_scope_node()==children[0] and
+                          view._location_future is None and not source._renderer.isVisible())
+        assert source.image_path==paths[0]
         observed.append(True)
         QApplication.sendEvent(view.category_tabs,QDragLeaveEvent())
         return Qt.IgnoreAction
     monkeypatch.setattr(QDrag,'exec',drag_exec)
-    source._drag_start_pos=QPoint(2,2)
+    QTest.mousePress(source, Qt.LeftButton, pos=QPoint(2, 2))
     event=QMouseEvent(QEvent.MouseMove,QPointF(25,25),QPointF(source.mapToGlobal(QPoint(25,25))),Qt.NoButton,Qt.LeftButton,Qt.NoModifier)
     source.mouseMoveEvent(event)
     assert observed and not view.drop_cancel_zone.isVisible()

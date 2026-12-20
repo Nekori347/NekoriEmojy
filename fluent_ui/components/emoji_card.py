@@ -1,4 +1,5 @@
 import os
+from threading import BoundedSemaphore
 
 from PySide6.QtWidgets import QLabel, QApplication, QMenu
 from PySide6.QtGui import QCursor, QDrag, QPixmap, QImageReader, QPixmapCache
@@ -13,10 +14,55 @@ class _ThumbnailLoadSignals(QObject):
     finished = Signal(str, object, int, int)
 
 
+# Disk persistence is opportunistic; cold paint must not wait for PNG encoding
+# and a stalled drive must not build an unbounded queue of decoded QImages.
+_thumbnail_write_pool = QThreadPool()
+_thumbnail_write_pool.setMaxThreadCount(1)
+_thumbnail_write_slots = BoundedSemaphore(8)
+
+
+class _ThumbnailWriteTask(QRunnable):
+    def __init__(self, path, image):
+        super().__init__()
+        self.path, self.image = path, image
+
+    def run(self):
+        import tempfile
+        temporary = None
+        try:
+            if os.path.isfile(self.path):
+                return
+            fd, temporary = tempfile.mkstemp(suffix='.tmp', dir=os.path.dirname(self.path))
+            os.close(fd)
+            if self.image.save(temporary, 'PNG'):
+                os.replace(temporary, self.path)
+        except OSError:
+            pass  # Atomic disk cache is optional, not a render failure.
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            _thumbnail_write_slots.release()
+
+
+def thumbnail_source_stamp(path):
+    """Opaque file version. Read on the QuickPanel query/decode lanes, not Qt."""
+    import stat
+    try:
+        current = os.stat(path)
+        if stat.S_ISREG(current.st_mode):
+            return (current.st_mtime_ns, current.st_size, current.st_ctime_ns, current.st_ino)
+    except OSError:
+        pass
+    return None
+
+
 class _ThumbnailLoadTask(QRunnable):
     """在线程池中解码缩略图，只传递 QImage，不在线程中创建 QPixmap。"""
 
-    def __init__(self, image_path, target_size, request_id, frame=0, cache_file=None, crop=None):
+    def __init__(self, image_path, target_size, request_id, frame=0, cache_file=None, crop=None, source_stamp=None):
         super().__init__()
         self.image_path = image_path
         self.target_size = target_size
@@ -24,9 +70,16 @@ class _ThumbnailLoadTask(QRunnable):
         self.frame = int(frame or 0)
         self.crop = crop
         self.cache_file = cache_file
+        self.source_stamp = source_stamp
         self.used_disk_cache = False
         self._cancelled = False
         self.signals = _ThumbnailLoadSignals()
+
+    def _matches_source(self):
+        if self.source_stamp is None:
+            return True
+        current = thumbnail_source_stamp(self.image_path)
+        return current is not None and current[:len(self.source_stamp)] == self.source_stamp
 
     def run(self):
         image = None
@@ -34,6 +87,9 @@ class _ThumbnailLoadTask(QRunnable):
             if self._cancelled:
                 return
 
+            if not self._matches_source():
+                self._emit_finished(self.image_path, None, self.request_id, self.target_size)
+                return
             if self.cache_file and os.path.isfile(self.cache_file):
                 cached = QImageReader(self.cache_file).read()
                 if not cached.isNull():
@@ -66,12 +122,8 @@ class _ThumbnailLoadTask(QRunnable):
                 loaded = reader.read()
             if self._cancelled:
                 return
-            if loaded and not loaded.isNull():
+            if loaded and not loaded.isNull() and self._matches_source():
                 image = loaded
-                if self.cache_file:
-                    temporary = self.cache_file + '.tmp'
-                    if image.save(temporary, 'PNG'):
-                        os.replace(temporary, self.cache_file)
         except Exception as e:
             print(
                 f"[Error] Async thumbnail failed: "
@@ -89,6 +141,11 @@ class _ThumbnailLoadTask(QRunnable):
             self.request_id,
             self.target_size
         )
+        if image is not None and self.cache_file and _thumbnail_write_slots.acquire(blocking=False):
+            try:
+                _thumbnail_write_pool.start(_ThumbnailWriteTask(self.cache_file, image))
+            except RuntimeError:
+                _thumbnail_write_slots.release()
 
     def _emit_finished(self, *args):
         """Emit unless the receiving card already went away.
@@ -168,7 +225,8 @@ class EmojiCard(QLabel):
     Fluent风格的图片组件，用于在网格中展示缩略图并支持点击事件和拖拽排序
     """
     clicked = Signal(str, Qt.KeyboardModifiers)  # 点击信号，传递图片路径和键盘修饰键状态
-    activated = Signal(str)
+    activated = Signal(str)  # A deliberate keyboard action.
+    double_clicked = Signal(str, Qt.KeyboardModifiers)
     delete_requested = Signal(object, str) # 请求删除的信号: (Widget实例, 路径)
     selection_changed = Signal(str, bool)  # 选中状态改变信号: (路径, 是否选中)
 
@@ -183,16 +241,22 @@ class EmojiCard(QLabel):
         self.image_path = image_path
         self.setFocusPolicy(Qt.StrongFocus)
         self._drag_start_pos = None
+        self._pressed_resource = None
+        self._pressed_modifiers = Qt.NoModifier
+        self._double_press = False
         self._is_dragging = False
         self.current_size = size
         self.frame = int(frame or 0)
         self.crop = crop
         self.thumbnail_library_id = library_id
+        self._versioned_thumbnail = False
+        self._thumbnail_source_stamp = None
         self._animated = animated is True
         # Set by the gallery: returns every path that should travel with one drag.
         self.drag_payload_provider = None
         self.drag_sources_provider = None
         self.drag_identity_provider = None
+        self.drag_usage_provider = None
         self._loaded_size = 0  # 记录当前实际加载的图片尺寸
         self._is_loaded = False
         self._is_loading = False
@@ -296,6 +360,14 @@ class EmojiCard(QLabel):
             self.update_size(self.current_size, load_image=True)
         return True
 
+    def set_thumbnail_source_stamp(self, stamp):
+        if self._versioned_thumbnail and self._thumbnail_source_stamp == stamp:
+            return False
+        self._versioned_thumbnail = True
+        self._thumbnail_source_stamp = stamp
+        self.clear_resources()
+        return True
+
     def _cancel_thumbnail_task(self):
         task = self._load_task
         self._load_task = None
@@ -316,7 +388,8 @@ class EmojiCard(QLabel):
     def _cache_key(self, target_img_size):
         # One key format for the whole app: the card and the shared cache must
         # agree, and the key carries the library identity.
-        return ThumbnailCache.cache_key(self.image_path, target_img_size, self.frame, self.crop, self.thumbnail_library_id)
+        key = ThumbnailCache.cache_key(self.image_path, target_img_size, self.frame, self.crop, self.thumbnail_library_id)
+        return f'{key}|source={self._thumbnail_source_stamp}' if self._versioned_thumbnail else key
 
     def _on_thumbnail_loaded(
         self, image_path, image, request_id, target_size
@@ -334,8 +407,9 @@ class EmojiCard(QLabel):
         if image is None or image.isNull():
             self._is_loaded = False
             self._loaded_size = 0
-            import os
-            self.setText("?" if not os.path.isfile(self.image_path) else " ")
+            present = (self._thumbnail_source_stamp is not None if self._versioned_thumbnail
+                       else os.path.isfile(self.image_path))
+            self.setText(" " if present else "?")
             return
 
         pixmap = QPixmap.fromImage(image)
@@ -353,6 +427,8 @@ class EmojiCard(QLabel):
         self._loaded_size = self.current_size
 
     def _load_thumbnail_async(self, target_size):
+        if self._versioned_thumbnail and self._thumbnail_source_stamp is None:
+            return
         if self._is_loading and self._loading_size == target_size:
             return
 
@@ -377,6 +453,7 @@ class EmojiCard(QLabel):
             request_id,
             self.frame,
             crop=self.crop,
+            source_stamp=self._thumbnail_source_stamp,
         )
         task.signals.finished.connect(self._on_thumbnail_loaded)
         self._load_task = task
@@ -421,10 +498,35 @@ class EmojiCard(QLabel):
         self.clear()
         super().closeEvent(event)
 
+    def interaction_identity(self):
+        entry = getattr(self, 'content_entry', None) or {}
+        return (getattr(self, 'entry_index', None), getattr(self, 'entry_id', None),
+                self.image_path, entry.get('_parent'))
+
+    def cancel_pointer_press(self):
+        """Retire an uncommitted click without interrupting a native drag."""
+        self._pressed_resource = None
+        self._pressed_pointer_target = None
+        self._drag_start_pos = None
+        self._pressed_modifiers = Qt.NoModifier
+        self._double_press = False
+
+    def _begin_pointer_press(self, event, *, double=False):
+        if self._is_dragging:
+            return
+        self._drag_start_pos = event.position().toPoint()
+        self._pressed_resource = self.interaction_identity()
+        self._pressed_modifiers = event.modifiers()
+        self._double_press = double
+        top = self.window()
+        service = getattr(top, 'send_target_service', None)
+        capture = getattr(service, 'capture_pointer_target', None)
+        self._pressed_pointer_target = (capture() if getattr(top, '_mouse_browsing', False)
+                                        and callable(capture) else None)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._drag_start_pos = event.pos()
-            self._is_dragging = False
+            self._begin_pointer_press(event)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -436,25 +538,35 @@ class EmojiCard(QLabel):
         if not (event.buttons() & Qt.LeftButton) or self._drag_start_pos is None:
             return super().mouseMoveEvent(event)
 
-        if (event.pos() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
+        if self._pressed_resource != self.interaction_identity():
+            self.cancel_pointer_press()
+            return super().mouseMoveEvent(event)
+        if (event.position().toPoint() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
             return super().mouseMoveEvent(event)
 
+        self.cancel_pointer_press()
         self._is_dragging = True
         payload = [self.image_path]
         if self.drag_payload_provider is not None:
             resolved = self.drag_payload_provider(self.image_path)
             if resolved is None:
-                self._drag_start_pos=None
-                return  # keep _is_dragging until release, so this never sends
+                self._is_dragging = False
+                return  # The gesture was consumed, never reinterpret it as a click.
             payload = list(resolved)
 
         snapshot = self.drag_identity_provider(payload) if self.drag_identity_provider else None
         if self.drag_identity_provider and snapshot is None:
-            self._drag_start_pos = None
+            self._is_dragging = False
+            return
+        complete_usage = (self.drag_usage_provider(payload, snapshot)
+                          if self.drag_usage_provider is not None else None)
+        if self.drag_usage_provider is not None and complete_usage is None:
+            self._is_dragging = False
             return
         from services.external_drag import ResourceDragMimeData, execute_resource_drag
         drag = QDrag(self)
-        mime_data = ResourceDragMimeData(payload)
+        mime_data = ResourceDragMimeData(payload, validate_sources=(
+            complete_usage.is_current if complete_usage is not None else None))
         if self.drag_sources_provider is not None:
             import json
             from fluent_ui.components.drop_contract import RESOURCE_SOURCES_MIME
@@ -476,7 +588,7 @@ class EmojiCard(QLabel):
             self.drag_started.emit()
             # MOVE remains available to our internal placement contract. Shell
             # receives disposable files, regardless of the reported action.
-            if snapshot is not None:
+            if snapshot is not None or complete_usage is not None:
                 recycled = execute_resource_drag(drag)
             else:
                 drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
@@ -489,28 +601,43 @@ class EmojiCard(QLabel):
                 self.setCursor(QCursor(Qt.PointingHandCursor))
                 self.drag_finished.emit()
             if isValid(drag):drag.deleteLater()
-        if recycled and isValid(self):
+        if recycled and snapshot is not None and isValid(self):
             self.recycle_requested.emit(snapshot)
+        elif complete_usage is not None and mime_data.external_usage_accepted:
+            complete_usage()
         if mime_data.error and isValid(self):
             from fluent_ui.components import dialogs
             from services.i18n import t
             dialogs.message(self.window(), t('无法拖出表情'),
                             t('准备外部拖放文件失败，图库原件未改动。'), code='DROP')
 
+    def pointer_send_target(self):
+        return getattr(self, '_releasing_pointer_target', None)
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            # OLE cancellation may return before the physical button release.
-            # A completed drag has already cleared its press position, so that
-            # later release cannot become a fresh selection/send click.
-            if not self._is_dragging and self._drag_start_pos is not None:
-                modifiers = QApplication.keyboardModifiers()
-                if self.is_selectable and not modifiers:
-                    self.set_selected(not self.is_selected)
-                else:
-                    self.clicked.emit(self.image_path, modifiers)
-
-        self._drag_start_pos = None
-        self._is_dragging = False
+            target = self._pressed_resource
+            valid = (not self._is_dragging and target is not None
+                     and target == self.interaction_identity()
+                     and self.rect().contains(event.position().toPoint()))
+            # Releasing Ctrl/Shift before the mouse must not turn a selection
+            # gesture into a send. Reset before invoking callbacks that can relayout.
+            modifiers = self._pressed_modifiers | event.modifiers()
+            double = self._double_press
+            pointer_target = getattr(self, '_pressed_pointer_target', None) if valid else None
+            self.cancel_pointer_press()
+            if valid:
+                previous = self.pointer_send_target()
+                self._releasing_pointer_target = pointer_target
+                try:
+                    if double:
+                        self.double_clicked.emit(target[2], modifiers)
+                    elif self.is_selectable and not modifiers:
+                        self.set_selected(not self.is_selected)
+                    else:
+                        self.clicked.emit(target[2], modifiers)
+                finally:
+                    self._releasing_pointer_target = previous
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):
@@ -530,14 +657,17 @@ class EmojiCard(QLabel):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.activated.emit(self.image_path)
+            # Native Qt uses DoubleClick as the second press of the pair.
+            # It is not a release, and may still turn into a drag.
+            self._begin_pointer_press(event, double=True)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self.activated.emit(self.image_path)
+            if not event.isAutoRepeat() and not (event.modifiers() & ~Qt.KeypadModifier):
+                self.activated.emit(self.image_path)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -547,5 +677,6 @@ class EmojiCard(QLabel):
         super().leaveEvent(event)
 
     def hideEvent(self,event):
+        self.cancel_pointer_press()
         self.set_hovered(False)
         super().hideEvent(event)

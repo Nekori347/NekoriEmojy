@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from contextlib import closing
 
 from PIL import Image
+from services.resource_identity import file_stamp
 
 
 class ScanCancelled(Exception):
@@ -57,6 +58,7 @@ class Feature:
     height: int
     hashes: tuple
     duration: int = 0
+    source_stamp: tuple | None = None
 
     @property
     def animated(self):
@@ -106,9 +108,10 @@ def extract_feature(path, cancel=lambda: False):
             hashes = (image_hash(img),)
             duration = 0
     after = os.stat(path)
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    stamp = file_stamp(path, after)
+    if file_stamp(path, before) != stamp:
         raise OSError('扫描期间文件发生变化')
-    return Feature(path, after.st_size, after.st_mtime_ns, width, height, hashes, duration)
+    return Feature(path, after.st_size, after.st_mtime_ns, width, height, hashes, duration, stamp)
 
 
 def scan(paths, cache_path, kind='all', cancel=lambda: False, progress=lambda *_: None):
@@ -128,8 +131,9 @@ def scan(paths, cache_path, kind='all', cancel=lambda: False, progress=lambda *_
                     try:
                         data = json.loads(row[0])
                         data['hashes'] = tuple(data['hashes'])
+                        data['source_stamp'] = tuple(data.get('source_stamp') or ())
                         cached = Feature(**data)
-                        if (cached.size, cached.mtime_ns) == (stat.st_size, stat.st_mtime_ns):
+                        if cached.source_stamp == file_stamp(path, stat):
                             feature = cached
                     except (ValueError, TypeError, KeyError):
                         pass

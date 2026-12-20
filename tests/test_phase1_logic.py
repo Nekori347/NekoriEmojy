@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from test_phase2_interaction import wait_for_write
 import pytest
 from PIL import Image
 from PySide6.QtWidgets import QApplication
@@ -390,3 +391,112 @@ def test_paste_injector_uses_sendinput_ctrl_v_without_desktop_input():
     count, inputs, size = native.SendInput.call_args.args
     assert count == 4 and size == ctypes.sizeof(INPUT)
     assert [(i.type, i.data.ki.wVk, i.data.ki.dwFlags) for i in inputs] == [(1, 0x11, 0), (1, 0x56, 0), (1, 0x56, 2), (1, 0x11, 2)]
+
+
+def test_remove_memberships_rolls_back_all_sql_chunks(tmp_path):
+    index = LibraryIndex(tmp_path / 'data')
+    node = index.create_node('scope')
+    with index.connect() as db:
+        # Use 501 existing IDs in one batch so the failure falls in a later
+        # DELETE statement and requires transaction, not statement, rollback.
+        for i in range(501):
+            path = index.root / f'{i}.png'
+            rid = str(i)
+            db.execute("INSERT INTO resources(id,filename,relative_path,display_name) VALUES(?,?,?,?)",
+                       (rid, path.name, path.name, path.name))
+            db.execute("INSERT INTO content VALUES(?,?,NULL,?)", (node, rid, i))
+        db.execute("""CREATE TRIGGER fail_second_chunk BEFORE DELETE ON content
+            WHEN OLD.resource_id='500' BEGIN SELECT RAISE(ABORT,'injected'); END""")
+    revision = index.catalog_revision
+    with pytest.raises(sqlite3.IntegrityError, match='injected'):
+        index.remove_memberships(map(str, range(501)), node)
+    assert len(index.content(node)) == 501 and index.catalog_revision == revision
+    with index.connect() as db:
+        db.execute('DROP TRIGGER fail_second_chunk')
+    assert index.remove_memberships(['0', '0', '500', 'absent'], node) == {'0', '500'}
+    assert not index.remove_memberships(['0', '500'], node)
+    assert len(index.content(node)) == 499
+
+
+def test_selected_membership_removal_uses_scope_and_keeps_duplicate_child(gallery, storage, tmp_path, app, monkeypatch):
+    from fluent_ui.components import dialogs
+    from test_session_components import settle
+    parent = storage.create_node('Parent')
+    child = storage.create_node('Child', parent)
+    path = save(storage, tmp_path, 'sample.png', 'red', ImportTarget(parent))
+    rid = storage.resource_of(path)['id']
+    storage.index.add_membership(rid, child)
+    gallery.on_images_changed()
+    gallery.sidebar.refresh_list(node_id=ROOT)
+    gallery.set_node(child)
+    settle(app)
+    gallery._select_single(path)
+    monkeypatch.setattr(dialogs, 'confirm', Mock(return_value=True))
+    monkeypatch.setattr(storage, 'category_labels', Mock(side_effect=AssertionError("known node ID must not resolve labels")))
+    monkeypatch.setattr(gallery.sidebar, 'refresh_list', Mock(side_effect=AssertionError("membership must not rebuild tree")))
+    gallery._batch_remove_membership()
+    settle(app)
+    assert not gallery.get_selected_paths()
+    assert all(entry['id'] != rid for entry in gallery._entries)
+    assert storage.index.has_memberships([rid], parent) and not storage.index.has_memberships([rid], child)
+    assert Path(path).exists()
+    assert gallery.sidebar.tree._find_item(child).text(1) == '0'
+
+
+def test_delete_category_ui_promotes_children_refreshes_parent_and_reports_conflict(
+        gallery, storage, tmp_path, app, monkeypatch):
+    from fluent_ui.components import dialogs
+    from test_session_components import settle
+    parent = storage.create_node('Parent')
+    doomed = storage.create_node('Removed', parent)
+    child = storage.create_node('Removed', doomed)
+    path = save(storage, tmp_path, 'sample.png', 'red', ImportTarget(doomed))
+    held = save(storage, tmp_path, 'held.png', 'blue', ImportTarget(child))
+    gallery.on_images_changed()
+    gallery.sidebar.refresh_list(node_id=ROOT)
+    gallery.set_node(parent)
+    settle(app)
+    monkeypatch.setattr(dialogs, 'confirm', Mock(return_value=True))
+    gallery.sidebar.delete_node(doomed)
+    settle(app)
+    assert gallery.current_node == parent
+    assert child in [entry['id'] for entry in gallery._entries]
+    assert doomed not in [entry['id'] for entry in gallery._entries]
+    assert gallery.sidebar.tree._find_item(child).parent() == gallery.sidebar.tree._find_item(parent)
+    assert Path(path).exists() and Path(held).exists()
+    assert not storage.index.has_memberships([storage.resource_of(path)['id']], parent)
+    other = storage.create_node('Other', parent)
+    conflicting = storage.create_node('Removed', other)
+    gallery.on_images_changed()
+    gallery.sidebar.refresh_list(node_id=ROOT)
+    error = Mock()
+    monkeypatch.setattr(gallery, 'show_error', error)
+    before = storage.index.content(parent), storage.index.content(other)
+    gallery.sidebar.delete_node(other)
+    error.assert_called_once()
+    assert 'Removed' in error.call_args.args[1]
+    assert (storage.index.content(parent), storage.index.content(other)) == before
+    assert storage.index.node(conflicting)['parent_id'] == other
+
+
+def test_noop_move_skips_write_and_cross_parent_refreshes_counts(gallery, storage, app):
+    from test_session_components import settle
+    left = storage.create_node('Left')
+    right = storage.create_node('Right')
+    child = storage.create_node('Child', left)
+    gallery.on_images_changed()
+    gallery.sidebar.refresh_list(node_id=ROOT)
+    gallery.set_node(left)
+    settle(app)
+    revision = storage.index.catalog_revision
+    assert gallery.sidebar._on_nodes_dropped([child], left, 0)
+    wait_for_write(storage)
+    assert storage.index.catalog_revision == revision
+    assert gallery.sidebar._on_nodes_dropped([child], right, 0)
+    wait_for_write(storage)
+    settle(app)
+    tree = gallery.sidebar.tree
+    assert tree._find_item(child).parent() == tree._find_item(right)
+    assert '0 ' in tree._find_item(left).toolTip(0)
+    assert '1 ' in tree._find_item(right).toolTip(0)
+    assert all(entry['id'] != child for entry in gallery._entries)

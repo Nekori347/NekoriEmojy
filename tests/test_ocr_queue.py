@@ -98,7 +98,7 @@ def test_cancel_supplement_resumes_only_unfinished(context,tmp_path,app):
 def test_package_preserves_manual_empty_and_local_edit_wins(context,tmp_path,app):
     storage,worker,service=context
     path=save(storage,tmp_path,'one.png','red');rid=storage.index.resource(path)['id']
-    service.edit(rid,'')
+    service.edit(rid,'').result(timeout=3)
     package=tmp_path/'data.nekori'
     NekoriPackageService(storage).export(package)
     other=StorageService(tmp_path/'other',ConfigService(tmp_path/'otherapp'))

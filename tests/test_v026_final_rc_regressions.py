@@ -52,16 +52,16 @@ def test_recent_changes_preserve_other_projections_and_position(case, monkeypatc
     assert gallery.entry_model.snapshots[recent] == (None, position)
     assert gallery._view_signature() == normal
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[1::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[1::-1])
 
     gallery.toggle_recent_view(False)
     quick._on_card_clicked(paths[2])
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[2::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[2::-1])
     normal_contents = gallery.entry_model.snapshots[normal]
     brief_position = gallery._position()
     storage.add_recent_image(paths[3])
-    assert [r['path'] for r in gallery._entries] == paths[::-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[::-1])
     assert gallery.entry_model.snapshots[normal] is normal_contents
     assert gallery._position()[1] == brief_position[1]
 
@@ -69,7 +69,7 @@ def test_recent_changes_preserve_other_projections_and_position(case, monkeypatc
     config.set('recent_limit', 2)
     window.on_settings_changed('recent_limit')
     gallery.toggle_recent_view(True)
-    assert [r['path'] for r in gallery._entries] == paths[3:1:-1]
+    wait_for(app, lambda: [r['path'] for r in gallery._entries] == paths[3:1:-1])
 
 
 @pytest.mark.parametrize('was_animated', [False, True])
@@ -78,8 +78,9 @@ def test_rebind_resets_animated_until_new_file_is_probed(case, monkeypatch, was_
     gallery, quick = window.gallery_interface, window.quick_panel
     gallery.show()
     window.show()
-    gallery.renderer.loader.animation_backfill.scan_more = False
-    gallery.renderer.loader.animation_backfill.timer.stop()
+    backfill = gallery.renderer.loader.animation_backfill
+    backfill.scan_more = False
+    backfill.pause_admission()
     parent = next(n['id'] for n in storage.index.nodes() if n['name'] == 'OLD')
     root = Path(storage.library_root)
     old = root / ('old.gif' if was_animated else 'old.png')
@@ -95,6 +96,7 @@ def test_rebind_resets_animated_until_new_file_is_probed(case, monkeypatch, was_
     prior = storage.index.content(parent)
     quick.search_box.setText('rebind-sample')
     quick._perform_search()
+    wait_for(app, lambda: bool(quick._all_card_widgets) and quick._all_card_widgets[0].entry_id == identity)
     assert quick._all_card_widgets[0]._animated is was_animated
     old.unlink()
     storage.availability.refresh()
@@ -111,9 +113,13 @@ def test_rebind_resets_animated_until_new_file_is_probed(case, monkeypatch, was_
     def cards():
         return [card for card in gallery.renderer.active.values() if getattr(card, 'image_path', None) == current_path]
 
-    # Assert the pending projection before giving the scheduled worker a turn.
+    # Search is asynchronous; hold only background detection while verifying
+    # that both live views have accepted the rebound, not-yet-classified card.
+    wait_for(app, lambda: cards() and quick._all_card_widgets
+             and quick._all_card_widgets[0].image_path == current_path)
     assert not any(card._animated for card in cards())
-    assert quick._all_card_widgets[0].image_path == current_path and not quick._all_card_widgets[0]._animated
+    assert not quick._all_card_widgets[0]._animated
+    backfill.resume_admission()
 
     def updated():
         record = storage.index.resource_by_id(identity)

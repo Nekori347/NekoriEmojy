@@ -11,6 +11,7 @@ list the user mostly reads.
 """
 import json
 
+import sqlite3
 from PySide6.QtCore import QMimeData, QPoint, QRect, QRectF, QSize, Qt, Signal, QEvent
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QCursor
 from PySide6.QtWidgets import (
@@ -47,7 +48,6 @@ class TagFlow(QWidget):
     selection_changed = Signal(list)
     context_requested = Signal(object, QPoint)      # tag name or None, global position
     reorder_requested = Signal(list, object, str)   # moving block, target tag, placement
-    apply_requested = Signal(list, str)             # resource paths, tag
     manual_required = Signal()                      # reorder attempted outside MANUAL order
     drag_hint_cleared = Signal(object)
 
@@ -62,6 +62,7 @@ class TagFlow(QWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setContextMenuPolicy(Qt.DefaultContextMenu)
+        self.commit_resource_drop = None
         self._items = []
         self._rects = []
         self._section_headers = []
@@ -399,7 +400,9 @@ class TagFlow(QWidget):
 
     def _commit_target(self, target, block):
         if target.effect == APPLY_TAG:
-            self.apply_requested.emit(block, target.target_id)
+            if self.commit_resource_drop is None:
+                return False
+            return self.commit_resource_drop(block, target.target_id)
         elif target.effect == MOVE:
             self.reorder_requested.emit(block, target.target_id, target.placement)
 
@@ -408,9 +411,8 @@ class TagPanel(QWidget):
     """Tag presentation; placement, extent and collapsed state are the host's."""
 
     message_requested = Signal(str, str, bool)      # title, content, is_error
-    tags_changed = Signal()
+    tags_changed = Signal(object)                   # tuple of committed resource IDs
     filter_requested = Signal(str)
-    apply_requested = Signal(list, str)             # resource paths, tag
     toggle_collapse_requested = Signal()            # the host owns the state
 
     UNBOUNDED = 16777215            # Qt's QWIDGETSIZE_MAX, not exported by PySide6
@@ -420,6 +422,7 @@ class TagPanel(QWidget):
         self.model = model
         self.config = config
         self.sort_mode = SortProjection(config.get('tag_sort', 'manual') if config else 'manual')
+        self.commit_resource_drop = None
         self._source_items = []
         self._placement = TagPanelPlacement.BOTTOM
         self.collapsed = False
@@ -519,7 +522,7 @@ class TagPanel(QWidget):
         self.flow.selection_changed.connect(self._on_selection)
         self.flow.context_requested.connect(self._show_context_menu)
         self.flow.reorder_requested.connect(self._reorder)
-        self.flow.apply_requested.connect(self._apply_to_resources)
+        self.flow.commit_resource_drop = self._apply_to_resources
 
         self.setMinimumSize(110, 84)
         self.set_collapsed(False, True)
@@ -773,7 +776,7 @@ class TagPanel(QWidget):
         if reason:
             self._report(reason)
             return
-        self.tags_changed.emit()
+        self.tags_changed.emit(())
         self.message_requested.emit(t('标签已创建'), name.strip(), False)
 
     def _rename(self, name):
@@ -781,11 +784,17 @@ class TagPanel(QWidget):
                                         code='TAG/RENAME')
         if not ok:
             return
-        reason = self.model.rename(name, value)
+        if value.strip() == name:
+            return
+        try:
+            reason, changed = self.model.rename(name, value)
+        except (OSError, sqlite3.Error) as error:
+            self.message_requested.emit(t('操作未完成'), str(error), True)
+            return
         if reason:
             self._report(reason)
             return
-        self.tags_changed.emit()
+        self.tags_changed.emit(changed)
         self.message_requested.emit(t('标签已重命名'), value.strip(), False)
 
     def _delete(self, names):
@@ -800,8 +809,12 @@ class TagPanel(QWidget):
                                danger=True, code='TAG/DELETE',
                                hint=t('只删除标签本身以及它与表情的关联，不会删除任何表情文件。')):
             return
-        self.model.delete(names)
-        self.tags_changed.emit()
+        try:
+            changed = self.model.delete(names)
+        except (OSError, sqlite3.Error) as error:
+            self.message_requested.emit(t('操作未完成'), str(error), True)
+            return
+        self.tags_changed.emit(changed)
         self.message_requested.emit(t('标签已删除'), ' / '.join(names), False)
 
     def _report(self, reason):
@@ -811,10 +824,12 @@ class TagPanel(QWidget):
 
     def _reorder(self, moving, target, placement):
         if self.model.reorder(moving, target, placement):
-            self.tags_changed.emit()
+            self.tags_changed.emit(())
 
     def _apply_to_resources(self, paths, tag):
-        self.apply_requested.emit(paths, tag)
+        if self.commit_resource_drop is None:
+            return False
+        return self.commit_resource_drop(paths, tag)
 
     # -- menus ---------------------------------------------------------
     def _show_context_menu(self, name, global_pos):

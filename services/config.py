@@ -1,6 +1,7 @@
 import os
 import json
 from services.acrylic_policy import default_acrylic
+from services.send_format import FORMAT_KEY, send_format_changes
 
 class ConfigService:
     def __init__(self, app_dir=None, *, defer_create=False):
@@ -52,6 +53,7 @@ class ConfigService:
             "preview_size": 320,     # 悬停预览浮窗大小 (px)
             "preview_position": "floating", # 资源预览位置：fixed 内容面板右下角 overlay / floating 跟随鼠标
             "use_system_font": False, # 是否使用系统默认字体
+            FORMAT_KEY: "gif",
             "convert_static_to_gif": True, # 发送时将静态图转为1帧GIF以适配聊天软件表情尺寸
             "show_setting_button": True, # 在主面板显示设置按钮
             "show_multi_select_button": True, # 在主面板显示管理模式按钮
@@ -102,6 +104,7 @@ class ConfigService:
                 # 合并默认配置，防止新增字段时报错
                 config = self.default_config.copy()
                 config.update(loaded)
+                config.update(send_format_changes(loaded))
                 if 'tag_panel_horizontal_extent' not in loaded and 'tag_panel_height' in loaded:
                     config['tag_panel_horizontal_extent'] = loaded['tag_panel_height']
                 from services.acrylic_policy import is_windows10
@@ -141,12 +144,15 @@ class ConfigService:
         return getattr(self, "preview_values", {}).get(key, self.config.get(key, default))
 
     def set(self, key, value):
-        self.config[key] = value
+        values = {key: value}
+        self.config.update(values)
+        self.config.update(send_format_changes(values))
         self._save_config(self.config)
 
     def update(self, values):
         """Write several keys with one file write; returns whether anything changed."""
         changed = False
+        values = {**values, **send_format_changes(values)}
         for key, value in values.items():
             if self.config.get(key) != value:
                 self.config[key] = value

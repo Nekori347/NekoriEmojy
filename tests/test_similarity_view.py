@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from qfluentwidgets import CheckBox
 
 from fluent_ui.views.similarity_view import SimilarityDialog, GroupPreview, similarity_icon
+from services.resource_identity import source_path_key
 
 
 class FakeStorage:
@@ -22,15 +23,21 @@ class FakeStorage:
         self.data_dir = directory
         self.paths = []
         self.deleted = []
+        self.index = self
 
-    def delete_images_batch(self, paths, progress_callback=None):
+    def resource_path_ids(self, paths):
+        return {source_path_key(path): path for path in paths}
+
+    def delete_images_batch(self, paths, progress_callback=None, *, reviews):
+        assert set(paths) == {review.path for review in reviews}
         self.deleted.extend(paths)
         for index, path in enumerate(paths, 1):
             os.unlink(path)
             self.paths.remove(path)
             if progress_callback:
                 progress_callback(index, len(paths))
-        return {'deleted': len(paths), 'failed': 0}
+        return {'deleted': len(paths), 'failed': 0,
+                'removed_paths': list(paths), 'affected_parents': set()}
 
     def get_all_categories(self):
         return {'测试分类': self.paths}
@@ -48,7 +55,7 @@ class FakeGallery(QWidget):
         self.storage = FakeStorage(directory)
         self.refreshed = 0
 
-    def on_images_changed(self):
+    def _queued_resources_committed(self, paths, parents):
         self.refreshed += 1
 
 
@@ -227,13 +234,15 @@ class SimilarityViewTests(unittest.TestCase):
 
     def test_delete_runs_in_background_and_close_waits_for_completion(self):
         self.dialog.show()
+        self.dialog.start_scan()
+        self.wait_worker()
         target = self.gallery.storage.paths[0]
         self.dialog.select(target, True)
         started, release = threading.Event(), threading.Event()
         main_thread = threading.get_ident()
         worker_threads = []
 
-        def slow_delete(paths, progress_callback=None):
+        def slow_delete(paths, progress_callback=None, *, reviews):
             worker_threads.append(threading.get_ident())
             started.set()
             release.wait(5)
@@ -270,6 +279,8 @@ class SimilarityViewTests(unittest.TestCase):
 
     def test_delete_start_failure_restores_selection_and_close(self):
         self.dialog.show()
+        self.dialog.start_scan()
+        self.wait_worker()
         target = self.gallery.storage.paths[0]
         self.dialog.select(target, True)
         with patch('fluent_ui.views.similarity_view.ExchangeWorker.start', side_effect=RuntimeError('start failed')):

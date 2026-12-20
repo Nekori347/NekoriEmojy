@@ -27,7 +27,54 @@ from fluent_ui.components.setting_rows import (
 )
 from fluent_ui.theme import THEMES
 from services.autostart import AutostartService
+from services.send_format import FORMAT_KEY, MODES, configured_send_format, send_format_changes
 from services.i18n import SUPPORTED_LANGUAGES, i18n_engine, t, bind_text, translated
+
+MODE_CHOICES = {
+    'appearance_mode': [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
+    'sidebar_mode': [('tree', '分类树'), ('categorized_icons', '分类图标')],
+    'gallery_click_action': [('select', '单击选中'), ('send', '单击发送')],
+    'preview_position': [("fixed", "固定"), ("floating", "浮动")],
+}
+TRAY_IMPORT_KEYS = {
+    'tray_left_click': 'tray_single_click',
+    'tray_left_double_click': 'tray_double_click',
+    'tray_middle_click': None,
+}
+
+
+def _normalize_import_choices(values, payload):
+    """Validate persisted choices before staging an import, including lazy rows."""
+    from fluent_ui.components.section_index import SortProjection
+    from fluent_ui.components.tray_activation import TrayAction
+    from fluent_ui.presentation.dock_picker import CORNER_POSITIONS, EDGE_POSITIONS
+    from services.resource_sort import ResourceSort
+
+    options = {key: {value for value, _ in choices} for key, choices in MODE_CHOICES.items()}
+    options.update(animation_badge_position={key for key, _ in CORNER_POSITIONS},
+                   tag_panel_placement={key for key, _ in EDGE_POSITIONS},
+                   gallery_search_scope={'here', 'all'},
+                   language={key for key, _ in SUPPORTED_LANGUAGES},
+                   tag_sort={mode.value for mode in SortProjection},
+                   resource_sort={mode.value for mode in ResourceSort})
+    for key, allowed in options.items():
+        if key in values and values[key] not in allowed:
+            raise ValueError(key)
+    if 'sidebar_sort' in values:
+        try:
+            values['sidebar_sort'] = SortProjection.from_display(values['sidebar_sort']).value
+        except ValueError:
+            raise ValueError('sidebar_sort') from None
+
+    for key, legacy in TRAY_IMPORT_KEYS.items():
+        if key not in values and legacy in payload and isinstance(payload[legacy], str):
+            values[key] = payload[legacy]
+        if key in values:
+            action = TrayAction.try_parse(values[key])
+            if action is None:
+                raise ValueError(key)
+            values[key] = action.value
+
 
 PREVIEW_KEYS = {"show_new_resource_markers", "show_animation_badges", "appearance_mode", "light_theme_key", "dark_theme_key",
                 "thumbnail_size", "sidebar_icon_size", "gallery_node_icon_size", "accent_color", "sidebar_mode", "sidebar_show_labels",
@@ -446,7 +493,7 @@ class SettingsCenter(QWidget):
         section = self._section("APPEARANCE")
         section.add_row(self._track(ModeRow(
             "界面模式", "", "appearance_mode", self.config.get("appearance_mode", "system"),
-            [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")], self),
+            MODE_CHOICES['appearance_mode'], self),
             "appearance_mode", "system"))
         row = AccentRow(self.pending.get('accent_color', self.config.get('accent_color', visual.DEFAULT_ACCENT)), self)
         section.add_row(self._track(row, 'accent_color', visual.DEFAULT_ACCENT))
@@ -493,7 +540,7 @@ class SettingsCenter(QWidget):
         section = self._section("SIDEBAR")
         mode = self._track(ModeRow(
             "分类栏显示方式", "在分类树和分类图标视图之间切换，也可使用分类栏顶部按钮。", "sidebar_mode",
-            self.config.get('sidebar_mode', 'tree'), [('tree', '分类树'), ('categorized_icons', '分类图标')], self),
+            self.config.get('sidebar_mode', 'tree'), MODE_CHOICES['sidebar_mode'], self),
             'sidebar_mode', 'tree')
         section.add_row(mode)
         self.icon_options = self._track(SwitchRow(
@@ -634,11 +681,12 @@ class SettingsCenter(QWidget):
         section.add_row(self._track(ModeRow('主面板单击表情',
             '选择单击表情后的操作；快速面板始终单击发送。',
             'gallery_click_action', self.config.get('gallery_click_action', 'select'),
-            [('select', '单击选中'), ('send', '单击发送')], self), 'gallery_click_action', 'select'))
-        section.add_row(self._track(SwitchRow('发送时将静态图转为 GIF',
-            '复制静态图时转为单帧 GIF，避免在聊天软件中显示为超大原图。',
-            'convert_static_to_gif', self.config.get('convert_static_to_gif', True), self),
-            'convert_static_to_gif', True))
+            MODE_CHOICES['gallery_click_action'], self), 'gallery_click_action', 'select'))
+        section.add_row(self._track(ModeRow('静态图发送格式',
+            '仅影响静态图通过剪贴板发送；已有动图保留原格式。接收效果由聊天软件决定。',
+            FORMAT_KEY, configured_send_format(self.config),
+            [('original', '原图'), ('gif', 'GIF（兼容）'), ('webp', '无损 WebP')], self),
+            FORMAT_KEY, 'gif'))
         section.add_row(self._track(SwitchRow('发送后自动隐藏主面板',
             '表情发送成功后隐藏主面板。',
             'hide_main_after_paste', self.config.get('hide_main_after_paste', False), self),
@@ -1023,6 +1071,7 @@ class SettingsCenter(QWidget):
         if not keys:
             return True
         switch_owner=getattr(self.window(),'owner',None)
+        keys.update(send_format_changes(keys))
         switching = False
         if 'library_path' in keys and hasattr(switch_owner, 'switch_library'):
             from services.library_switch import same_library
@@ -1334,6 +1383,15 @@ class SettingsCenter(QWidget):
             return
         defaults = self._default_config()
         values = {k: v for k, v in payload.items() if k in defaults and k!='win10_acrylic_confirmed' and type(v) is type(defaults[k])}
+        if FORMAT_KEY in values and values[FORMAT_KEY] not in MODES:
+            self.show_error(t('导入失败'), t('静态图发送格式不受支持'))
+            return
+        try:
+            _normalize_import_choices(values, payload)
+        except ValueError as error:
+            self.show_error(t('\u5bfc\u5165\u5931\u8d25'), f"{t('\u8bbe\u7f6e\u6587\u4ef6\u683c\u5f0f\u4e0d\u6b63\u786e')} ({error})")
+            return
+        values.update(send_format_changes(values))
         if values.get('appearance_mode', 'system') not in ('system', 'light', 'dark') or any(values.get(k, 'nekori') not in THEMES for k in ('light_theme_key', 'dark_theme_key')):
             self.show_error(t('导入失败'), t('主题设置值不受支持'))
             return
@@ -1447,7 +1505,7 @@ class SettingsCenter(QWidget):
             section.add_row(self._track(
                 ModeRow("表情预览位置", "固定：停靠在表情区右下角，被遮挡时移到左下；浮动：跟随鼠标。",
                           "preview_position", self.config.get("preview_position", "floating"),
-                          [("fixed", "固定"), ("floating", "浮动")], self),
+                          MODE_CHOICES['preview_position'], self),
                 "preview_position", "floating"))
 
     def _legacy_share(self, action):
@@ -1457,4 +1515,5 @@ class SettingsCenter(QWidget):
         elif action == 'categories':
             owner.gallery_interface._export_selected_categories_exchange_package(owner=self.window())
         else:
-            owner.exchange_interface._split_package(owner=self.window())
+            from fluent_ui.views.exchange_view import split_selected_package
+            split_selected_package(self.window())

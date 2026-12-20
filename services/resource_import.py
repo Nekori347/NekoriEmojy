@@ -33,6 +33,48 @@ class ImportResult:
     cancelled: int = 0
 
 
+@dataclass(frozen=True)
+class StableImportDestination:
+    """Snapshot a named root destination at submission, then mutate by ID only."""
+    name: str
+    library_id: str
+    node_id: str | None
+
+    @classmethod
+    def capture(cls,index,name):
+        with index.connect(search=False) as db:
+            row=db.execute("""SELECT value,(SELECT id FROM nodes WHERE parent_id=? AND name=?)
+                              FROM library_meta WHERE key='library_id'""",(ROOT,name)).fetchone()
+        if not row:
+            from services.i18n import t
+            raise ValueError(t('目标图库已改变，无法安全继续'))
+        return cls(name,row[0],row[1])
+
+    def still_present(self,index,node_id):
+        with index.connect(search=False) as db:
+            return bool(db.execute("""SELECT 1 FROM nodes,library_meta
+                                    WHERE id=? AND key='library_id' AND value=?""",
+                                    (node_id,self.library_id)).fetchone())
+
+    def bind(self,index):
+        if self.node_id is not None:
+            if not self.still_present(index,self.node_id):
+                from services.i18n import t
+                raise ValueError(t('目标分类已改变，无法安全继续'))
+            return self.node_id
+        # Absent when the user submitted: create at execution, never adopt a
+        # same-name category which appeared while this import was waiting.
+        return index.create_node(self.name,expected_library=self.library_id)
+
+
+@dataclass(frozen=True)
+class ProgressiveImport:
+    """A custom operation which publishes its own *committed* category relationships.
+    Package import/migration callables retain their existing final reconciliation.
+    """
+    run: object
+
+
 class ImportSkipped(Exception):
     """The user skipped only this item; not an import failure."""
 
@@ -112,10 +154,11 @@ class ResourceImporter:
         import_stage(self.storage.import_context,'store')
         index = self.storage.index
         checkpoint = getattr(self.storage.import_context, 'checkpoint', None)
-        index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
+        resource_id = index.register(saved, source_name, library_added_seq=library_added_seq, target=target,
                        checkpoint=checkpoint, duplicate=duplicate,
                        kept=getattr(self.storage.import_context,'duplicate_choice','')=='keep' and not duplicate,
                        reposition_duplicate=reposition_duplicate)
+        self.storage.import_context.registered_id = resource_id
         return saved, duplicate
 
     def file(self, source, target=ImportTarget(), strict=False, *, library_added_seq=None):
@@ -193,27 +236,28 @@ class ResourceImporter:
         raise ImportDeferred()
 
     def _notify(self,saved,duplicate=False,target=ImportTarget(),*,animated=None):
-        # Only this operation's accepted decode result may be persisted here.
-        # Missing attributes are scheduled AFTER the normal GUI commit signal.
-        import sqlite3
-        from services.animation_attributes import store_import_animation
-        missing = saved
-        try:
-            missing = store_import_animation(self.storage, saved, animated)
-        except (OSError, ValueError, sqlite3.Error):
-            pass  # Keep the saved resource; the same backfill can retry it.
-        self.storage.ensure_category_icon(target.parent_node,saved)
-        pending = getattr(self.storage.import_context, 'deferred_duplicates', None)
+        context = self.storage.import_context
+        committed = getattr(context, 'committed', None)
+        accepted = getattr(context, 'accepted', None)
+        if accepted is not None:
+            accepted.append((saved, duplicate))
+        pending = getattr(context, 'deferred_duplicates', None)
         if pending is not None:
-            record = self.storage.index.resource(saved)
-            if record:
-                pending.accept(target.parent_node, ('resource', record['id']))
-        committed=getattr(self.storage.import_context,'committed',None)
-        if committed:committed([saved],{ROOT,target.parent_node})
-        accepted=getattr(self.storage.import_context,'accepted',None)
-        if accepted is not None:accepted.append((saved,duplicate))
-        backfill=getattr(self.storage,'animation_backfill',None)
-        if missing and backfill is not None:backfill.requested.emit(missing)
+            pending.accept(target.parent_node, ('resource', context.registered_id))
+        if committed:
+            committed([saved], {ROOT, target.parent_node})
+        # QQ has committed the root, but must bind its real destination before
+        # any optional metadata I/O. It releases this *item* after that boundary.
+        held = getattr(context, 'held_animations', None)
+        if held is not None:
+            held.append((saved, context.registered_id, animated))
+        else:
+            self._store_animation(saved, context.registered_id, animated)
+        covers = getattr(context, 'category_covers', None)
+        if covers is not None:
+            covers.offer(target.parent_node, context.registered_id, saved)
+        else:
+            self.storage.ensure_category_icon(target.parent_node, saved)
         if getattr(self.storage.import_context,'job_id',None):return
         if not self.storage.import_listeners:return
         record=self.storage.index.resource(saved)
@@ -221,6 +265,35 @@ class ResourceImporter:
             for listener in tuple(self.storage.import_listeners):
                 try:listener(record['id'])
                 except Exception as exc:print('[OCR] Import remains successful:',exc)
+
+    def _store_animation(self, saved, resource_id, animated):
+        import sqlite3
+        from services.animation_attributes import store_import_animation
+        changed = getattr(self.storage.import_context, 'animation_updates', None)
+        try:
+            missing = store_import_animation(self.storage, saved, animated, expected_id=resource_id, changed=changed)
+        except (OSError, ValueError, sqlite3.Error):
+            missing = resource_id
+        backfill = getattr(self.storage, 'animation_backfill', None)
+        if missing and backfill is not None:
+            backfill.requested.emit(missing)
+        if changed is not None and len(changed) >= 32:
+            self.publish_animation_updates()
+
+    def finish_held_animations(self):
+        held = getattr(self.storage.import_context, 'held_animations', None)
+        if held:
+            for args in held:
+                self._store_animation(*args)
+            held.clear()
+
+    def publish_animation_updates(self):
+        changed = getattr(self.storage.import_context, 'animation_updates', None)
+        if changed:
+            backfill = getattr(self.storage, 'animation_backfill', None)
+            if backfill is not None:
+                backfill.changed.emit(changed.copy())
+            changed.clear()
 
     def _validate_target(self, target):
         cancelled=getattr(self.storage.import_context,'cancelled',None)

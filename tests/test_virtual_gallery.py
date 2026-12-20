@@ -96,7 +96,8 @@ def test_real_mutation_paths_preserve_view_and_recycled_identity(tmp_path, monke
         class Editor:
             def __init__(self,*args): pass
             def exec(self):
-                storage.apply_tags([paths[100]],['batch'],'add'); return True
+                self.changed_resource_ids = storage.apply_tags([paths[100]], ['batch'], 'add')
+                return True
         monkeypatch.setattr(dialogs,'TagEditorDialog',Editor)
         g._batch_tags()
         assert not calls and 'batch' in g._entries[100]['tags']

@@ -19,7 +19,8 @@ def busy_reason(window):
     if (QApplication.activeModalWidget() is not None or drag_activity().operation is not None or active_tasks()
         or getattr(getattr(window,'gallery_interface',None),'_delete_worker',None) is not None
         or getattr(getattr(window, 'send_target_service', None), 'busy', False)
-        or (imports and (imports.worker or imports.waiting or imports._decisions))
+        or getattr(getattr(storage, 'interactive_writes', None), 'busy', False)
+        or (imports and (imports.busy))
         or (ocr and (ocr.busy or ocr.installing)) or (backup and backup.pending)
         or getattr(storage,'_sync_index_building',False)):
         return '请等待当前任务完成后再切换表情库。'
@@ -53,11 +54,23 @@ def _cleanup(action):
         logging.getLogger(__name__).exception('Library cleanup failed in %s', action)
 
 
-def _dispose(storage, widgets):
-    for widget in widgets:
-        stop = getattr(widget, 'stop_location_reads', None)
-        if stop is not None:
-            _cleanup(stop)
+def _read_fences(views):
+    # Each view owns its list of serial executors. A FIFO fence also covers
+    # superseded reads whose results are no longer the view's current Future.
+    return [executor.submit(lambda: None)
+            for view in views for executor in view.library_read_executors()]
+
+
+def _dispose(storage, widgets, *, reads_drained=False):
+    readers = [view for view in widgets if hasattr(view, 'library_read_executors')]
+    if not reads_drained:
+        # A rejected candidate may already have submitted reads in its constructor.
+        # Close admission before pumping Qt, just as we do for a committed switch.
+        storage._library_switching = True
+        fences = _read_fences(readers)
+        _nap_until(lambda: all(future.done() for future in fences))
+    for view in readers:
+        _cleanup(getattr(view, 'shutdown', None) or view.stop_location_reads)
     if hasattr(storage, 'availability'):
         _cleanup(storage.availability.stop)
     animation = getattr(storage, 'animation_backfill', None)
@@ -175,10 +188,7 @@ def _admission(window, bundle):
                       getattr(getattr(old,'backup_service',None),'timer',None)):
             _hold_timer(timers,timer)
         for widget in widgets:widget.setEnabled(False)
-        # A fence in each existing serial read executor includes superseded but
-        # already running futures, not just the last projection we still display.
-        executors=(getattr(gallery,'_location_executor',None),getattr(quick,'_search_executor',None))
-        fences=[executor.submit(lambda:None) for executor in executors if executor is not None]
+        fences = _read_fences((gallery, quick))
         _nap_until(lambda:all(future.done() for future in fences)
                    and not old.availability.scan_in_flight
                    and (animation is None or animation.task is None))
@@ -306,9 +316,8 @@ def retire_library(window, old):
     settings = window.settings_window
     was_visible = old[3].isVisible()
     gallery._defer_background = False
-    _cleanup(old[2].shutdown)
     _cleanup(lambda: window.stacked_widget.removeWidget(old[1]))
-    _dispose(old[0], old[1:])
+    _dispose(old[0], old[1:], reads_drained=True)
     window._tray_hidden_windows = []
     for name in ('qq_window', 'tg_window', '_similarity_window'):
         widget = getattr(window, name, None)

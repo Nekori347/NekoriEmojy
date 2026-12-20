@@ -59,7 +59,7 @@ def test_exact_structure_and_single_ownership(settings):
     assert ownership['hide_main_after_paste']=='发送'
     assert ownership['send_sound_path']==ownership['import_sound_enabled']=='音效'
     page(s,2,1)
-    assert set(c._rows)=={'gallery_click_action','convert_static_to_gif','hide_main_after_paste'}
+    assert set(c._rows)=={'gallery_click_action','static_send_format','hide_main_after_paste','nonactivating_browse'}
     assert [x.title_label.text() for x in c._sections]==['发送行为']
     page(s,1,1)
     assert [r.key for r in c._sections[0].body.findChildren(type(c._rows['thumbnail_size'][0]))]==['thumbnail_size','gallery_node_icon_size']
@@ -218,3 +218,75 @@ def test_language_labels_fit_and_no_new_untranslated_copy(settings,lang):
         for w in c.body_widget.findChildren(QLabel)+c.body_widget.findChildren(QAbstractButton):
             assert '[MISSING:' not in w.text(),w.text()
     assert c._rows['tag_panel_placement'][0].value()=='bottom'
+
+def test_static_send_format_three_states_save_and_legacy_import(settings, monkeypatch):
+    s = settings
+    page(s, 2, 1)
+    row = s.center._rows['static_send_format'][0]
+    assert tuple(key for key, _ in row.options) == ('original', 'gif', 'webp')
+    assert row.value() == 'gif'
+    QTest.mouseClick(row.segment.items['webp'], Qt.LeftButton)
+    assert s.center.pending == {'static_send_format': 'webp'}
+    assert s.center.save()
+    assert s.config.get('static_send_format') == 'webp'
+    assert s.config.get('convert_static_to_gif') is False
+    legacy = s.tmp / 'legacy.json'
+    legacy.write_text(json.dumps({'convert_static_to_gif': False}), encoding='utf-8')
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *_args: (str(legacy), 'JSON'))
+    s.center._import_settings()
+    assert row.value() == 'original'
+    assert s.center.save()
+    with open(s.config.config_path, encoding='utf-8') as handle:
+        stored = json.load(handle)
+    assert stored['static_send_format'] == 'original'
+    assert stored['convert_static_to_gif'] is False
+
+@pytest.mark.parametrize('key', [
+    'tray_left_click', 'gallery_click_action', 'animation_badge_position',
+    'preview_position', 'tag_panel_placement', 'sidebar_mode', 'tag_sort',
+    'sidebar_sort', 'resource_sort', 'gallery_search_scope',
+])
+def test_settings_import_rejects_unsupported_choice_without_staging(settings, monkeypatch, key):
+    s = settings
+    payload = s.tmp/'invalid.json'
+    payload.write_text(json.dumps({key: 'obsolete-or-unknown', 'sound_volume': 31}))
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *_: (str(payload), 'JSON'))
+    error = Mock()
+    monkeypatch.setattr(s.center, 'show_error', error)
+    before = s.config.config.copy()
+    disk = (s.tmp/'app'/'config.json').read_bytes()
+
+    s.center.btn_import.click()
+    error.assert_called_once()
+    assert key in str(error.call_args.args[1])
+    assert not s.center.pending and not s.center.btn_save.isEnabled()
+    assert not s.config.preview_values and s.config.config == before
+    assert (s.tmp/'app'/'config.json').read_bytes() == disk
+
+
+def test_settings_import_and_save_normalizes_tray_aliases_and_valid_choices(settings, monkeypatch):
+    s = settings
+    page(s, 0, 1)
+    payload = s.tmp/'aliases.json'
+    payload.write_text(json.dumps({
+        'tray_left_click': 'quick', 'tray_single_click': 'main', 'tray_double_click': 'quick',
+        'tray_middle_click': 'main', 'sidebar_sort': 'name_desc', 'tag_sort': 'z_a',
+        'animation_badge_position': 'top_right', 'preview_position': 'fixed',
+    }))
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *_: (str(payload), 'JSON'))
+    error = Mock()
+    monkeypatch.setattr(s.center, 'show_error', error)
+
+    s.center.btn_import.click()
+    expected = {
+        'tray_left_click': 'toggle_quick', 'tray_left_double_click': 'toggle_quick',
+        'tray_middle_click': 'toggle_main', 'sidebar_sort': 'z_a', 'tag_sort': 'z_a',
+        'animation_badge_position': 'top_right', 'preview_position': 'fixed',
+    }
+    assert s.center.pending == expected and s.center.btn_save.isEnabled()
+    assert s.center._all_rows['tray_left_click'][0].value() == 'toggle_quick'
+    s.center.btn_save.click()
+    error.assert_not_called()
+    assert not s.center.pending
+    saved = json.loads((s.tmp/'app'/'config.json').read_bytes())
+    assert all(saved[key] == value for key, value in expected.items())

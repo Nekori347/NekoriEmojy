@@ -44,32 +44,23 @@ class TagModel:
     def __init__(self, storage):
         self.storage = storage
         self._order = list(storage.tag_order())
+        self._discovered = []
         self._visible = []
 
     # -- the single global order ---------------------------------------
     def order(self):
-        return list(self._order)
+        return [*self._order, *self._discovered]
 
     def visible(self):
         return list(self._visible)
 
     def reload(self):
         self._order = list(self.storage.tag_order())
+        self._discovered = []
 
-    def _register(self, names):
-        """Tags that exist on resources but not in the order join its end.
-
-        This keeps the order a superset of every tag in the library without a
-        migration: a library written before tags had an order simply grows one.
-        """
-        missing = sorted({name for name in names if name and name not in self._order},
-                         key=str.casefold)
-        if missing:
-            self._order.extend(missing)
-            self._persist()
-
-    def _persist(self):
-        self.storage.set_tag_order(self._order)
+    def _set_order(self, order):
+        self._order = order
+        self._discovered = []
 
     @staticmethod
     def validate(name):
@@ -93,23 +84,27 @@ class TagModel:
         instead of vanishing the moment it is created.
         """
         if usage is not None:
-            counts = usage[0]
+            counts, library = usage
         elif tag_texts is not None:
             counts = self.storage.count_tags(tag_texts)
+            library = self.storage.tag_usage()
         else:
             counts = self.storage.tag_usage(node_id=node_id, resource_ids=resource_ids)
-        self._register(counts)
-        idle = {name for name in self._order if name not in counts}
-        if idle:
-            library = usage[1] if usage is not None else self.storage.tag_usage()
-            idle = {name for name in idle if not library.get(name)}
-        items = [TagItem(name, counts.get(name, 0)) for name in self._order
+            library = counts if node_id is None and resource_ids is None else self.storage.tag_usage()
+
+        # Legacy/imported resource tags may not have a manual order. Use the
+        # already-read catalog statistics for a deterministic tail, not a GUI
+        # write. A later user edit can persist the displayed order explicitly.
+        discovered = (set(counts) | set(library)) - set(self._order) - {''}
+        self._discovered = sorted(discovered, key=lambda name: (name.casefold(), name))
+        idle = {name for name in self._order if not library.get(name) and name not in counts}
+        items = [TagItem(name, counts.get(name, 0)) for name in self.order()
                  if name in counts or name in idle]
         self._visible = [item.name for item in items]
         return items
 
     def names(self):
-        return list(self._order)
+        return self.order()
 
     # -- mutations -----------------------------------------------------
     def create(self, name):
@@ -118,36 +113,39 @@ class TagModel:
         if reason:
             return reason
         name = name.strip()
-        if name in self._order:
+        order = self.order()
+        if name in order:
             return EXISTS
-        self._order.append(name)
-        self._persist()
+        order.append(name)
+        self.storage.set_tag_order(order)
+        self._set_order(order)
         return None
 
     def rename(self, old, new):
         reason = self.validate(new)
         if reason:
-            return reason
+            return reason, ()
         new = new.strip()
         if new == old:
-            return None
-        if new in self._order:
-            return EXISTS
-        self.storage.rename_tag(old, new)
-        renamed = [new if name == old else name for name in self._order]
+            return None, ()
+        current = self.order()
+        if new in current:
+            return EXISTS, ()
+        renamed = [new if name == old else name for name in current]
         if new not in renamed:
             renamed.append(new)
-        self._order = list(dict.fromkeys(renamed))
-        self._persist()
-        return None
+        order = list(dict.fromkeys(renamed))
+        changed = self.storage.rename_tag(old, new, order=order)
+        self._set_order(order)
+        return None, changed
 
     def delete(self, names):
         """Remove the tag relation from every resource; files stay untouched."""
-        names = [name for name in names if name]
-        removed = self.storage.delete_tags(names)
-        self._order = [name for name in self._order if name not in set(names)]
-        self._persist()
-        return removed
+        names = {name for name in names if name}
+        order = [name for name in self.order() if name not in names]
+        changed = self.storage.delete_tags(names, order=order)
+        self._set_order(order)
+        return changed
 
     def reorder(self, moving, target=None, placement=INSERT_BEFORE):
         """Move a whole block inside the single global order.
@@ -158,13 +156,17 @@ class TagModel:
         hidden one. The block itself keeps its internal order.
         """
         from services.manual_order import selection_block, insertion_position, insert_block
-        moving = selection_block(self._order, moving)
+        current = self.order()
+        moving = selection_block(current, moving)
         if not moving:
             return False
         if target in moving:
             return False
-        rest = [name for name in self._order if name not in set(moving)]
-        index = insertion_position(self._order, moving, target, placement == INSERT_AFTER, self._visible)
-        self._order = insert_block(rest, moving, index)
-        self._persist()
+        rest = [name for name in current if name not in set(moving)]
+        index = insertion_position(current, moving, target, placement == INSERT_AFTER, self._visible)
+        order = insert_block(rest, moving, index)
+        if order == current:
+            return False
+        self.storage.set_tag_order(order)
+        self._set_order(order)
         return True

@@ -2,6 +2,7 @@
 import json
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from test_phase2_interaction import wait_for_write
 import pytest
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QColor, QDragEnterEvent, QDropEvent
@@ -76,6 +77,7 @@ def test_resource_between_nodes_persists_without_membership_change(gallery):
     target,_,vertical=view._resolve_drop(point,resource_mime(paths[:1]))
     assert target.placement==INSERT_AFTER and target.container_id==parent and not vertical
     view._reorder_by_drop(paths[:1],target)
+    wait_for_write(storage)
     order=storage.entries_of(parent)
     assert [e['id'] for e in order[:3]]==[children[0],storage._resource_id(paths[0]),children[1]]
     assert not storage.entries_of(children[0])

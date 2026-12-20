@@ -62,10 +62,17 @@ def test_cancel_shutdown_and_restart_preserve_last_success(tmp_path):
 def test_auto_backup_off_by_default_and_enable_does_not_start_immediately(tmp_path):
     app,parent,s=service_at(tmp_path)
     assert not s.config.get('backup_enabled') and not s.active and not s.directory.exists()
+    assert not s.timer.isActive()
     s.state['last_attempt_at']='2020-01-01T00:00:00+00:00'
     s.config.config['backup_enabled']=True;s.configure();s._tick()
     assert s.state['enabled_since'] and not s.active
     assert s.state['last_attempt_at']=='2020-01-01T00:00:00+00:00'
+    assert s.timer.isActive()
+    s.config.config['backup_enabled']=False;s.configure()
+    assert not s.timer.isActive()
+    assert s.request_backup() and s.timer.isActive()
+    until(lambda:not s.active)
+    assert s.state['state']=='success' and not s.timer.isActive()
     s.shutdown();parent.deleteLater()
 
 
@@ -181,3 +188,66 @@ def test_changed_attempt_reuses_notice_and_queued_retry_can_be_cancelled(tmp_pat
     s.cancel()
     assert not s.pending and s.host.named_tasks['backup:logical-request']['state']=='cancelled'
     s.shutdown();parent.deleteLater()
+
+
+def test_rejected_manual_backup_retry_is_terminal_even_with_auto_backup_off(tmp_path, monkeypatch):
+    from PySide6.QtCore import QProcess
+    from fluent_ui.components.feedback import FeedbackHost
+    from services.library_backup import BackupError
+    _, parent, service = service_at(tmp_path)
+    service.host = FeedbackHost(parent)
+    service.job = dict(id='attempt', mode='backup')
+    service.notification_id = 'manual-request'
+    success = '2026-12-20T00:00:00+00:00'
+    service.state.update(last_success_at=success, last_valid_location='last-good.zip')
+    service.process = QProcess(service)
+    service.outcome = dict(type='changed', reason='library mutated')
+    service._finished(3, QProcess.NormalExit)
+    assert service.timer.isActive() and service.pending
+    notice = 'backup:manual-request'
+    assert service.host.named_tasks[notice]['state'] == 'waiting'
+    completed = []
+    service.completed.connect(completed.append)
+    monkeypatch.setattr(service, 'request_backup',
+                        lambda **kwargs: (_ for _ in ()).throw(BackupError('test destination unavailable')))
+    service._retry_at = time.monotonic() - 1
+    try:
+        service._tick()
+        assert not service.pending and not service.timer.isActive()
+        assert service.state['state'] == 'failed' and service.state['last_success_at'] == success
+        assert service.state['last_valid_location'] == 'last-good.zip'
+        assert 'active_job' not in service.state
+        assert json.loads(service.state_path.read_text('utf-8'))['state'] == 'failed'
+        assert len(service.host.named_tasks) == 1
+        task = service.host.named_tasks[notice]
+        assert task['state'] == 'error' and task['resume'] is not None
+        assert 'test destination unavailable' in task['details']
+        assert len(completed) == 1 and completed[0]['type'] == 'failed'
+    finally:
+        service.shutdown()
+        parent.deleteLater()
+
+def test_automatic_backup_waits_for_import_admission_without_a_live_worker(surface, monkeypatch):
+    s = BackupService(surface.storage, surface.g)
+    queue = surface.g.imports
+    assert surface.storage.desktop_imports is queue
+    calls = []
+    monkeypatch.setattr(s, "request_backup", lambda **kw: calls.append(kw))
+    s.config.config["backup_enabled"] = True
+    s.configure()
+    s.state.update(enabled_since="2020-01-01T00:00:00+00:00", last_attempt_at="")
+    s.activity.last_activity = 0
+    assert not queue.waiting and queue.worker is None and not queue.busy
+    try:
+        # Model the exact interval after the dequeued request was handed to
+        # the existing ImportQueue preflight worker, before starting import.
+        queue._pending_io["held-admission"] = "preflight"
+        assert queue.busy
+        s._tick()
+        assert s.state["state"] == "waiting" and calls == []
+        queue._pending_io.clear()
+        s._tick()
+        assert not queue.busy and calls == [{}]
+    finally:
+        queue._pending_io.pop("held-admission", None)
+        s.shutdown()

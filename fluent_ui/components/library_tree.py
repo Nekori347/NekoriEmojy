@@ -31,17 +31,18 @@ HOVER_EXPAND_MS = 700
 class LibraryTree(QTreeWidget):
     node_selected = Signal(str)
     node_reparented = Signal(str, str, object)     # node_id, parent_id, position
-    resources_dropped = Signal(str, list, QPoint, object)  # plus original membership parents
     files_dropped = Signal(str, list)              # node_id, local paths
     node_menu_requested = Signal(str, QPoint, str)   # node_id, global pos, 'into' / 'before' / 'after'
     blank_menu_requested = Signal(QPoint)
-    tags_dropped = Signal(str, list)
-    nodes_dropped = Signal(list, str, object)
+
 
     def __init__(self, storage, parent=None):
         super().__init__(parent)
         self.storage = storage
         self.sidebar = parent
+        self.commit_node_drop = None
+        self.commit_tag_drop = None
+        self.request_resource_drop = None
         self.setColumnCount(3)
         from fluent_ui.components.navigation import NavigationItem
         self.setItemDelegate(NavigationItem(self))
@@ -326,6 +327,21 @@ class LibraryTree(QTreeWidget):
             item.setFlags(flags)
         return item
 
+    def patch_direct_counts(self, counts):
+        """Refresh touched rows only; these are direct rather than subtree totals."""
+        for node_id in counts:
+            if node_id == ROOT:
+                self.sidebar.sync_root(counts[ROOT]['resources'])
+                continue
+            record = self._node_records.get(node_id)
+            item = self._find_item(node_id)
+            if record is not None and item is not None:
+                self._set_item_counts(item, record, counts)
+        width = max((self.fontMetrics().horizontalAdvance(str(c['resources']))
+                     for c in counts.values()), default=0) + 14
+        if width > self.header().sectionSize(1):
+            self.header().resizeSection(1, width)
+
     def _set_item_counts(self, item, node, counts):
         stats = counts.get(node['id'], {'resources': 0, 'children': 0})
         item.setText(1, str(stats['resources']))
@@ -374,7 +390,11 @@ class LibraryTree(QTreeWidget):
             self.setCurrentItem(None)
             self.blockSignals(False)
         self.sidebar.sync_root()
-        if item is not None:
+        # A real tree click has already selected the row. The gallery also
+        # reasserts it after applying its cached projection. Neither call
+        # should force a tree layout or reset its scrollbar unless Qt changed
+        # the selection or an explicit reveal was requested.
+        if item is not None and (reveal or self.currentItem() is not item):
             self.blockSignals(True)
             ancestors = []
             ancestor = item.parent()
@@ -415,9 +435,22 @@ class LibraryTree(QTreeWidget):
                 return found
         return None
 
-    def patch_nodes(self, node_ids, parent_id):
+    def sync_arranged_children(self, parent_id, moved_ids):
+        """Project one committed sibling-order change without rebuilding the tree."""
+        previous = [node['id'] for node in sorted(self._node_records.values(), key=lambda row: row['position'])
+                    if node['parent_id'] == parent_id]
+        siblings = self.storage.child_nodes(parent_id)
+        changed = self.display_sort == 'manual' and previous != [node['id'] for node in siblings]
+        if changed:
+            self.patch_nodes(moved_ids, parent_id, siblings=siblings, expand_parent=False)
+        self._node_records.update((row['id'], row) for row in siblings if row['id'] in self._node_records)
+        return changed
+
+    def patch_nodes(self, node_ids, parent_id, *, siblings=None, expand_parent=True):
         """Move existing tree items after the database commit; keep their renderers."""
         current = self.current_node_id
+        parent_item = None if parent_id == ROOT else self._find_item(parent_id)
+        parent_was_expanded = parent_item is not None and parent_item.isExpanded()
         selected = [item.data(0, Qt.UserRole) for item in self.selectedItems()]
         expanded = self._expanded_ids()
         moved = {}
@@ -434,19 +467,18 @@ class LibraryTree(QTreeWidget):
             moved[node_id] = item
             if node_id in self._node_records:
                 self._node_records[node_id]['parent_id'] = parent_id
-        parent_item = None if parent_id == ROOT else self._find_item(parent_id)
-        siblings = [node['id'] for node in self.storage.child_nodes(parent_id)]
-        for node_id in siblings:
-            item = moved.get(node_id)
+        rows = self.storage.child_nodes(parent_id) if siblings is None else siblings
+        for slot, node in enumerate(rows):
+            item = moved.get(node['id'])
             if item is None:
                 continue
-            slot = siblings.index(node_id)
             if parent_item is None:
                 self.insertTopLevelItem(slot, item)
             else:
                 parent_item.insertChild(slot, item)
-                parent_item.setExpanded(True)
             self._restore_expanded(item, expanded)
+        if parent_item is not None:
+            parent_item.setExpanded(expand_parent or parent_was_expanded)
         self._span_rows()
         self.blockSignals(False)
         self.select_node(current)
@@ -695,17 +727,19 @@ class LibraryTree(QTreeWidget):
 
     def _commit_target(self, target, mime, global_pos, block):
         if mime.hasFormat(TAG_MIME):
-            self.tags_dropped.emit(target.container_id, parse_list_payload(mime.data(TAG_MIME)))
-            return
+            if self.commit_tag_drop is None:
+                return False
+            return self.commit_tag_drop(target.container_id, block)
         if mime.hasFormat(NODE_MIME):
-            self.nodes_dropped.emit(block, target.container_id, target.index)
-            return
+            if self.commit_node_drop is None:
+                return False
+            return self.commit_node_drop(block, target.container_id, target.index, target=target)
         if mime.hasFormat(RESOURCE_MIME):
             paths = parse_list_payload(mime.data(RESOURCE_MIME))
-            if paths:
-                self.resources_dropped.emit(target.container_id or ALL_RESOURCES, paths,
-                                            global_pos, self._drag_session.sources)
-            return
+            if not paths or self.request_resource_drop is None:
+                return False
+            return self.request_resource_drop(target.container_id or ALL_RESOURCES, paths,
+                                              global_pos, self._drag_session.sources)
         if mime.hasUrls():
             local = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
             if local:

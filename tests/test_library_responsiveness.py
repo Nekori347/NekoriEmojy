@@ -188,3 +188,32 @@ def test_experimental_quick_panel_stays_open_after_send_or_focus_loss(surface, m
     finally:
         panel.shutdown()
         panel.deleteLater()
+
+
+def test_availability_scan_delivers_one_committed_delta_to_gallery(surface, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+    storage = surface.storage
+    gallery = surface.g
+    service = storage.availability
+    assert wait_until(lambda: not service.scan_in_flight)
+    paths = surface.paths[:2]
+    ids = {storage.index.resource(path)['id'] for path in paths}
+    seen = []
+    service.changed.connect(seen.append)
+    refresh = Mock(wraps=gallery.refresh_content_incremental)
+    monkeypatch.setattr(gallery, 'refresh_content_incremental', refresh)
+    for path in paths:
+        Path(path).unlink()
+    service.start_scan()
+    assert wait_until(lambda: not service.scan_in_flight and bool(seen))
+    assert wait_until(lambda: refresh.call_count > 0)
+    assert len(seen) == 1
+    assert {identity for identity, _, _ in seen[0]} == ids
+    assert {path for _, path, _ in seen[0]} == set(paths)
+    assert all(storage.index.resource_by_id(identity)['status'] == 'missing' for identity in ids)
+    assert [call.kwargs['reason'] for call in refresh.call_args_list].count('availability') == 1
+    assert {entry['id'] for entry in gallery._entries if entry.get('status') == 'missing'} >= ids
+    assert isinstance(seen[0], tuple)
+    service.refresh()
+    assert len(seen) == 1

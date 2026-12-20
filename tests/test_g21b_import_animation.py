@@ -78,6 +78,7 @@ def test_queue_commits_and_finishes_before_extra_probe_and_updates_both_views(su
         assert any(e['kind']=='resource' and e['id']==rid for e in s.g._entries)
         assert probe_threads[0]!=threading.get_ident()
         s.storage.add_recent_image(accepted);panel._perform_search(force=True)
+        wait_until(lambda:any(c.entry_id==rid and c.isVisibleTo(panel) for c in panel._all_card_widgets))
         card=next(c for c in panel._all_card_widgets if c.entry_id==rid)
         assert not card._animated
         release.set()
@@ -102,9 +103,15 @@ def test_mixed_keep_replace_reuse_keeps_each_resources_animation_and_ocr_order(s
     monkeypatch.setattr(q,'_ask_batch',choose)
     monkeypatch.setattr(type(q.ocr),'available',property(lambda self:True))
     s.config.config['ocr_auto']=True
+    real_enqueue=q.ocr.enqueue
+    # Keep the durable handoff real without starting the recognizer. A stub
+    # that returns without committing OCR ownership may not retire the import.
+    monkeypatch.setattr(q.ocr,'_ensure_thread',lambda:None)
     def enqueue(ids,**kwargs):
         assert all(s.storage.index.resource(rid) for rid in ids)
+        receipt=real_enqueue(ids,**kwargs)
         ocr.append((ids,kwargs))
+        return receipt
     monkeypatch.setattr(q.ocr,'enqueue',enqueue)
     before=len(s.storage.index.resources())
     job=q.submit([s.paths[0],s.paths[1],s.paths[4]],ImportTarget(s.other),s.g)

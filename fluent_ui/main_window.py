@@ -14,7 +14,6 @@ from fluent_ui.window_shell import NekoriWindow
 from ctypes import wintypes
 
 from fluent_ui.views.gallery_view import GalleryInterface
-from fluent_ui.views.exchange_view import ExchangeInterface
 from fluent_ui.views.qq_scan_view import QQScanInterface
 from fluent_ui.views.tg_sticker_view import TGStickerInterface
 
@@ -63,13 +62,14 @@ class MainWindow(NekoriWindow):
     无侧边栏的极简主窗口架构。
     使用 qframelesswindow 提供云母特效和自定义标题栏。
     """
-    def __init__(self, storage_service, clipboard_service, config_service):
+    def __init__(self, storage_service, clipboard_service, config_service, *, paste_publish_hold_ms=400):
         super().__init__()
         self.storage = storage_service
         self.clipboard = clipboard_service
         self.config = config_service
         from services.send_target import SendTargetService
-        self.send_target_service = SendTargetService(self)
+        self.send_target_service = SendTargetService(
+            self, experimental_publish_hold_ms=paste_publish_hold_ms)
         QApplication.instance().send_target_service = self.send_target_service
         from fluent_ui import visual
         visual.theme.configure(self.config)
@@ -302,21 +302,6 @@ class MainWindow(NekoriWindow):
         self.setting_interface = self.settings_window.center
         self.setting_interface.settings_changed.connect(self.on_settings_changed)
         self.destroyed.connect(self.settings_window.deleteLater)
-
-        # 导出导入页面
-        self.exchange_interface = ExchangeInterface(self)
-        self.exchange_interface.hide()
-        self.exchange_interface.back_requested.connect(self.show_gallery)
-        self.exchange_interface.import_requested.connect(lambda *args: self.gallery_interface._import_exchange_package(*args))
-        self.exchange_interface.export_all_requested.connect(lambda *args: self.gallery_interface._export_all_exchange_package(*args))
-        self.exchange_interface.export_selected_requested.connect(lambda *args: self.gallery_interface._export_selected_categories_exchange_package(*args))
-        self.exchange_interface.qq_scan_requested.connect(self.show_qq_scan)
-        self.exchange_interface.tg_sticker_requested.connect(self.show_tg_sticker)
-        self.exchange_interface.nekori_export_requested.connect(lambda *args: self.setting_interface.export_nekori_package(*args))
-        self.exchange_interface.nekori_import_requested.connect(lambda *args: self.setting_interface.import_nekori_package(*args))
-        self.exchange_interface.suzu_data_migration_requested.connect(lambda *args: self.setting_interface.migrate_from_suzu_data(*args))
-        self.exchange_interface.suzu_package_migration_requested.connect(lambda *args: self.setting_interface.migrate_from_suzu_package(*args))
-
 
         # QQ / TG 是低频工具窗，按需创建：它们的界面构造在冷启动路径上要花
         # 数秒，而多数会话根本不会打开。相似图片窗口一直是这样做的。
@@ -846,6 +831,13 @@ class MainWindow(NekoriWindow):
         if changed_key in ('sidebar_mode', 'sidebar_icon_size', 'sidebar_show_labels'):
             self.gallery_interface.sidebar.apply_presentation()
             return
+        if changed_key == 'preview_delay':
+            self.gallery_interface.on_settings_changed(changed_key)
+            self.quick_panel.preview_controller.set_delay(self.config.get(changed_key, 500))
+            return
+        if changed_key == 'sound_volume' or changed_key.endswith(('_sound_enabled', '_sound_path')):
+            # Sound reads these preferences on playback, not via Qt styling.
+            return
         if changed_key == "always_on_top":
             self._sync_main_topmost()
 
@@ -902,8 +894,6 @@ class MainWindow(NekoriWindow):
 
         else:
             self.gallery_interface.on_settings_changed(changed_key)
-            if changed_key == "preview_delay":
-                self.quick_panel.preview_controller.set_delay(self.config.get(changed_key, 500))
             self.quick_panel.update_theme()
             if changed_key == "":
                 self._sync_main_topmost()
@@ -926,6 +916,33 @@ class MainWindow(NekoriWindow):
         super().moveEvent(event)
         self._remember_normal_geometry()
 
+    def _handle_power_message(self, event):
+        cycle = getattr(self, '_power_cycle', 0)
+        if event == 0x0004:  # PBT_APMSUSPEND
+            self._power_cycle = cycle + 1
+            self._power_ui_scheduled = False
+            self._power_update_woken = False
+            return
+        if event not in (0x0012, 0x0007):  # Automatic, then optional interactive resume
+            return
+        if event == 0x0012 and not getattr(self, '_power_update_woken', False):
+            self._power_update_woken = True
+            center = getattr(QApplication.instance(), '_nekori_update_center', None)
+            if center is not None:
+                center.wake()
+        if getattr(self, '_power_ui_scheduled', False):
+            return
+        self._power_ui_scheduled = True
+
+        def if_current(callback):
+            def run():
+                if getattr(self, '_power_cycle', 0) == cycle:
+                    callback()
+            return run
+
+        QTimer.singleShot(500, self, if_current(self._reapply_window_flags_after_show))
+        QTimer.singleShot(2000, self, if_current(self.bind_global_hotkey))
+
     def nativeEvent(self, eventType, message):
         """监听 Windows 底层消息，处理睡眠唤醒后快捷键失效的问题，以及系统主题切换"""
         activation = browse_focus.native_input(self, message)
@@ -946,18 +963,8 @@ class MainWindow(NekoriWindow):
                     # WindowState. Never mistake those rectangles for a user
                     # resize. Restore completes through changeEvent below.
                     self._geometry_transition=True
-            # WM_POWERBROADCAST = 0x0218
-            if msg.message == 0x0218:
-                # PBT_APMRESUMEAUTOMATIC = 0x0012 (系统自动唤醒)
-                # PBT_APMRESUMESUSPEND = 0x0007 (系统唤醒并恢复交互)
-                if msg.wParam == 0x0012:
-                    center = getattr(QApplication.instance(), '_nekori_update_center', None)
-                    if center is not None:
-                        center.wake()
-                if msg.wParam == 0x0012 or msg.wParam == 0x0007:
-                    # 延迟重新绑定快捷键，确保系统钩子机制已完全恢复
-                    QTimer.singleShot(2000, self.bind_global_hotkey)
-                    QTimer.singleShot(500, self._reapply_window_flags_after_show)
+            if msg.message == 0x0218:  # WM_POWERBROADCAST
+                self._handle_power_message(int(msg.wParam))
             # WM_DWMCOMPOSITIONCHANGED = 0x031E
             elif msg.message == 0x031E:
                 QTimer.singleShot(50, self.apply_rounded_corners)

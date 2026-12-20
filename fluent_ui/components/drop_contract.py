@@ -29,6 +29,7 @@ import logging
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, QEvent, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -123,11 +124,22 @@ class FrozenDropTarget:
     def freeze(self):return self
 
 
+class DropReceipt(Enum):
+    """Synchronous terminal outcome from a producer that owns a domain write."""
+
+    COMMITTED = 'committed'
+    UNCHANGED = 'unchanged'
+    CANCELLED = 'cancelled'
+    REJECTED = 'rejected'
+    FAILED = 'failed'
+
+
 class DragOperation:
     """Identity/claim shared by receiver entries; source lifetime is separate."""
     def __init__(self, identity):
         self.id=identity;self.state='dragging';self.target=None;self.error=''
         self.deferred=False;self.source=None;self.destroyed_slot=None
+        self._write_cancel=None
         self.cleanup=None
         self.result_sound=None
         self.kind=None
@@ -143,6 +155,12 @@ class DragOperation:
         logging.getLogger('nekori.crash_evidence').info('%s %s',event,fields)
 
     def cancel(self, reason='cancelled'):
+        if self.state == 'awaiting_write':
+            # Do not claim cancellation after a durable commit. The worker
+            # will report whether the request reached the transaction boundary.
+            self._write_cancel.set()
+            self.record('drop_cancel_requested', reason=reason)
+            return
         if self.state in ('dragging','committing','awaiting_choice'):
             self.state='cancelled'
             self.result_sound=None
@@ -166,20 +184,38 @@ class DragOperation:
     def defer(self):
         if self.state=='committing':self.deferred=True
 
+    def defer_write(self, cancel_event):
+        if self.state == 'committing':
+            self._write_cancel = cancel_event
+            self.deferred = True
+
     def complete(self, callback):
-        if self.state not in ('dragging','awaiting_choice'):return False
+        if self.state not in ('dragging','awaiting_choice','awaiting_write'):return False
         self.state='committing'
         self.deferred=False
+        self._write_cancel=None
         token=_committing.set(self)
         try:
             result=callback()
             if self.state!='committing':return False
-            self.state='rejected' if result is False else ('awaiting_choice' if self.deferred else 'committed')
+            if isinstance(result, DropReceipt):
+                self.state = result.value
+                accepted = result in (DropReceipt.COMMITTED, DropReceipt.UNCHANGED)
+            else:
+                # Existing notification-only routes (such as external files
+                # dispatched to import) do not provide a synchronous receipt.
+                accepted = result is not False
+                if not accepted:
+                    self.state = 'rejected'
+                elif self.deferred:
+                    self.state = 'awaiting_write' if self._write_cancel is not None else 'awaiting_choice'
+                else:
+                    self.state = 'committed'
             self.record('drop_'+self.state)
             if self.state=='committed':
                 from services.send_sound import flush_operation_sound
                 flush_operation_sound(self)
-            return result is not False
+            return accepted
         except Exception as error:
             self.state='failed';self.error=str(error)
             self.record('drop_failed')
@@ -187,7 +223,7 @@ class DragOperation:
             return False
         finally:
             _committing.reset(token)
-            if self.state not in ('dragging','committing','awaiting_choice'):
+            if self.state not in ('dragging','committing','awaiting_choice','awaiting_write'):
                 self.result_sound=None
                 self._release_receivers()
 

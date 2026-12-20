@@ -1,11 +1,99 @@
 from PySide6.QtGui import QGuiApplication, QImage, QClipboard
-from PySide6.QtCore import QObject, QMimeData, QUrl, Signal, Slot, QRunnable, QThreadPool, Qt
+from PySide6.QtCore import QObject, QMimeData, QUrl, Signal, Slot, QRunnable, QThreadPool, QTimer, Qt
 import os
 import re
+from collections import OrderedDict
+from threading import Lock
+from contextlib import nullcontext
+from pathlib import Path
 import html
 import hashlib
 import uuid
+from dataclasses import dataclass
+from math import ceil
+from time import monotonic
 from PIL import Image
+from services.send_format import configured_send_format, send_format
+from services.send_payload_cache import (
+    EXPORT_GRACE_SECONDS, PayloadCache, commit_snapshot as _commit_snapshot, file_stamp as _file_stamp,
+)
+
+
+_SEND_MARKER = 'application/x-nekori-send-request'
+
+
+@dataclass(frozen=True)
+class ClipboardHandoffPolicy:
+    # Only overlapping new payloads wait. Fast incidental format requests
+    # are not handoff evidence; a later data request is only a hint, not an
+    # acknowledgement from the focused process.
+    ignore_reads_before: float = .060
+    minimum_hold: float = .140
+    maximum_hold: float = .250
+
+
+class _PreparedImage(tuple):
+    def __new__(cls, path, image, stamp, source_stamp=None, *, requested_format='original',
+                effective_format='original', fallback_reason=None, export_pin=None):
+        value = super().__new__(cls, (path, image))
+        value.stamp = stamp
+        value.resource_binding = None
+        value.source_stamp = source_stamp
+        value.requested_format = requested_format
+        value.effective_format = effective_format
+        value.fallback_reason = fallback_reason
+        value.export_pin = export_pin
+        value.expected_clipboard_ticket = None
+        value.prepublication_target_change = None
+        value.publication_refusal = None
+        return value
+
+    @property
+    def publication_identity(self):
+        if self.source_stamp is None or self.stamp is None:
+            return None
+        path, image = self
+        return (self.source_stamp, self.stamp, os.path.splitext(path)[1].lower(),
+                image.format(), image.width(), image.height())
+
+    def still_current(self, source):
+        return (self.publication_identity is not None
+                and _file_stamp(source) == self.source_stamp
+                and _file_stamp(self[0]) == self.stamp)
+
+
+@dataclass
+class _Publication:
+    token: str
+    stamp: tuple | None = None
+    ticket: tuple | None = None
+    started: float | None = None
+    payload_requested: bool = False
+    requested_format: str = 'original'
+    effective_format: str = 'original'
+    fallback_reason: str | None = None
+    export_pin: object = None
+
+
+class _DeliveryMimeData(QMimeData):
+    def __init__(self, on_read):
+        super().__init__()
+        self._on_read = on_read
+        self._local_reads = 0
+
+    def inspect_locally(self, reader, *args, **kwargs):
+        self._local_reads += 1
+        try:
+            return reader(*args, **kwargs)
+        finally:
+            self._local_reads -= 1
+
+    def retrieveData(self, mime_type, preferred_type):
+        value = super().retrieveData(mime_type, preferred_type)
+        if (not self._local_reads and
+                (mime_type in ('text/uri-list', 'application/x-qt-image') or mime_type.startswith('image/'))):
+            self._on_read()
+        return value
 
 
 class _PreparedSignals(QObject):
@@ -22,16 +110,34 @@ class _PrepareImage(QRunnable):
         self.signals.finished.emit(self.identity,result,error)
 
 class ClipboardService(QObject):
-    def __init__(self, config_service=None):
+    def __init__(self, config_service=None, *, handoff_policy=None, clipboard_port=None):
         super().__init__()
+        # Explicitly experimental: generic Qt/Win32 does not identify
+        # which receiver requested MIME data. Safe publication/ownership
+        # checks are independent and remain active in the default path.
+        self.handoff_policy = handoff_policy
         # 获取系统的剪切板
-        self.clipboard = QGuiApplication.clipboard()
+        self.clipboard = QGuiApplication.clipboard() if clipboard_port is None else clipboard_port
+        self._native_clipboard = clipboard_port is None
+        self._retired_pins = OrderedDict()
+        self._export_cleanup_after = None
         self.config_service = config_service
-        self._revision=0
-        self._delivery_token=''
+        self._revision = 0
+        self._publication = None
+        self._publishing = None
+        self._payload_cache = None
+        self._payload_cache_lock = Lock()
+        self._handoff_waiter = None
+        self._handoff_timer = QTimer(self)
+        self._handoff_timer.setSingleShot(True)
+        self._handoff_timer.timeout.connect(self._wake_handoff)
         self.clipboard.dataChanged.connect(self._clipboard_changed)
         self._preparations={}
         self._prepare_pool=QThreadPool(self);self._prepare_pool.setMaxThreadCount(1)
+        self._payload_maintenance = QTimer(self)
+        self._payload_maintenance.setInterval(60_000)
+        self._payload_maintenance.timeout.connect(self._maintain_payload_cache)
+        self._payload_maintenance.start()
         
         # 确定缓存目录
         from services.app_paths import app_data_dir
@@ -51,40 +157,200 @@ class ClipboardService(QObject):
         except Exception:
             return None
 
-    def _clipboard_changed(self):self._revision+=1
+    def _clipboard_changed(self):
+        self._revision += 1
+        if (self._publishing is None and self._publication is not None
+                and self._publication.export_pin is not None
+                and self._owned_marker() != self._publication.token):
+            self._retire_publication(self._publication)
+        if self._handoff_waiter is not None:
+            self._handoff_timer.start(0)
+
+    def _retire_publication(self, publication):
+        pin = publication.export_pin if publication is not None else None
+        if pin is not None:
+            self._retired_pins[pin.folder] = (pin, monotonic() + EXPORT_GRACE_SECONDS)
+            self._retired_pins.move_to_end(pin.folder)
+            publication.export_pin = None
+        self._expire_retired_pins()
+
+    def _expire_retired_pins(self):
+        now = monotonic()
+        while self._retired_pins and next(iter(self._retired_pins.values()))[1] <= now:
+            self._retired_pins.popitem(last=False)
+
+    def _sequence(self):
+        if self._native_clipboard and os.name == 'nt' and QGuiApplication.platformName() == 'windows':
+            import ctypes
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        return self._revision
+
+    def _owned_marker(self):
+        # Never read a foreign native IDataObject to verify ownership: its
+        # provider may be blocked or render on demand. Offscreen Qt has no
+        # ownership API; the in-process MIME marker is its clipboard evidence.
+        if QGuiApplication.platformName() != 'offscreen' and not self.clipboard.ownsClipboard():
+            return ''
+        mime = self.clipboard.mimeData()
+        if not isinstance(mime, _DeliveryMimeData):
+            return ''
+        marker = bytes(mime.data(_SEND_MARKER))
+        for publication in (self._publishing, self._publication):
+            if publication is not None and marker == publication.token.encode():
+                return publication.token
+        return ''
 
     def delivery_revision(self):
-        if os.name=='nt' and QGuiApplication.platformName()=='windows':
-            import ctypes
-            return int(ctypes.windll.user32.GetClipboardSequenceNumber()),self._delivery_token
-        return self._revision,self._delivery_token
+        owner = self._owned_marker() if self._publication or self._publishing else ''
+        return self._sequence(), owner
 
-    def delivery_matches(self,ticket):
-        if self.delivery_revision()==ticket:return True
-        # Delayed OLE rendering may advance the Windows sequence without a
-        # new owner. The immutable per-publication token distinguishes it.
-        return bool(ticket[1] and self.clipboard.ownsClipboard() and
-            bytes(self.clipboard.mimeData().data('application/x-nekori-send-request'))==ticket[1].encode())
+    @staticmethod
+    def same_delivery_generation(first, second):
+        if first == second:
+            return True
+        # Windows delayed rendering advances the sequence but not the
+        # verified publication. External snapshots have no local token.
+        return (isinstance(first, tuple) and isinstance(second, tuple)
+                and len(first) == len(second) == 2
+                and bool(first[1]) and first[1] == second[1])
 
-    def prepare_image(self,image_path,convert_enabled):
-        """Only file IO, Pillow and reentrant QImage; safe on the worker."""
-        final_path=image_path
-        if convert_enabled and os.path.splitext(image_path)[1].lower()!='.gif':
-            converted=self._convert_static_to_1frame_gif(image_path)
-            if converted and os.path.isfile(converted):final_path=converted
-        return final_path,QImage(final_path)
+    def delivery_matches(self, ticket):
+        return self.same_delivery_generation(ticket, self.delivery_revision())
+
+    def publication_ticket(self):
+        return self._publication.ticket if self._publication is not None else None
+
+    def begin_delivery_handoff(self, ticket):
+        if self.handoff_policy is None:
+            return None
+        publication = self._publication
+        if publication is not None and ticket == publication.ticket:
+            prior = publication.started, publication.payload_requested
+            publication.payload_requested = False
+            publication.started = monotonic()
+            return prior
+        return None
+
+    def cancel_delivery_handoff(self, ticket, prior):
+        publication = self._publication
+        if prior is not None and publication is not None and ticket == publication.ticket:
+            # A failed re-paste of the same publication must not remove an
+            # earlier successful submission's pending handoff.
+            publication.started, publication.payload_requested = prior
+            self._wake_handoff()
+
+    def _note_payload_read(self, publication):
+        # Ignore reads before input, including our own publication/marker
+        # checks. This is a rendering observation, never a client ACK.
+        if (publication is self._publication and publication.started is not None
+                and monotonic() - publication.started >= self.handoff_policy.ignore_reads_before):
+            publication.payload_requested = True
+            if self._handoff_waiter is not None:
+                self._handoff_timer.start(0)
+
+    def _handoff_delay_ms(self, publication):
+        if (self.handoff_policy is None or publication is None or publication.started is None
+                or publication is not self._publication
+                or not self.delivery_matches(publication.ticket)):
+            return 0
+        policy = self.handoff_policy
+        limit = policy.minimum_hold if publication.payload_requested else policy.maximum_hold
+        return max(0, ceil((publication.started + limit - monotonic()) * 1000))
+
+    def handoff_successor(self, data, enqueued_at, resume):
+        # Classify a queued successor; never imply client acknowledgement.
+        if self.handoff_policy is None:
+            return 'ready', None
+        publication = self._publication
+        if (publication is None or publication.started is None
+                or not self.delivery_matches(publication.ticket)):
+            return 'ready', None
+        stamp = getattr(data, 'stamp', None)
+        if stamp is not None and stamp == publication.stamp:
+            # Each click is still injected, but rereading the clipboard in
+            # either order can only obtain the same verified file version.
+            return 'reuse', publication.ticket
+        if enqueued_at >= publication.started + self.handoff_policy.maximum_hold:
+            # A new action outside the overlap window is an explicit request
+            # to publish a different payload, not an automatic replay.
+            return 'ready', None
+        remaining = self._handoff_delay_ms(publication)
+        if remaining:
+            self._handoff_waiter = publication, resume
+            self._handoff_timer.start(remaining)
+            return 'waiting', None
+        return ('ready', None) if publication.payload_requested else ('unconfirmed', None)
+
+    def _wake_handoff(self):
+        if self._handoff_waiter is None:
+            return
+        publication, resume = self._handoff_waiter
+        remaining = self._handoff_delay_ms(publication)
+        if remaining:
+            self._handoff_timer.start(remaining)
+            return
+        self._handoff_waiter = None
+        QTimer.singleShot(0, self, resume)
+
+    def prepare_image(self, image_path, convert_enabled):
+        """File IO/Pillow/QImage only; bool callers retain their old semantics."""
+        mode = send_format(convert_enabled, convert_enabled)
+        root = Path(self.cache_dir).parent / 'send_payloads_v2'
+        with self._payload_cache_lock:
+            if self._payload_cache is None or self._payload_cache.exports.parent != root:
+                self._payload_cache = PayloadCache(root)
+            cache = self._payload_cache
+        payload = cache.prepare(
+            image_path, mode, self._convert_static_to_1frame_gif,
+            allow_export_sweep=self._exports_may_be_cleaned())
+        if payload is None:
+            return _PreparedImage(str(image_path), QImage(), None, None, requested_format=mode)
+        offer, pin, image, source_stamp, effective, fallback = payload
+        return _PreparedImage(str(offer.path), image, offer.stamp, source_stamp,
+                              requested_format=mode, effective_format=effective,
+                              fallback_reason=fallback, export_pin=pin)
+
+    def _exports_may_be_cleaned(self):
+        # A new process cannot know which old export Windows still offers
+        # without reading somebody else's clipboard. Once we have verified
+        # our first replacement, grant inherited exports the normal grace.
+        # Short sessions can defer this cleanup; subsequent writes within
+        # one session never renew the startup deadline. Derivatives are
+        # still swept independently, and no path is inspected on the GUI.
+        deadline = self._export_cleanup_after
+        return deadline is not None and monotonic() >= deadline
+
+    def _maintain_payload_cache(self):
+        self._expire_retired_pins()
+        cache = self._payload_cache
+        if cache is None or self._preparations:
+            return
+        allow_exports = self._exports_may_be_cleaned()
+        self._queue_preparation(lambda: cache.sweep(allow_exports=allow_exports),
+                                lambda _data, _error: None)
 
     def prepare_image_async(self,path,completed, *, availability=None):
         config=self._get_config_service()
-        convert=config.get('convert_static_to_gif',True) if config else True
-        identity=uuid.uuid4().hex
+        mode = configured_send_format(config)
         def prepare():
             if availability is not None and not availability.exists(path, revalidate=True):
                 return None
-            return self.prepare_image(path, convert)
+            data = self.prepare_image(path, mode)
+            verify = getattr(type(availability), 'verify_prepared', None)
+            return data if not verify or verify(availability, path, data) else None
+        self._queue_preparation(prepare, completed)
+
+    def revalidate_prepared_async(self, path, data, completed, *, availability):
+        # The clipboard handoff may have waited; verify this resource and its
+        # source/output versions off-GUI without re-encoding an existing GIF.
+        self._queue_preparation(
+            lambda: data if availability.verify_prepared(path, data) else None, completed)
+
+    def _queue_preparation(self, prepare, completed):
+        identity = uuid.uuid4().hex
         task = _PrepareImage(identity, prepare)
-        task.signals.finished.connect(self._prepared,Qt.QueuedConnection)
-        self._preparations[identity]=(task,completed)
+        task.signals.finished.connect(self._prepared, Qt.QueuedConnection)
+        self._preparations[identity] = task, completed
         self._prepare_pool.start(task)
 
     @Slot(str,object,str)
@@ -94,16 +360,58 @@ class ClipboardService(QObject):
 
     def publish_prepared(self,data):
         """Clipboard ownership always changes on the GUI thread."""
-        if data is None:return False
-        path,image=data
-        mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(path)])
-        self._delivery_token=uuid.uuid4().hex
-        mime.setData('application/x-nekori-send-request',self._delivery_token.encode())
-        if not image.isNull():mime.setImageData(image)
-        self.clipboard.setMimeData(mime)
-        return True
+        if data is None or self._publishing is not None:
+            return False
+        path, image = data
+        if isinstance(data, _PreparedImage):
+            data.publication_refusal = None
+            if data.source_stamp is None or data.stamp is None:
+                return False
+        publication = _Publication(
+            uuid.uuid4().hex, getattr(data, 'stamp', None),
+            requested_format=getattr(data, 'requested_format', 'original'),
+            effective_format=getattr(data, 'effective_format', 'original'),
+            fallback_reason=getattr(data, 'fallback_reason', None),
+            export_pin=getattr(data, 'export_pin', None))
+        mime = _DeliveryMimeData(lambda: self._note_payload_read(publication))
+        mime.setUrls([QUrl.fromLocalFile(path)])
+        mime.setData(_SEND_MARKER, publication.token.encode())
+        if not image.isNull():
+            mime.setImageData(image)
+        self._publishing = publication
+        try:
+            # QClipboard.setMimeData returns void even when Windows rejects
+            # the write. Only the actual owned MIME token counts as copied.
+            watch = getattr(data, 'resource_binding', None)
+            with (watch[0].publication(watch[1]) if watch else nullcontext(True)) as current:
+                if not current:
+                    return False
+                if isinstance(data, _PreparedImage):
+                    # Resource binding is checked by the managed publication
+                    # guard. File stamp checks already ran on the preparation
+                    # worker and after a delayed handoff, never on this UI thread.
+                    target_check = data.prepublication_target_change
+                    if callable(target_check) and (reason := target_check()):
+                        data.publication_refusal = reason
+                        return False
+                    expected = data.expected_clipboard_ticket
+                    if expected is not None and not self.delivery_matches(expected):
+                        data.publication_refusal = 'clipboard_changed'
+                        return False
+                self.clipboard.setMimeData(mime)
+            observed = self.delivery_revision()
+            if observed[1] != publication.token:
+                return False
+            publication.ticket = observed
+            self._retire_publication(self._publication)
+            self._publication = publication
+            if self._export_cleanup_after is None:
+                self._export_cleanup_after = monotonic() + EXPORT_GRACE_SECONDS
+            return True
+        finally:
+            self._publishing = None
 
-    def _convert_static_to_1frame_gif(self, image_path):
+    def _convert_static_to_1frame_gif(self, image_path, cache_path=None):
         """
         将静态图片（PNG/JPG/WEBP 等）转换为高质量的 1 帧 GIF 格式并缓存。
         妥善处理 RGBA 透明通道：
@@ -119,10 +427,11 @@ class ClipboardService(QObject):
                 return None
 
             # 基于文件路径和修改时间生成缓存文件名，避免重复转换
-            mtime = os.path.getmtime(image_path)
-            file_key = f"{os.path.abspath(image_path)}_{mtime}"
-            cache_filename = hashlib.md5(file_key.encode('utf-8')).hexdigest() + ".gif"
-            cache_path = os.path.join(self.cache_dir, cache_filename)
+            if cache_path is None:
+                mtime = os.path.getmtime(image_path)
+                file_key = f"{os.path.abspath(image_path)}_{mtime}"
+                cache_filename = hashlib.md5(file_key.encode('utf-8')).hexdigest() + ".gif"
+                cache_path = os.path.join(self.cache_dir, cache_filename)
 
             # 命中有效缓存直接返回
             if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
@@ -155,7 +464,7 @@ class ClipboardService(QObject):
                     disposal=2
                 )
 
-            os.replace(temporary,cache_path)
+            _commit_snapshot(temporary, cache_path)
             return cache_path
 
         except Exception as e:
@@ -207,6 +516,13 @@ class ClipboardService(QObject):
     @staticmethod
     def decode_mime_data(mime_data, supported_formats=None, *, rendered=None, rendered_checked=False):
         """Paste and external drops share the same payload recognition."""
+        decode = ClipboardService._decode_mime_payload
+        if isinstance(mime_data, _DeliveryMimeData):
+            return mime_data.inspect_locally(decode, mime_data, supported_formats, rendered, rendered_checked)
+        return decode(mime_data, supported_formats, rendered, rendered_checked)
+
+    @staticmethod
+    def _decode_mime_payload(mime_data, supported_formats, rendered, rendered_checked):
         if mime_data is None:
             return None, None
         if mime_data.hasUrls():
@@ -276,7 +592,13 @@ class ClipboardService(QObject):
         # Availability is a cheap advertisement check. Retrieving imageData
         # here asks an external OLE provider to render its payload on every
         # clipboard notification, before the user has chosen to import it.
-        mime=self.clipboard.mimeData()
+        mime = self.clipboard.mimeData()
+        if isinstance(mime, _DeliveryMimeData):
+            return mime.inspect_locally(self._inspect_mime_availability, mime, supported_formats, advertised)
+        return self._inspect_mime_availability(mime, supported_formats, advertised)
+
+    @staticmethod
+    def _inspect_mime_availability(mime, supported_formats, advertised):
         if mime is None:return False
         if advertised is None and mime.hasImage():return True
         if (mime.hasUrls() if advertised is None else advertised['urls']):
@@ -297,52 +619,9 @@ class ClipboardService(QObject):
         return False
 
     def copy_image_to_clipboard(self, image_path):
-        """
-        将本地图片复制到系统剪切板（以文件和图像双重形式，确保聊天软件能识别表情并自适应气泡大小）
-        - 若已是 GIF 格式，直接按原文件复制
-        - 若是 PNG/JPG/WEBP 等静态图且开启了设置，则转为 1 帧 GIF 路径放入剪贴板
-        - 发生任何异常时自动回退至原图路径，确保复制操作绝对可靠
-        :param image_path: 图片绝对路径
-        :return: bool 是否复制成功
-        """
+        """Compatibility entry point; use the same preparation and ownership contract."""
         try:
-            mime_data = QMimeData()
-            final_path = image_path
-
-            # 检查用户是否开启了“静态图转 GIF”设置（默认开启）
-            cfg = self._get_config_service()
-            convert_enabled = cfg.get("convert_static_to_gif", True) if cfg else True
-
-            _, ext = os.path.splitext(image_path)
-            is_gif = ext.lower() == '.gif'
-
-            # 仅在非 GIF 且开关开启时执行转 1 帧 GIF
-            if convert_enabled and not is_gif:
-                converted_gif = self._convert_static_to_1frame_gif(image_path)
-                if converted_gif and os.path.exists(converted_gif):
-                    final_path = converted_gif
-
-            # 1. 放入文件路径 (这是支持表情发送的关键，微信QQ等会优先读取路径按表情或图片发送)
-            mime_data.setUrls([QUrl.fromLocalFile(final_path)])
-            
-            # 2. 放入图像数据 (这是兜底，某些只支持接收位图的场景)
-            image = QImage(final_path if os.path.exists(final_path) else image_path)
-            if not image.isNull():
-                mime_data.setImageData(image)
-                
-            self.clipboard.setMimeData(mime_data)
-            return True
-        except Exception as e:
-            print(f"复制图片到剪切板失败: {e}")
-            # 最终兜底尝试复制原图路径
-            try:
-                fallback_mime = QMimeData()
-                fallback_mime.setUrls([QUrl.fromLocalFile(image_path)])
-                img = QImage(image_path)
-                if not img.isNull():
-                    fallback_mime.setImageData(img)
-                self.clipboard.setMimeData(fallback_mime)
-                return True
-            except Exception as fallback_err:
-                print(f"剪贴板兜底回退复制失败: {fallback_err}")
-        return False
+            data = self.prepare_image(image_path, configured_send_format(self._get_config_service()))
+            return self.publish_prepared(data)
+        except (OSError, ValueError):
+            return False

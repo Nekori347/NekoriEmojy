@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject,Signal,QTimer,QProcess,QProcessEnvironment,QEvent
 from PySide6.QtWidgets import QApplication,QWidget
 from services.backup_activity import activity_for
-from services.library_backup import atomic_json,output_directory,CONFIG_KEYS,utc_now
+from services.library_backup import BackupError,atomic_json,output_directory,CONFIG_KEYS,utc_now
 
 STATUS_TEXT={'never':'尚未备份','waiting':'等待开始','running':'正在备份',
              'paused':'因前台繁忙暂缓','success':'备份成功','failed':'备份失败'}
@@ -52,6 +52,7 @@ class BackupService(QObject):
         self.activity=activity_for(self.library)
         self._notify=lambda:self.pressure.emit()
         self.activity.notify=self._notify;self.pressure.connect(self._pressure)
+        self._started=False
         self._last_tick=time.monotonic();self._wal_stamp=None
         app=QApplication.instance()
         if app:
@@ -66,13 +67,26 @@ class BackupService(QObject):
             self._recover_interrupted()
             self.configure()
         except Exception as error:
+            self._started=False
             self.timer.stop()
             self.startup_error = str(error) or type(error).__name__
             self.changed.emit()
             raise
         self.startup_error = ''
-        self.timer.start()
+        self._started=True
+        self._sync_timer()
         self.changed.emit()
+
+    def _sync_timer(self):
+        # Manual backup/restore and a scheduled retry need pressure checks even
+        # when automatic backups are off. A disabled idle service does not.
+        should_run = not self._closing and (self.pending or (
+            self._started and bool(self.config.get('backup_enabled', False))))
+        if should_run and not self.timer.isActive():
+            self._last_tick=time.monotonic()
+            self.timer.start()
+        elif not should_run:
+            self.timer.stop()
 
     @property
     def active(self):return self.process is not None
@@ -103,6 +117,7 @@ class BackupService(QObject):
             self.state['enabled_since']=utc_now();self._persist()
         elif not enabled and self.state.get('enabled_since'):
             self.state['enabled_since']='';self._persist()
+        self._sync_timer()
         self.changed.emit()
 
     def _persist(self):atomic_json(self.state_path,self.state)
@@ -139,7 +154,7 @@ class BackupService(QObject):
         from services.drag_activity import drag_activity
         if drag_activity().operation is not None:return '正在拖动表情'
         queue=getattr(self.storage,'desktop_imports',None)
-        if queue is not None and (queue.worker is not None or queue.waiting):return '正在导入表情'
+        if queue is not None and queue.busy:return '正在导入表情'
         if self.host is not None and any(not key.startswith('backup:') and value.get('state')=='running'
                                          for key,value in self.host.named_tasks.items()):return '正在处理其他后台任务'
         return self.activity.busy()
@@ -165,7 +180,31 @@ class BackupService(QObject):
                 self._pause=reason;self._command(dict(pause=reason))
             return
         if self._retry_at and now>=self._retry_at and not self._busy_reason():
-            self._retry_at=0;self.request_backup(retry=True);return
+            self._retry_at=0
+            rejected = None
+            try:
+                self.request_backup(retry=True)
+            except (BackupError, OSError, ValueError) as error:
+                # Rejecting a retry before QProcess starts is terminal too.
+                # Reuse the original request's notification and keep the
+                # last verified backup until a later successful attempt.
+                reason = '\u65e0\u6cd5\u542f\u52a8\u5907\u4efd\u5de5\u4f5c\u8fdb\u7a0b'
+                self.state.update(state='failed', last_error=reason)
+                self.state.pop('active_job', None)
+                self.detail = reason
+                self.activity.tracking = False
+                self.diagnostic_details = str(error) or type(error).__name__
+                try:
+                    self._persist()
+                except OSError as persist_error:
+                    self.diagnostic_details += '\n' + str(persist_error)
+                rejected = dict(type='failed', reason=reason, details=self.diagnostic_details)
+            finally:
+                self._sync_timer()
+            if rejected is not None:
+                self._publish(final='failed')
+                self.completed.emit(rejected)
+            return
         if not self.config.get('backup_enabled',False):return
         anchors=[self.state.get(k) for k in ('last_attempt_at','enabled_since') if self.state.get(k)]
         if not anchors:return
@@ -220,6 +259,7 @@ class BackupService(QObject):
         process.started.connect(lambda:self._command(dict(pause=self._pause,cancel=self._cancel_requested)))
         process.finished.connect(self._finished)
         process.errorOccurred.connect(self._process_error)
+        self._sync_timer()
         process.start(executable,args);self._publish();return True
 
     def _command(self,value):
@@ -228,6 +268,7 @@ class BackupService(QObject):
     def cancel(self):
         queued=bool(self._retry_at);self._retry_at=0;self._cancel_requested=True
         self._command(dict(cancel=True))
+        self._sync_timer()
         if queued and not self.active:
             self.state['state']='success' if self.state.get('last_success_at') else 'never'
             self.detail='备份已取消';self._persist();self._publish(final='cancelled')
@@ -298,6 +339,7 @@ class BackupService(QObject):
             self.state.update(state='failed',last_error=outcome.get('reason','备份失败'))
             self.detail=self.state['last_error']
         self.state.pop('active_job',None);self._persist();self.activity.tracking=False
+        self._sync_timer()
         self._publish(final=kind);self.completed.emit(outcome);process.deleteLater()
 
     def _publish(self,final=None):

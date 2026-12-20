@@ -124,7 +124,9 @@ def test_input_identity_never_follows_a_later_target(boundary, change, phase):
     api.held = False
     while pending:
         pending.pop(0)()
-    assert results == [SendResult.COPIED_ONLY] and not api.restored
+    expected = SendResult.CANCELLED if phase == 'preparing' else SendResult.COPIED_ONLY
+    assert results == [expected] and not api.restored
+    assert clip.payloads == ([] if phase == 'preparing' else ['image'])
     inject.paste.assert_not_called()
 
 
@@ -209,6 +211,7 @@ def test_isolated_qt_image_receivers(app, tmp_path, monkeypatch, mode):
     from services.clipboard import ClipboardService
 
     monkeypatch.setenv('NEKORI_APP_DATA', str(tmp_path / 'app'))
+    app.clipboard().clear()
     window = QWidget()
     layout = QVBoxLayout(window)
     received = []
@@ -260,10 +263,13 @@ def test_isolated_qt_image_receivers(app, tmp_path, monkeypatch, mode):
                 break
         if mode in ('external', 'edit'):
             assert results == [SendResult.SENT] and received == [(first, '#ff0000')]
+        elif mode == 'switch':
+            assert results == [SendResult.CANCELLED] and received == []
         else:
             assert results == [SendResult.COPIED_ONLY] and received == []
         assert api.restored == ([101] if mode == 'edit' else [])
-        assert app.clipboard().mimeData().hasImage()
+        mime = app.clipboard().mimeData()
+        assert bool(mime is not None and mime.hasImage()) == (mode != 'switch')
     finally:
         service.cancel_requests()
         clip._prepare_pool.waitForDone()
