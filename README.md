@@ -7,22 +7,22 @@
 用于收藏、整理、查找和发送表情。除了分类、标签和搜索，也尝试让日常操作更直接一些：看到的表情可以拖动整理，常用的操作尽量不用绕几个菜单才能完成。
 图库顶部的「常用」汇总经常使用的表情，需要回看刚用过的表情时可以切到「最近使用」。
 
-## 下载 v0.3.0
+## 下载 v0.3.1
 | Windows 下载 | 适用方式 |
 | --- | --- |
-| **[Windows 安装版（推荐）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-Setup-0.3.0.exe)** | 适合普通用户，下载安装程序后正常使用。 |
-| [Windows 免安装版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-0.3.0-Windows-Portable.zip) | 下载 ZIP，解压后使用；用户数据不一定保存在软件目录。 |
+| **[Windows 安装版（推荐）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-Setup-0.3.1.exe)** | 适合普通用户，下载安装程序后正常使用。 |
+| [Windows 免安装版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-0.3.1-Windows-Portable.zip) | 下载 ZIP，解压后使用；用户数据不一定保存在软件目录。 |
 
 - OCR 为可选组件，可从软件设置中按需安装。
 - 源代码及 SHA-256 校验文件见完整 Release 附件。
 
-[查看完整 Release 与全部附件](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0)
+[查看完整 Release 与全部附件](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy 主面板：分类、子分类、混合排列的分类节点与表情，以及标签面板" width="100%">
 </p>
 
-[**下载最新版本**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0) · [**问题反馈**](https://github.com/Nekori347/NekoriEmojy/issues) · [**功能速览**](#features)
+[**下载最新版本**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) · [**问题反馈**](https://github.com/Nekori347/NekoriEmojy/issues) · [**功能速览**](#features)
 
 ---
 
@@ -115,17 +115,15 @@
 
 发送方式仍受目标软件的接收方式及 Windows 窗口状态影响；不兼容的目标可以使用复制、粘贴等常规方式。
 
-**静态表情按 GIF 发送**
+**静态表情的发送格式**
 
-部分聊天软件会将普通静态图片按较大的原图形式展示。
+在「设置 → 交互 → 发送 → 静态图发送格式」选择：
 
-NekoriEmojy 提供「发送时将静态图转为 GIF」选项，可在发送时将静态表情临时转换为单帧 GIF，尝试让它以更适合表情的形式显示。
+- **原图**：不转换静态图。
+- **GIF（兼容）**：将静态图转成单帧 GIF，适合偏好 GIF 的目标应用。
+- **无损 WebP**：保留颜色和透明度，可用于支持 WebP 的目标应用。
 
-这不会把原本静止的表情变成动画，也不会修改表情库中收藏的原始图片。实际显示效果仍取决于接收图片的聊天软件。
-
-<p align="center">
-  <img src="docs/media/send-as-gif.png" alt="发送时将静态图转为 GIF 的设置" width="65%">
-</p>
+这项设置只影响通过剪贴板发送的静态图。GIF 和 WebP 转换都不会让静态图动起来，也不会改写图库原件；已有动图保留原格式。某些聊天软件会把 GIF 或 WebP 显示为更紧凑的表情，实际效果由目标应用决定。
 
 <p align="center">
   <img src="docs/media/quick-panel.png" alt="快速面板与最近使用" width="60%">
@@ -269,7 +267,7 @@ NekoriEmojy 提供几种不同用途的数据导出方式：
 <a id="download"></a>
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0) 获取最新版本。
+前往 [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) 获取最新版本。
 
 目前准备了两种 Windows x64 使用方式：
 

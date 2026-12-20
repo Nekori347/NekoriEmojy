@@ -7,23 +7,23 @@ Windows 向けのローカルスタンプ管理ツールです。
 スタンプの収集、整理、検索、送信に使えます。カテゴリ、タグ、検索に加え、普段の操作をもう少し直接行えるようにしています。表示されているスタンプをドラッグして整理し、よく使う操作にはいくつものメニューを経由せずにアクセスできることを目指しています。
 ギャラリー上部の「よく使う」から使用頻度の高いスタンプを、「最近使った項目」から直近に使ったスタンプを開けます。
 
-## v0.3.0 をダウンロード
+## v0.3.1 をダウンロード
 
 | Windows 向けダウンロード | 選び方 |
 | --- | --- |
-| **[Windows インストーラー版（推奨）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-Setup-0.3.0.exe)** | 通常はこちらを選び、ダウンロードしたインストーラーを実行してください。 |
-| [Windows ポータブル版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-0.3.0-Windows-Portable.zip) | ZIP をダウンロードし、解凍して使用します。ユーザーデータが必ずプログラムのフォルダに保存されるわけではありません。 |
+| **[Windows インストーラー版（推奨）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-Setup-0.3.1.exe)** | 通常はこちらを選び、ダウンロードしたインストーラーを実行してください。 |
+| [Windows ポータブル版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-0.3.1-Windows-Portable.zip) | ZIP をダウンロードし、解凍して使用します。ユーザーデータが必ずプログラムのフォルダに保存されるわけではありません。 |
 
 - OCR は任意導入です。必要になったときにアプリの設定からインストールできます。
 - ソースコードと SHA-256 チェックサムファイルは、リリースの全アセット一覧にあります。
 
-[リリース全体とすべてのアセットを見る](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0)
+[リリース全体とすべてのアセットを見る](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy のメインパネル：カテゴリ、サブカテゴリ、スタンプと混在するカテゴリノード、タグパネル" width="100%">
 </p>
 
-[**最新版をダウンロード**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0) · [**不具合報告**](https://github.com/Nekori347/NekoriEmojy/issues) · [**主な機能**](#features)
+[**最新版をダウンロード**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) · [**不具合報告**](https://github.com/Nekori347/NekoriEmojy/issues) · [**主な機能**](#features)
 
 ---
 
@@ -116,17 +116,15 @@ Windows 向けのローカルスタンプ管理ツールです。
 
 送信は、送信先アプリが画像を受け取る方法や Windows のウィンドウ状態にも左右されます。対応しない送信先では、通常のコピー＆ペーストなどを利用してください。
 
-**静止画スタンプを GIF として送信**
+**静止画スタンプの送信形式**
 
-チャットアプリによっては、通常の静止画が大きな原寸画像として表示されることがあります。
+「設定 → 操作 → 送信 → 静止画の送信形式」で選べます。
 
-NekoriEmojy の「送信時に静止画を GIF に変換」オプションでは、送信時に静止画スタンプを一時的に単一フレームの GIF に変換し、スタンプに適した形で表示されるよう試みます。
+- **元の画像**：静止画を変換せずに送ります。
+- **GIF（互換性）**：GIF のほうが使いやすいアプリ向けに、1 フレームの GIF に変換します。
+- **可逆 WebP**：色と透明度を保ったまま変換します。WebP に対応するアプリ向けです。
 
-静止画をアニメーションにする機能ではなく、ライブラリに保存した元の画像も変更しません。実際の表示は、画像を受け取るチャットアプリによって異なります。
-
-<p align="center">
-  <img src="docs/media/send-as-gif.png" alt="送信時に静止画を GIF に変換する設定" width="65%">
-</p>
+クリップボード経由で送る静止画にだけ適用されます。変換しても静止画に動きは加わらず、ライブラリ内の元画像も変更しません。動くスタンプは元の形式のままです。GIF や WebP がコンパクトなスタンプとして表示されるかは、送信先のアプリによって異なります。
 
 <p align="center">
   <img src="docs/media/quick-panel.png" alt="クイックパネルと最近使ったスタンプ" width="60%">
@@ -270,7 +268,7 @@ Suzu 形式のスタンプ共有パッケージもエクスポートできます
 <a id="download"></a>
 ## ダウンロードと使い方
 
-最新版は [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0) から入手できます。
+最新版は [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) から入手できます。
 
 現在、Windows x64 向けに2つの利用方法を用意しています。
 

@@ -7,22 +7,22 @@ A local sticker manager for Windows.
 Collect, organize, find, and send stickers. Alongside categories, tags, and search, the aim is to make everyday tasks more direct: drag the stickers you see to organize them, and reach common actions without going through several menus.
 Open Frequent at the top of the gallery to find often-used stickers, or switch to Recent to see what you used last.
 
-## Download v0.3.0
+## Download v0.3.1
 | Windows download | Which one to choose |
 | --- | --- |
-| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-Setup-0.3.0.exe)** | For most users: download and run the installer. |
-| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.0/NekoriEmojy-0.3.0-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
+| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-Setup-0.3.1.exe)** | For most users: download and run the installer. |
+| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-0.3.1-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
 
 - OCR is optional and can be installed from app settings when needed.
 - Source code and the SHA-256 checksum file are available in the full Release assets.
 
-[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0)
+[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy main panel: categories, subcategories, category nodes interleaved with stickers, and the tag panel" width="100%">
 </p>
 
-[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
+[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
 
 ---
 
@@ -115,17 +115,15 @@ In the main gallery, you can configure a single click to select a sticker or sen
 
 Sending still depends on how the target application accepts images and on the current window state in Windows. For incompatible targets, use ordinary copy and paste or another conventional method.
 
-**Send static stickers as GIFs**
+**Send formats for static stickers**
 
-Some chat applications display ordinary static images as large, full-size pictures.
+Go to **Settings → Interaction → Sending → Static image send format** and choose:
 
-NekoriEmojy offers a “Convert static images to GIF when sending” option. It temporarily converts a static sticker to a single-frame GIF when sending, in an attempt to display it in a form better suited to stickers.
+- **Original**: send without converting the still image.
+- **GIF (compatibility)**: convert it to a single-frame GIF for apps that work better with GIF.
+- **Lossless WebP**: preserve color and transparency for apps that support WebP.
 
-This does not animate a still image or modify the original image stored in your library. The actual appearance still depends on the chat application receiving the image.
-
-<p align="center">
-  <img src="docs/media/send-as-gif.png" alt="Setting to convert static images to GIF when sending" width="65%">
-</p>
+This setting only applies to static images sent through the clipboard. Neither conversion animates the image or changes the file in your library. Existing animations keep their original format. Some chat apps display GIF or WebP more compactly; the receiving app controls how it looks.
 
 <p align="center">
   <img src="docs/media/quick-panel.png" alt="The quick panel and recently used stickers" width="60%">
@@ -269,7 +267,7 @@ This compatibility feature is primarily intended to reduce repeated importing an
 <a id="download"></a>
 ## Download and use
 
-Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.0).
+Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1).
 
 Two options are currently prepared for Windows x64:
 
