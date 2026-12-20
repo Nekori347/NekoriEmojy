@@ -19,6 +19,7 @@ def test_external_gallery_rebind_preserves_identity_and_warm_recent(surface, mon
     previous_count = len(index.resources())
     prior_order = index.content(s.parent)
     prior = index.resource_by_id(identity)
+    s.storage._hashes_cache['uncataloged-alias'] = prior['filename']
     with index.connect() as db:
         usage = tuple(db.execute('SELECT * FROM resource_usage WHERE resource_id=?', (identity,)).fetchone())
     old.unlink()
@@ -29,6 +30,7 @@ def test_external_gallery_rebind_preserves_identity_and_warm_recent(surface, mon
     monkeypatch.setattr(g, 'show_error', error)
     g.rebind_resource(str(old))
     error.assert_not_called()
+    assert 'uncataloged-alias' not in s.storage._hashes_cache
     after = index.resource_by_id(identity)
     target = index.absolute_path(after)
     assert Path(target).is_file() and new.is_file()

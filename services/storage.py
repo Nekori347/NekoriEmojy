@@ -914,6 +914,7 @@ class StorageService:
             except ValueError:
                 target = self._stage_external_rebind(target)
                 copied = True
+            committed = False
             try:
                 with self.index.changing_resource_binding(resource_id), self._sync_index_lock:
                     filename = record['filename']
@@ -925,16 +926,18 @@ class StorageService:
                         old_hash = old[0] if old else None
                         alternate = (self._feature_replacement(db, 'md5', old_hash)
                                      if old_hash and self._hashes_cache.get(old_hash) == filename else None)
-                    if old_hash and self._hashes_cache.get(old_hash) == filename:
-                        if alternate is None:
-                            self._hashes_cache.pop(old_hash, None)
-                        else:
-                            self._hashes_cache[old_hash] = alternate
+                    committed = True
+                    # Transient hash aliases can point to the same filename even
+                    # when only one key was persisted in image_features.
+                    for key in [key for key, name in self._hashes_cache.items() if name == filename]:
+                        self._hashes_cache.pop(key, None)
+                    if alternate is not None:
+                        self._hashes_cache[old_hash] = alternate
                     self._sync_key_index = None
                     if self._sync_index_building:
                         self._deleted_during_sync_build.add(filename)
             except Exception:
-                if copied:
+                if copied and not committed:
                     target.unlink(missing_ok=True)
                 raise
         backfill = getattr(self, 'animation_backfill', None)
