@@ -5,7 +5,7 @@ from PySide6.QtGui import QPainter,QImage,QRegion
 from PySide6.QtWidgets import QWidget
 from PySide6.QtTest import QTest
 from qfluentwidgets import Theme,setTheme
-from test_phase2_interaction import surface,settle
+from test_phase2_interaction import surface,settle,wait_until
 from test_l1_l3_interaction import settings
 from test_demo_local_fixes import main
 from fluent_ui import visual
@@ -141,7 +141,9 @@ def test_search_prompt_and_actual_fields(surface):
     for term in ('alpha','cat','parent','SavedImageWord'):
         assert path in s.storage.search_images(term,'全部表情')
     assert g.search_box.placeholderText()=='搜索名称、标签或关键词…'
-    g.set_search_keyword('SavedImageWord');g._execute_search();settle(s.app)
+    g.set_search_keyword('SavedImageWord');g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
+    settle(s.app)
     assert path in [entry.get('path') for entry in g._entries]
 
 

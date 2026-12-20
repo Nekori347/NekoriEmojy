@@ -1,4 +1,5 @@
 """Management behavior through real card/button input, with no system send side effects."""
+from test_phase2_interaction import wait_until
 import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 import pytest
@@ -195,9 +196,11 @@ def test_mixed_selection_and_current_filtered_projection(management):
     QTest.mouseClick(view.btn_select_all,Qt.LeftButton)
     assert set(view.get_selected_paths())==set(paths[:2])
     view.search_box.setText('management-resource-0.png');view._search_timer.stop();view._execute_search()
+    assert wait_until(lambda: view._location_future is None)
     view._drop_selection_only();QTest.mouseClick(view.btn_select_all,Qt.LeftButton)
     assert view.get_selected_paths()==[paths[0]]
     view.search_box.setText('no-such-resource');view._search_timer.stop();view._execute_search()
+    assert wait_until(lambda: view._location_future is None)
     assert not view.btn_select_all.isEnabled() and view.selected_count_label.text()=='已选 0 项'
     assert view.btn_exit_mode.isEnabled() and not sent
 

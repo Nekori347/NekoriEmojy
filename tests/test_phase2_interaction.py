@@ -183,6 +183,7 @@ def test_filter_continuous_checkbox_clear_and_context_sync(surface):
     for key in ('no_tag', 'is_static'):
         QTest.mouseClick(popup.checkboxes[key], Qt.LeftButton, pos=QPoint(10, 12))
         assert popup.isVisible() and getattr(g.filter_state, key)
+    assert wait_until(lambda: g._location_future is None)
     assert g.context_strip.isVisible()
     chips = [g.chip_layout.itemAt(i).widget().text() for i in range(g.chip_layout.count())
              if g.chip_layout.itemAt(i).widget() is not None]
@@ -270,6 +271,7 @@ def test_projection_intersection_sort_preservation_and_manual_guard(surface):
         assert g.content_sort == mode
     assert s.storage.index.content(s.parent) == canonical
     g._update_filter('no_tag', True)
+    assert wait_until(lambda: g._location_future is None)
     assert s.paths[0] not in g.selected_keys
     assert set(g._selection_parents) == g.selected_keys
     g._clear_filter()
@@ -277,13 +279,16 @@ def test_projection_intersection_sort_preservation_and_manual_guard(surface):
     g.search_box.setText('alpha')
     g._search_timer.stop()
     g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert g.selected_keys == {s.paths[0]}
     assert not g.btn_arrange.isEnabled() and g.content_sort == 'manual'
     g.search_box.clear()
     g._search_timer.stop()
     g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     g.select_all_cards()
     g._toggle_tag('Cat')
+    assert wait_until(lambda: g._location_future is None)
     assert g.selected_keys == {s.paths[0]} and set(g._selection_parents) == {s.paths[0]}
     assert not g.context_strip.isVisible()
     assert g.tag_panel.flow.active_filters == {'Cat'}

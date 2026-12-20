@@ -240,3 +240,80 @@ class GalleryEntryModel:
             entry.update(value)
             entry['_depth'] = depth
         return first
+
+
+def project_gallery(storage, entries_of, content_node, keyword, search_scope,
+                    filter_state, active_tags, expanded, content_sort, root_label):
+    """Pure row projection. No access to view or widget state from a read worker."""
+    from services.resource_sort import ResourceSort
+    from services.search_text import search_query
+    query = search_query(keyword)
+    keyword = query.text
+    projections = storage.index.search_projections() if keyword else {}
+    member_rows = storage.index.memberships() if keyword or filter_state.unclassified else ()
+    classified = {row['resource_id'] for row in member_rows} if filter_state.unclassified else set()
+    def matches(entry):
+        if not active_tags and not filter_state.is_active():
+            return True
+        tags = set(storage.parse_tags(entry['tags'])) if active_tags or filter_state.no_tag else set()
+        return active_tags.issubset(tags) and matches_filter(
+            filter_state, storage, entry, tags, entry['id'] in classified)
+    def collect(parent, depth):
+        result = []
+        for original in entries_of(parent):
+            entry = dict(original, _parent=parent, _depth=depth)
+            if entry['kind'] == 'resource' and not matches(entry):
+                continue
+            if parent == ROOT and entry['kind'] == 'node':
+                continue
+            result.append(entry)
+            if entry['kind'] == 'node' and entry['id'] in expanded:
+                result.extend(collect(entry['id'], depth+1))
+        return result
+    if not keyword:
+        return ResourceSort(content_sort).project(collect(content_node, 0))
+    search_node = ROOT if search_scope == 'all' else content_node
+    scope = ({n['id'] for n in storage.index.subtree(search_node)} | {search_node}
+             if search_node != ROOT else set())
+    memberships = {}
+    for member in member_rows:
+        if search_node == ROOT or member['node_id'] in scope:
+            memberships.setdefault(member['resource_id'], []).append(member['node_id'])
+    # One pass over the (small) node tree instead of a per-hit ancestor
+    # walk, which opened a database connection for every result row.
+    node_paths = {row['id']: row['path'] for row in storage.node_choice_rows()}
+    result = []
+    ranks = {}
+    for original in entries_of(ROOT):
+        if original['kind'] != 'resource' or not matches(original):
+            continue
+        rank = query.rank(projections.get(original['id']))
+        if rank is None:
+            continue
+        ranks[original['id']] = rank
+        parents = memberships.get(original['id'], [])
+        if search_node != ROOT and not parents:
+            continue
+        parent = ROOT if search_node == ROOT else (content_node if content_node in parents else parents[0])
+        names = [node_paths[p] for p in parents if p in node_paths]
+        source_label = ' · '.join(names) if names else root_label
+        result.append(dict(original, _parent=parent, _depth=0, _source_label=source_label, _unclassified_source=not parents))
+    return sorted(ResourceSort(content_sort).project(result), key=lambda entry: ranks[entry['id']])
+
+
+def matches_filter(state, storage, entry, tags, classified):
+    if not state.is_active():
+        return True
+    if state.no_tag and tags:
+        return False
+    if state.unclassified and classified:
+        return False
+    if state.missing:
+        return entry["status"] == "missing"
+    animated = storage.is_animated(entry["path"])
+    if state.is_gif and not state.is_static and not animated:
+        return False
+    if state.is_static and not state.is_gif and animated:
+        return False
+    return True
+

@@ -68,6 +68,7 @@ def test_history_and_ocr_do_not_requery_warm_categories_and_statistics(surface, 
         g.set_search_keyword(text)
         g._search_timer.stop()
         g._execute_search()
+        assert wait_until(lambda: g._location_future is None)
     search('changed')
     assert scope(g)==[s.paths[0]]
     search('')
@@ -229,3 +230,40 @@ def test_hot_return_after_catalog_mutation_cannot_show_old_membership(surface, m
         release.set()
     assert wait_until(lambda:settles(g) and g.scroll_area.isEnabled())
     assert s.paths[0] not in scope(g)
+
+
+def test_slow_search_uses_worker_and_does_not_publish_the_obsolete_result(surface, monkeypatch):
+    import threading
+    from PySide6.QtCore import QTimer
+    s, g = surface, surface.g
+    read = s.storage.index.search_projections
+    entered, release = Event(), Event()
+    threads, heartbeats = [], []
+    def gated():
+        threads.append(threading.get_ident())
+        if len(threads) == 1:
+            entered.set()
+            assert release.wait(8)
+        return read()
+    monkeypatch.setattr(s.storage.index, 'search_projections', gated)
+    def search(term):
+        g.search_box.setText(term)
+        g._search_timer.stop()
+        g._execute_search()
+
+    timer = QTimer(g)
+    timer.setInterval(10)
+    timer.timeout.connect(lambda: heartbeats.append(1))
+    timer.start()
+    try:
+        search('alpha')
+        assert wait_until(entered.is_set)
+        assert threads[0] != threading.get_ident()
+        assert wait_until(lambda: len(heartbeats) >= 3)
+        search('beta')
+        assert not g.scroll_area.isEnabled()
+    finally:
+        release.set()
+        timer.stop()
+    assert wait_until(lambda: g._location_future is None)
+    assert g.scroll_area.isEnabled() and scope(g) == [s.paths[1]]

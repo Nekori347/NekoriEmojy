@@ -36,13 +36,16 @@ def test_frequent_and_recent_share_lane_but_not_sort_or_search(surface):
     assert wait_until(lambda:g._frequent_future is None)
     if g.search_scope != 'here': g.toggle_search_scope()
     g.search_box.setText('beta'); g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert outside not in paths(g)
     if g.search_scope != 'all': g.toggle_search_scope()
     g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert paths(g)==[outside]
     # Commit another effective use while keyword search owns the projection.
     counted(s,s.paths[0],8)
     g.search_box.clear();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert wait_until(lambda:g._frequent_future is None and paths(g)==[s.paths[0],outside])
     QTest.mouseClick(g.btn_frequent,Qt.LeftButton)
     assert not g.btn_frequent.isChecked() and g.current_node==s.parent and g._resource_lens is None

@@ -3,7 +3,7 @@ import json
 from unittest.mock import Mock
 from PySide6.QtCore import QMimeData,QPoint,Qt
 from PySide6.QtTest import QTest
-from test_phase2_interaction import surface
+from test_phase2_interaction import surface, wait_until
 from services.library_index import ROOT
 from fluent_ui.components.drop_contract import RESOURCE_MIME,RESOURCE_SOURCES_MIME,DropTarget,INTO,MOVE
 
@@ -121,15 +121,20 @@ def test_search_scope_subtree_deduplicated_and_empty_toggle_does_not_refresh(sur
     s=surface;g=s.g;g.set_node(s.parent)
     # All children are collapsed; filename search still reaches the child.
     g.search_box.setText('child');g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert len([e for e in g._entries if e['kind']=='resource'])==1
     keyword=g.search_box.text();sort=g.content_sort
     g.btn_search_scope.click();assert g.search_scope=='all'
     assert g.search_box.text()==keyword and g.content_sort==sort and g.current_node==s.parent
     g.set_node(s.other);assert g.search_scope=='all'
     g.search_box.setText('alpha');g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert len(g._entries)==1
-    g.btn_search_scope.click();assert g.search_scope=='here' and not g._entries
+    g.btn_search_scope.click()
+    assert wait_until(lambda: g._location_future is None)
+    assert g.search_scope=='here' and not g._entries
     g.search_box.clear();g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     refresh=Mock(wraps=g.refresh_content);g.refresh_content=refresh
     g.btn_search_scope.click();refresh.assert_not_called()
 
@@ -140,13 +145,21 @@ def test_subtree_duplicates_tags_and_sort_survive_scope_changes(surface):
     s.storage.move_resources_to([s.paths[3]],grand,copy=True,source_node=s.child)
     g.set_node(s.parent);g.set_content_sort('oldest_added')
     g.search_box.setText('child');g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert len(g._entries)==1 and g.content_sort=='oldest_added'
     g.set_node(s.other);g.search_box.setText('Cat');g._search_timer.stop();g.active_tags={'Cat'};g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert not g._entries
-    g.btn_search_scope.click();assert len(g._entries)==1
+    g.btn_search_scope.click()
+    assert wait_until(lambda: g._location_future is None)
+    assert len(g._entries)==1
     assert g.active_tags=={'Cat'} and g.content_sort=='manual'
-    g.set_node(ROOT);g.search_box.setText('Cat');g._search_timer.stop();g._execute_search();all_ids=[e['id'] for e in g._entries]
-    g.btn_search_scope.click();assert [e['id'] for e in g._entries]==all_ids
+    g.set_node(ROOT);g.search_box.setText('Cat');g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
+    all_ids=[e['id'] for e in g._entries]
+    g.btn_search_scope.click()
+    assert wait_until(lambda: g._location_future is None)
+    assert [e['id'] for e in g._entries]==all_ids
 
 
 def test_keyword_scope_is_not_silently_restricted_to_recent_items(surface):
@@ -155,7 +168,11 @@ def test_keyword_scope_is_not_silently_restricted_to_recent_items(surface):
     from test_phase2_interaction import wait_until
     assert wait_until(lambda: g._recent_future is None and len(g._entries)==1)
     g.search_box.setText('child');g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert len(g._entries)==1 and g._entries[0]['path']==s.paths[3]
-    g.btn_search_scope.click();assert len(g._entries)==1
+    g.btn_search_scope.click()
+    assert wait_until(lambda: g._location_future is None)
+    assert len(g._entries)==1
     g.search_box.clear();g._search_timer.stop();g._execute_search()
+    assert wait_until(lambda: g._location_future is None)
     assert len(g._entries)==1 and g._entries[0]['path']==s.paths[0]

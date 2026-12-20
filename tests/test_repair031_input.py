@@ -1,4 +1,5 @@
 """A rendered projection only admits new gestures for its active user context."""
+from test_phase2_interaction import wait_until
 import os
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 
@@ -102,10 +103,12 @@ def test_gallery_pending_keyword_cannot_send_previous_row(session):
     qt_click(gallery, card)
     assert not s.sender.calls
     gallery._execute_search()
+    assert wait_until(lambda: gallery._location_future is None)
     assert not gallery._entries
     gallery.search_box.clear()
     gallery._search_timer.stop()
     gallery._execute_search()
+    assert wait_until(lambda: gallery._location_future is None)
     card = viewport_card(gallery, gallery.scroll_area, gallery._all_card_widgets)
     qt_click(gallery, card)
     assert [path for path, _ in s.sender.calls] == [card.image_path]

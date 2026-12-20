@@ -857,6 +857,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     send_finished = Signal(object)
     representative_changed = Signal(str)
     location_read = Signal(object, object)
+    projection_read = Signal(object, object)
     frequent_read = Signal(object, object)
     recent_read = Signal(object, object)
     statistics_read = Signal(object, object)
@@ -880,6 +881,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.recent_read.connect(self._apply_recent_read, Qt.QueuedConnection)
         self.frequent_read.connect(self._apply_frequent_read, Qt.QueuedConnection)
         self.location_read.connect(self._apply_location_read, Qt.QueuedConnection)
+        self.projection_read.connect(self._apply_projection_read, Qt.QueuedConnection)
         QApplication.instance().aboutToQuit.connect(self.stop_location_reads)
         self._defer_background = defer_background
         self.storage = storage_service
@@ -1470,93 +1472,34 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if paths and self.search_keyword.strip():
             self.refresh_content_incremental(reason='ocr',paths=paths,parents=set())
 
+    def _projection_input(self):
+        # All mutable view inputs are captured on the GUI thread.
+        from copy import copy
+        return (self.content_scope_node(), self.search_keyword, self.search_scope,
+                copy(self.filter_state), frozenset(self.active_tags), frozenset(self._expanded_nodes),
+                self.content_sort, t('全部表情'))
+
     def _collect_entries(self):
         from services.search_text import search_query
-        content_node = self.content_scope_node()
-        query = search_query(self.search_keyword)
-        keyword = query.text
-        self._display_mode = 'search' if keyword else ('resources' if content_node == ROOT else 'mixed')
-        projections = self.storage.index.search_projections() if keyword else {}
-        categories = self.storage.get_image_to_categories_map() if self.filter_state.unclassified else {}
-        def matches(entry):
-            tags = set(self.storage.parse_tags(entry['tags']))
-            return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
-        # HERE/ALL are keyword search scopes, even while a library view is open.
+        from fluent_ui.components.gallery_model import project_gallery
+        keyword = search_query(self.search_keyword).text
+        self._display_mode = 'search' if keyword else ('resources' if self.content_scope_node() == ROOT else 'mixed')
         if self._resource_lens and not keyword:
             self._display_mode = self._resource_lens
+            categories = self.storage.get_image_to_categories_map() if self.filter_state.unclassified else {}
+            def matches(entry):
+                tags = set(self.storage.parse_tags(entry['tags']))
+                return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
             if self._resource_lens == 'frequent':
                 return [entry for entry in self._frequent_entries or () if matches(entry)]
             entries = {e['path']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
             return [dict(entries[path], _parent=ROOT, _depth=0) for path in self._recent_paths
                     if path in entries and matches(entries[path])]
-        def collect(parent, depth):
-            result = []
-            for original in self.entry_model.entries_of(parent):
-                entry = dict(original, _parent=parent, _depth=depth)
-                if entry['kind'] == 'resource' and not matches(entry):
-                    continue
-                if parent == ROOT and entry['kind'] == 'node':
-                    continue
-                result.append(entry)
-                if entry['kind'] == 'node' and entry['id'] in self._expanded_nodes:
-                    result.extend(collect(entry['id'], depth+1))
-            return result
-        if not keyword:
-            return self._apply_content_sort(collect(content_node, 0))
-        search_node = ROOT if self.search_scope == 'all' else content_node
-        scope = ({n['id'] for n in self.storage.index.subtree(search_node)} | {search_node}
-                 if search_node != ROOT else set())
-        memberships = {}
-        for member in self.storage.index.memberships():
-            if search_node == ROOT or member['node_id'] in scope:
-                memberships.setdefault(member['resource_id'], []).append(member['node_id'])
-        # One pass over the (small) node tree instead of a per-hit ancestor
-        # walk, which opened a database connection for every result row.
-        node_paths = {row['id']: row['path'] for row in self.storage.node_choice_rows()}
-        result = []
-        ranks = {}
-        for original in self.entry_model.entries_of(ROOT):
-            if original['kind'] != 'resource' or not matches(original):
-                continue
-            rank = query.rank(projections.get(original['id']))
-            if rank is None:
-                continue
-            ranks[original['id']] = rank
-            parents = memberships.get(original['id'], [])
-            if search_node != ROOT and not parents:
-                continue
-            parent = ROOT if search_node == ROOT else (content_node if content_node in parents else parents[0])
-            names = [node_paths[p] for p in parents if p in node_paths]
-            source_label = ' · '.join(names) if names else t('全部表情')
-            result.append(dict(original, _parent=parent, _depth=0, _source_label=source_label, _unclassified_source=not parents))
-        return sorted(self._apply_content_sort(result), key=lambda entry: ranks[entry['id']])
-
-    def _apply_content_sort(self, entries):
-        """Apply the temporary display sort to what is rendered.
-
-        Only resources are reordered, and only inside each contiguous run
-        between two nodes: node entries are structural section breaks and keep
-        their slots. Nothing is written back, so the manual order is intact
-        when the user returns to it.
-        """
-        return ResourceSort(self.content_sort).project(entries)
+        return project_gallery(self.storage, self.entry_model.entries_of, *self._projection_input())
 
     def _matches_filter(self, entry, tags, categories_map):
-        state = self.filter_state
-        if not state.is_active():
-            return True
-        if state.no_tag and tags:
-            return False
-        if state.unclassified and categories_map.get(entry["path"]):
-            return False
-        if state.missing:
-            return entry["status"] == "missing"
-        animated = self.storage.is_animated(entry["path"])
-        if state.is_gif and not state.is_static and not animated:
-            return False
-        if state.is_static and not state.is_gif and animated:
-            return False
-        return True
+        from fluent_ui.components.gallery_model import matches_filter
+        return matches_filter(self.filter_state, self.storage, entry, tags, bool(categories_map.get(entry["path"])))
 
     def _view_signature(self):
         return (self.content_scope_node(), self.search_keyword.strip(), self.content_sort,
@@ -1699,6 +1642,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None, counts=None):
         self._request_frequent_read()
+        if self._requires_projection():
+            # Import/OCR cannot run a second synchronous projection while a
+            # find/filter request already owns the latest-view read token.
+            self.refresh_content(reason=reason, invalidate=reason != 'ocr')
+            return
         if self._view_signature_at_build != self._view_signature() or not self.storage.index.node(self.current_node):
             self.refresh_content(reason=reason, invalidate=True)
             return
@@ -1833,12 +1781,81 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.command_bar.setEnabled(enabled)
         self.tag_panel.setEnabled(enabled)
 
-    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, fresh_rows=False):
+    def _requires_projection(self):
+        return bool(self.search_keyword.strip() or (not self._resource_lens and
+                    (self.filter_state.is_active() or self.active_tags)))
+
+    def _request_projection(self, options):
+        from fluent_ui.components.gallery_model import project_gallery
+        if self._location_executor is None:
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_library_read = True
+            return
+        previous = self._location_future
+        if previous is not None:
+            previous.cancel()
+        index, storage = self.storage.index, self.storage
+        signature, read_input = self._view_signature(), self._projection_input()
+        epoch = index.catalog_revision, index.search_revision if signature[1] else None
+        if options.get('invalidate'):
+            self.entry_model.invalidate()
+        if signature != self._view_signature_at_build:
+            self._cancel_view_gestures()
+            self._set_location_interactive(False)
+        def read():
+            rows = {}
+            def direct(parent):
+                if parent not in rows:
+                    rows[parent] = storage.entries_of(parent)
+                return rows[parent]
+            return project_gallery(storage, direct, *read_input)
+        future = self._location_executor.submit(read)
+        self._location_future = future
+        state = index, signature, epoch, options
+        future.add_done_callback(lambda done: self.projection_read.emit(state, done))
+
+    def _apply_projection_read(self, state, future):
+        if future is not self._location_future:
+            return
+        self._location_future = None
+        index, signature, epoch, options = state
+        if index is not self.storage.index or signature != self._view_signature():
+            # The next debounce (if typing) or explicit refresh owns the view.
+            return
+        if getattr(self.storage, '_library_switching', False):
+            self._deferred_library_read = True
+            return
+        if epoch != (index.catalog_revision, index.search_revision if signature[1] else None):
+            self._request_projection(options)
+            return
+        try:
+            prepared = future.result()
+        except Exception as error:
+            if signature != self._view_signature_at_build:
+                self.clear_gallery()
+                self._entries = []
+                self._view_signature_at_build = None
+                self._reconcile_selection()
+                self._layout_position((None, 0))
+                self._update_placeholder()
+            self._set_location_interactive(True)
+            if not future.cancelled():
+                self.show_error(t('无法访问资源'), str(error))
+            return
+        self.refresh_content(**options, prepared=prepared)
+
+    def refresh_content(self, *, reason='', anchor=None, first_key=None, invalidate=False, location_anchor=None, fresh_rows=False, prepared=None):
         """Rebuild the entry list; `anchor` keeps one entry fixed on screen.
 
         `first_key` names the entry that changed: everything from its row on is
         relaid out, everything above it is reused.
         """
+        if prepared is None and self._requires_projection():
+            self._request_projection(dict(reason=reason, anchor=anchor, first_key=first_key,
+                                          invalidate=invalidate, location_anchor=location_anchor,
+                                          fresh_rows=fresh_rows))
+            return
         previous, self._location_future = self._location_future, None
         if previous is not None:
             previous.cancel()
@@ -1871,7 +1888,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.entry_model.validate_search_snapshots(self.storage.index)
         snapshot = self.entry_model.snapshots.get(signature) if old != signature else None
         self._display_mode = 'search' if self.search_keyword.strip() else ('resources' if self.content_scope_node() == ROOT else 'mixed')
-        if not fresh_rows and snapshot is not None and snapshot[0] is not None:
+        if prepared is not None:
+            self._entries = prepared
+        elif not fresh_rows and snapshot is not None and snapshot[0] is not None:
             self._entries = list(snapshot[0])
         else:
             self._entries = self._collect_entries()

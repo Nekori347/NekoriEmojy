@@ -1,4 +1,5 @@
 """Relative views are content scopes, never category navigation/disclosure."""
+from test_phase2_interaction import wait_until
 import json
 import time
 from pathlib import Path
@@ -117,6 +118,7 @@ def test_search_filters_sort_and_content_actions(hierarchy, monkeypatch):
     g._update_filter('is_static', True)
     g._toggle_tag('猫')
     g.set_content_sort('recent_added')
+    assert wait_until(lambda: g._location_future is None)
     assert {e['path'] for e in g._entries} == set(paths[:3])
     tab(g, 2)
     assert g.search_box.text() == '猫' and g.search_keyword == '猫'
