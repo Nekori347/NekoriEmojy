@@ -99,11 +99,11 @@ def test_background_membership_change_does_not_turn_noop_node_drop_into_sort(sur
     # Child is already last after the fixture's front-inserted resource batch.
     assert s.index.content(surface.parent)[-1]['id']==surface.child
     original=s.index.move_nodes;rid=s.index.resource(surface.paths[3])['id']
-    def concurrent_import(nodes,parent,position=None):
+    def concurrent_import(nodes,parent,position=None,**options):
         # Deterministic interleaving: another import committed after the UI's
         # old snapshot, before this operation acquired its SQLite transaction.
         s.index.add_membership(rid,parent,position=0)
-        return original(nodes,parent,position)
+        return original(nodes,parent,position,**options)
     monkeypatch.setattr(s.index,'move_nodes',concurrent_import)
     session=drag([surface.child],NODE_MIME)
     assert session.commit(DropTarget(INTO,MOVE,surface.parent,surface.parent),lambda *_:s.move_nodes([surface.child],surface.parent))
