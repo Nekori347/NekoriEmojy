@@ -107,7 +107,7 @@ class ImportCheckpoint:
     @staticmethod
     def resume_block_reason(header, units):
         if not header:
-            return '未找到可靠的恢复清单'
+            return '此任务没有可靠的恢复清单'
         if header.get('unsupported'):
             return '此任务需要重新提供来源，不能安全重放'
         if header.get('delete_after'):
@@ -123,7 +123,7 @@ class ImportCheckpoint:
             row=db.execute("SELECT payload FROM task_checkpoints WHERE task_id=? AND unit_id='' AND kind='import'",
                            (self.id,)).fetchone()
             if not row:
-                raise RecoveryWait('未找到可靠的恢复清单')
+                raise RecoveryWait('此任务没有可靠的恢复清单')
             header=json.loads(row[0])
             if resuming:
                 reason=self.resume_block_reason(header,self._read_units(db,self.id))
