@@ -712,24 +712,37 @@ class LibraryIndex:
     def move_resource_block(self, parent, resource_ids, *, anchor=None, after=False, fallback=None):
         """Resolve an existing mixed-stream drop and commit under the same write lock."""
         wanted = {('resource', identity) for identity in resource_ids}
-        if not wanted:
-            return False
+        return bool(self._move_content_blocks(((parent, wanted, anchor, after, fallback),)))
+
+    def move_content_blocks_to_edge(self, groups, *, front):
+        """Move selected resource and node occurrences in their own parent streams."""
+        return self._move_content_blocks(
+            (parent, set(wanted), None, False, 0 if front else None)
+            for parent, wanted in groups.items())
+
+    def _move_content_blocks(self, movements):
+        movements = tuple(move for move in movements if move[1])
+        if not movements:
+            return frozenset()
+        updates = {}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            positions = self._ordered_positions(db, parent)
-            if not wanted <= positions.keys():
-                return False  # An occurrence disappeared since the gesture began.
-            current = list(positions)
-            moving = [key for key in current if key in wanted]
-            remaining = [key for key in current if key not in wanted]
-            ordinal = next((i + int(after) for i, key in enumerate(current) if key[1] == anchor),
-                           len(current) if fallback is None else fallback)
-            slot = sum(key not in wanted for key in current[:max(0, ordinal)])
-            updated = remaining[:slot] + moving + remaining[slot:]
-            if updated == current:
-                return False
-            self._write_permutation(db, parent, positions, updated)
-            return True
+            for parent, wanted, anchor, after, fallback in movements:
+                positions = self._ordered_positions(db, parent)
+                if not wanted <= positions.keys():
+                    return frozenset()  # A selected occurrence disappeared; don't partially move.
+                current = list(positions)
+                moving = [key for key in current if key in wanted]
+                remaining = [key for key in current if key not in wanted]
+                ordinal = next((i + int(after) for i, key in enumerate(current) if key[1] == anchor),
+                               len(current) if fallback is None else fallback)
+                slot = sum(key not in wanted for key in current[:max(0, ordinal)])
+                updated = remaining[:slot] + moving + remaining[slot:]
+                if updated != current:
+                    updates[parent] = positions, updated
+            for parent, (positions, updated) in updates.items():
+                self._write_permutation(db, parent, positions, updated)
+        return frozenset(updates)
 
     def reorder_resources(self, parent_id, resource_ids):
         """Reorder only the resource slots, leaving interleaved child nodes in place."""

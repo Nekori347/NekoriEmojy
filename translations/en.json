@@ -800,6 +800,7 @@
   "重命名分类": "Rename category",
   "重命名分类…": "Rename category…",
   "重新扫描资源库，把路径失效的资源标记为 Missing；不会删除任何记录。": "Rescan files and mark missing emotes; no records are deleted.",
+  "找不到资源记录。": "The resource record could not be found.",
   "重新绑定失败": "Relink failed",
   "重新绑定成功": "Emote relinked",
   "重新绑定文件": "Relink file",

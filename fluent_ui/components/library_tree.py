@@ -434,9 +434,22 @@ class LibraryTree(QTreeWidget):
                 return found
         return None
 
-    def patch_nodes(self, node_ids, parent_id):
+    def sync_arranged_children(self, parent_id, moved_ids):
+        """Project one committed sibling-order change without rebuilding the tree."""
+        previous = [node['id'] for node in sorted(self._node_records.values(), key=lambda row: row['position'])
+                    if node['parent_id'] == parent_id]
+        siblings = self.storage.child_nodes(parent_id)
+        changed = self.display_sort == 'manual' and previous != [node['id'] for node in siblings]
+        if changed:
+            self.patch_nodes(moved_ids, parent_id, siblings=siblings, expand_parent=False)
+        self._node_records.update((row['id'], row) for row in siblings if row['id'] in self._node_records)
+        return changed
+
+    def patch_nodes(self, node_ids, parent_id, *, siblings=None, expand_parent=True):
         """Move existing tree items after the database commit; keep their renderers."""
         current = self.current_node_id
+        parent_item = None if parent_id == ROOT else self._find_item(parent_id)
+        parent_was_expanded = parent_item is not None and parent_item.isExpanded()
         selected = [item.data(0, Qt.UserRole) for item in self.selectedItems()]
         expanded = self._expanded_ids()
         moved = {}
@@ -453,19 +466,18 @@ class LibraryTree(QTreeWidget):
             moved[node_id] = item
             if node_id in self._node_records:
                 self._node_records[node_id]['parent_id'] = parent_id
-        parent_item = None if parent_id == ROOT else self._find_item(parent_id)
-        siblings = [node['id'] for node in self.storage.child_nodes(parent_id)]
-        for node_id in siblings:
-            item = moved.get(node_id)
+        rows = self.storage.child_nodes(parent_id) if siblings is None else siblings
+        for slot, node in enumerate(rows):
+            item = moved.get(node['id'])
             if item is None:
                 continue
-            slot = siblings.index(node_id)
             if parent_item is None:
                 self.insertTopLevelItem(slot, item)
             else:
                 parent_item.insertChild(slot, item)
-                parent_item.setExpanded(True)
             self._restore_expanded(item, expanded)
+        if parent_item is not None:
+            parent_item.setExpanded(expand_parent or parent_was_expanded)
         self._span_rows()
         self.blockSignals(False)
         self.select_node(current)

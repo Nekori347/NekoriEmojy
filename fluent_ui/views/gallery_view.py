@@ -2875,8 +2875,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             added, completed, changed_parents, icon_changed = self.storage.move_resources_to(
                 paths, node_id, copy=copy, sources=origins, position=position, detailed=True)
         except Exception as error:
+            from fluent_ui.components.drop_contract import current_drop_operation
+            if current_drop_operation() is not None:
+                raise  # A chosen deferred drop must record failure, not successful completion.
             self.show_error(t('分类操作未完成'), str(error))
-            return
+            return False
         self.selected_keys.difference_update(completed)
         self._shift_touched.difference_update(completed)
         if hasattr(self, '_shift_base'):
@@ -2897,6 +2900,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._commit_selection_visuals()
         if completed:
             self.show_success(t('分类已更新'), t('{value_0} 项').format(value_0=added), quiet=True)
+        return bool(completed)
 
     def _drag_from_entry(self, entry, path):
         self._selection_parents[path]=entry['_parent']
@@ -3146,16 +3150,27 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def _move_selection_extreme(self, front):
         if not self._manual_order_available():
-            return
+            return False
         grouped = {}
         for entry in self._structural_selection(self._selected_entries()):
-            grouped.setdefault(entry['_parent'], set()).add((entry['kind'],entry['id']))
-        for parent, ids in grouped.items():
-            stream = self.storage.entries_of(parent)
-            moving = [e for e in stream if (e['kind'],e['id']) in ids]
-            remaining = [e for e in stream if (e['kind'],e['id']) not in ids]
-            self.storage.set_content_order(parent, moving+remaining if front else remaining+moving)
-        self.refresh_content_incremental(reason='move_extreme')
+            grouped.setdefault(entry['_parent'], set()).add((entry['kind'], entry['id']))
+        try:
+            parents = self.storage.move_content_blocks_to_edge(grouped, front=front)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.show_error(t('无法排序'), str(error))
+            return False
+        if parents:
+            sidebar_changed = False
+            for parent in parents:
+                node_ids = [identity for kind, identity in grouped[parent] if kind == 'node']
+                if node_ids:
+                    sidebar_changed |= self.sidebar.tree.sync_arranged_children(parent, node_ids)
+            if sidebar_changed:
+                self.sidebar.icons.refresh()
+                self.sidebar._update_section_index()
+            self.refresh_content_incremental(reason='move_extreme', parents=parents,
+                                             counts={}, partial_counts=True)
+        return bool(parents)
 
     def _execute_batch_export(self):
         paths = self.get_selected_paths()
@@ -4738,9 +4753,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _apply_drop_action(self, paths, target, copy, sources, position, anchor=None):
         if not self._resource_drop_available(paths,target,sources):return False
         if not self._drop_order_exact(target):position=anchor=None
-        with self.storage.lock:
-            if anchor and anchor[1] in (INSERT_BEFORE,INSERT_AFTER,APPEND):
-                position = self._node_insert_index(target,anchor[0],anchor[1],set())
-            self.assign_resources(paths, target, copy=copy, position=position, sources=sources)
-        if hasattr(self, '_drop_action_menu'):
-            self._drop_action_menu.close()
+        try:
+            with self.storage.lock:
+                if anchor and anchor[1] in (INSERT_BEFORE,INSERT_AFTER,APPEND):
+                    position = self._node_insert_index(target,anchor[0],anchor[1],set())
+                return self.assign_resources(paths, target, copy=copy, position=position, sources=sources)
+        finally:
+            if hasattr(self, '_drop_action_menu'):
+                self._drop_action_menu.close()

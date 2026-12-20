@@ -427,6 +427,10 @@ class StorageService:
             self._drag_order_completed(changed, 'resource')
             return changed
 
+    def move_content_blocks_to_edge(self, groups, *, front):
+        with self.lock:
+            return self.index.move_content_blocks_to_edge(groups, front=front)
+
     def _drag_order_active(self,kind):
         if not self.config.get('reorder_sound_enabled',False):return False
         from fluent_ui.components.drop_contract import current_drop_operation,RESOURCE_MIME,NODE_MIME,TAG_MIME,MOVE
