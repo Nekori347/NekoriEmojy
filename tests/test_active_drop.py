@@ -32,6 +32,7 @@ def test_bidirectional_tag_drop_reaches_real_surfaces(tmp_path, monkeypatch):
     from fluent_ui import visual
     from fluent_ui.components.drop_contract import RESOURCE_MIME, TAG_MIME
     from fluent_ui.views.gallery_view import GalleryInterface
+    from test_phase2_interaction import wait_until
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv('NEKORI_APP_DATA', str(tmp_path/'app'))
@@ -62,7 +63,7 @@ def test_bidirectional_tag_drop_reaches_real_surfaces(tmp_path, monkeypatch):
         # A resource and a selected resource block land on the actual chip.
         _drop(flow, chip, RESOURCE_MIME, [paths[0]])
         _drop(flow, chip, RESOURCE_MIME, paths[1:])
-        assert all('First' in storage.get_image_keywords(path) for path in paths)
+        assert wait_until(lambda: all('First' in storage.get_image_keywords(path) for path in paths))
 
         # A tag and a selected tag block land on a virtual Gallery card via
         # the grid and viewport, the actual QWidget drop receivers.
@@ -73,9 +74,9 @@ def test_bidirectional_tag_drop_reaches_real_surfaces(tmp_path, monkeypatch):
         viewport_point = gallery.grid_container.mapTo(gallery.scroll_area.viewport(),
                                                       gallery.renderer.index.rects[1].center())
         _drop(gallery.scroll_area.viewport(), viewport_point, TAG_MIME, ['Third', 'Fourth'])
-        assert 'Second' in storage.get_image_keywords(first_entry_path)
-        assert all({'Third', 'Fourth'} <= set(storage.get_image_keywords(path).split())
-                   for path in paths[1:])
+        assert wait_until(lambda: 'Second' in storage.get_image_keywords(first_entry_path)
+                          and all({'Third', 'Fourth'} <= set(storage.get_image_keywords(path).split())
+                                  for path in paths[1:]))
     finally:
         gallery.focus_timer.stop()
         gallery.close()
@@ -109,6 +110,7 @@ def test_tree_icon_tag_reorder_and_compact_presentation(tmp_path, monkeypatch):
     from fluent_ui.components.drop_contract import NODE_MIME, TAG_MIME
     from fluent_ui.components.section_index import SortProjection
     from fluent_ui.views.gallery_view import GalleryInterface
+    from test_phase2_interaction import wait_until
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv('NEKORI_APP_DATA', str(tmp_path/'app'))
@@ -182,6 +184,7 @@ def test_tree_icon_tag_reorder_and_compact_presentation(tmp_path, monkeypatch):
             assert gallery.tag_model.create(name) is None
         gallery._rebuild_tag_panel()
         flow = gallery.tag_panel.flow
+        assert wait_until(lambda: len(flow._rects) == 3)
         _drop(flow, flow._rects[0].topLeft()+QPoint(3, 3), TAG_MIME, ['Three', 'Two'])
         assert gallery.tag_model.order()[:3] == ['Two', 'Three', 'One']
         gallery.tag_panel.set_sort(SortProjection.A_Z)

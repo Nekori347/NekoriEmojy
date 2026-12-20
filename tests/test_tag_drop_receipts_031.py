@@ -1,12 +1,13 @@
 """Qt drop receivers must report the actual tag operation outcome."""
 import json
 import sqlite3
+from time import monotonic
 
 import pytest
 
 from test_phase2_interaction import surface, settle, wait_until
 
-from PySide6.QtCore import QPointF, Qt, QMimeData
+from PySide6.QtCore import QPointF, Qt, QMimeData, QTimer
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import QApplication
 
@@ -15,6 +16,14 @@ from fluent_ui.components.drop_contract import (
     DragOperation, RESOURCE_MIME, TAG_MIME, prepare_drag,
 )
 from services import send_sound
+
+
+@pytest.fixture
+def tag_surface(surface):
+    yield surface
+    lane = getattr(surface.storage, "interactive_writes", None)
+    if lane is not None:
+        lane.close()
 
 
 def _dispatch(widget, point, mime_type, values):
@@ -40,8 +49,8 @@ def _dispatch(widget, point, mime_type, values):
     if (outcome != 'cancelled' or entry in ('tree', 'icon', 'category'))
     and (outcome != 'rejected' or entry != 'chip')
 ])
-def test_tag_drop_receipt_matches_real_write(surface, monkeypatch, entry, outcome):
-    s = surface
+def test_tag_drop_receipt_matches_real_write(tag_surface, monkeypatch, entry, outcome):
+    s = tag_surface
     g = s.g
     tag = 'AuditTag'
     assert g.tag_model.create(tag) is None
@@ -70,12 +79,9 @@ def test_tag_drop_receipt_matches_real_write(surface, monkeypatch, entry, outcom
         affected = s.paths
     elif entry in ('category', 'image'):
         i, item = next((i, row) for i, row in enumerate(g._entries)
-                       if (row['kind'] == 'node' and row['id'] == s.child)
+                       if (entry == 'category' and row['kind'] == 'node' and row['id'] == s.child)
                        or (entry == 'image' and row['kind'] == 'resource'
                            and row['path'] == s.paths[0]))
-        if entry == 'image' and item['kind'] != 'resource':
-            i, item = next((i, row) for i, row in enumerate(g._entries)
-                           if row['kind'] == 'resource' and row['path'] == s.paths[0])
         assert item['kind'] == ('node' if entry == 'category' else 'resource')
         widget, point = g.grid_container, g.renderer.index.rects[i].center()
         affected = [s.paths[3] if entry == 'category' else s.paths[0]]
@@ -90,16 +96,22 @@ def test_tag_drop_receipt_matches_real_write(surface, monkeypatch, entry, outcom
     if outcome == 'unchanged':
         s.storage.apply_tags(affected, [tag])
 
-    writes = []
-    apply = s.storage.apply_tags
+    index = s.storage.index
+    if outcome == 'failed':
+        with index.connect(search=False) as db:
+            db.execute("CREATE TRIGGER test_tag_rollback BEFORE UPDATE OF tags ON resources "
+                       "WHEN NEW.tags LIKE '%AuditTag%' BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+    attempts = []
+    apply = index.edit_tags
 
-    def apply_tags(resources, tags, mode):
-        writes.append((resources, tags, mode))
-        if outcome == 'failed':
-            raise sqlite3.OperationalError('synthetic tag write error')
-        return apply(resources, tags, mode)
+    def edit_tags(*args, **kwargs):
+        attempts.append(kwargs)
+        return apply(*args, **kwargs)
 
-    monkeypatch.setattr(s.storage, 'apply_tags', apply_tags)
+    monkeypatch.setattr(index, 'edit_tags', edit_tags)
+    changes = []
+    s.storage.tags_changed.connect(changes.append)
+    revision = index.catalog_revision
     refreshes = []
     refresh = g.refresh_content_incremental
 
@@ -111,9 +123,14 @@ def test_tag_drop_receipt_matches_real_write(surface, monkeypatch, entry, outcom
     mime_type = RESOURCE_MIME if entry == 'chip' else TAG_MIME
     payload = affected if entry == 'chip' else ['StaleTag' if outcome == 'rejected' else tag]
     operation, accepted = _dispatch(widget, point, mime_type, payload)
-    assert operation.state == outcome
-    assert accepted is (outcome in ('committed', 'unchanged'))
-    assert len(writes) == int(outcome not in ('cancelled', 'rejected'))
+    queued = outcome not in ('cancelled', 'rejected')
+    assert operation.state == ('awaiting_write' if queued else outcome)
+    assert accepted is queued
+    assert not changes and not refreshes and not sounds
+    assert wait_until(lambda: operation.state == outcome)
+    assert len(attempts) == int(queued)
+    assert changes == ([frozenset([tag])] if outcome == 'committed' else [])
+    assert index.catalog_revision == revision + (outcome == 'committed')
     assert len(confirm) == int(entry in ('tree', 'icon', 'category') and outcome != 'rejected')
     assert len(errors) == int(outcome == 'failed')
     assert len(sounds) == int(outcome == 'committed')
@@ -128,3 +145,61 @@ def test_legacy_notification_only_drop_still_accepts_none():
     assert operation.complete(lambda: notifications.append('files_dropped'))
     assert operation.state == 'committed'
     assert notifications == ['files_dropped']
+
+@pytest.mark.parametrize('disposition', ['commit', 'cancel', 'tag_removed', 'scope_changed'])
+def test_category_tag_write_under_lock_keeps_qt_responsive(tag_surface, monkeypatch, disposition):
+    s = tag_surface
+    g = s.g
+    g.tag_model.create('AuditTag')
+    monkeypatch.setattr(dialogs, 'confirm', lambda *args, **kwargs: True)
+    monkeypatch.setattr(g, 'show_error', lambda *args: None)
+    tree = g.sidebar.tree
+    node = tree._find_item(s.parent)
+    tree.scrollToItem(node)
+    settle(s.app)
+    point = tree.visualItemRect(node).center()
+    ticks = []
+    heartbeat = QTimer()
+    heartbeat.timeout.connect(lambda: ticks.append(monotonic()))
+    heartbeat.start(10)
+    # Use rollback in a finally block even if a receiver assertion fails.
+    blocker = sqlite3.connect(str(s.storage.index.path), timeout=1, check_same_thread=False)
+    blocker.execute('BEGIN IMMEDIATE')
+    breaker = None
+    try:
+        # Even if a future regression made the write synchronous, SQLite would
+        # see a release after ~650ms instead of blocking the runner for 30s.
+        from threading import Timer
+        breaker = Timer(.65, blocker.rollback)
+        breaker.daemon = True
+        breaker.start()
+        before = monotonic()
+        op, accepted = _dispatch(tree.viewport(), point, TAG_MIME, ['AuditTag'])
+        elapsed = monotonic() - before
+        breaker.cancel()
+        assert elapsed < .4
+        assert accepted and op.state == 'awaiting_write'
+        assert wait_until(lambda: len(ticks) >= 6 and op.state == 'awaiting_write')
+        assert 'AuditTag' not in s.storage.resource_of(s.paths[0])['tags']
+        if disposition == 'cancel':
+            op.cancel('test_while_waiting')
+            assert op.state == 'awaiting_write'
+            assert wait_until(lambda: op.state == 'cancelled')
+        elif disposition == 'tag_removed':
+            tag_order = json.dumps([name for name in g.tag_model.names() if name != 'AuditTag'])
+            blocker.execute("UPDATE library_meta SET value=? WHERE key='tag_order'", (tag_order,))
+        elif disposition == 'scope_changed':
+            resource_id = s.storage.resource_of(s.paths[3])['id']
+            blocker.execute("DELETE FROM content WHERE parent_id=? AND resource_id=?",
+                            (s.child, resource_id))
+        blocker.commit()
+    finally:
+        if breaker is not None:
+            breaker.cancel()
+            breaker.join()
+        blocker.close()
+        heartbeat.stop()
+    result = {'commit': 'committed', 'cancel': 'cancelled', 'tag_removed': 'rejected',
+              'scope_changed': 'rejected'}[disposition]
+    assert wait_until(lambda: op.state == result)
+    assert ('AuditTag' in s.storage.resource_of(s.paths[0])['tags']) is (disposition == 'commit')

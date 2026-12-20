@@ -686,11 +686,7 @@ class StorageService:
     def resources_in_subtree(self, node_id):
         """Unique resources for a committed category operation, one query."""
         with self.index.connect() as db:
-            rows = db.execute(
-                "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL "
-                "SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id) "
-                "SELECT DISTINCT r.* FROM resources r JOIN content c ON c.resource_id=r.id "
-                "JOIN tree t ON c.parent_id=t.id", (node_id,)).fetchall()
+            rows = self.index.subtree_resources(db, node_id)
         return [dict(row) for row in rows]
 
     def count_tags(self, tag_texts):
@@ -700,7 +696,7 @@ class StorageService:
                 counts[tag] = counts.get(tag, 0) + 1
         return counts
 
-    def _commit_tags(self, transform, **kwargs):
+    def _write_tag_edit(self, index, transform, **kwargs):
         changed_names = set()
 
         def record_delta(old):
@@ -709,9 +705,16 @@ class StorageService:
                 changed_names.update(set(self.parse_tags(old)) ^ set(self.parse_tags(new)))
             return new
 
-        changed_ids = self.index.edit_tags(record_delta, **kwargs)
+        changed_ids = index.edit_tags(record_delta, **kwargs)
+        return changed_ids, frozenset(changed_names)
+
+    def publish_tag_edit(self, changed_ids, changed_names):
         if changed_ids and changed_names:
-            self.tags_changed.emit(frozenset(changed_names))
+            self.tags_changed.emit(changed_names)
+
+    def _commit_tags(self, transform, **kwargs):
+        changed_ids, changed_names = self._write_tag_edit(self.index, transform, **kwargs)
+        self.publish_tag_edit(changed_ids, changed_names)
         return changed_ids
 
     def rename_tag(self, old, new, *, order=None):
@@ -742,13 +745,11 @@ class StorageService:
 
         return self._commit_tags(remove, order=order)
 
-    def edit_resource_tags(self, resources, *, add=(), remove=(), replace=None):
-        """One commit for the whole selection, including mixed dialog edits."""
-        resources = tuple(dict.fromkeys(resources))
+    def _tag_edit_transform(self, add=(), remove=(), replace=None):
         additions = self.parse_tags(self.serialize_tags(add))
         removals = set(self.parse_tags(self.serialize_tags(remove)))
-        if not resources or (not additions and not removals and replace is None):
-            return ()
+        if not additions and not removals and replace is None:
+            return None
         replacement = self.serialize_tags(replace) if replace is not None else None
 
         def apply(current):
@@ -759,7 +760,21 @@ class StorageService:
             after.extend(tag for tag in additions if tag not in before and tag not in removals)
             return current if after == before else self.serialize_tags(after)
 
+        return apply
+
+    def edit_resource_tags(self, resources, *, add=(), remove=(), replace=None):
+        """One commit for the whole selection, including mixed dialog edits."""
+        resources = tuple(dict.fromkeys(resources))
+        apply = self._tag_edit_transform(add, remove, replace)
+        if not resources or apply is None:
+            return ()
         return self._commit_tags(apply, resources=resources)
+
+    def write_queued_tag_drop(self, index, cancelled, resource_ids, tags, *, subtree=None):
+        """Worker side only. The GUI publishes the committed delta afterward."""
+        apply = self._tag_edit_transform(add=tags)
+        return self._write_tag_edit(index, apply, resources=resource_ids,
+                                    cancelled=cancelled, known_tags=tags, subtree=subtree)
 
     def apply_tags(self, filepaths, tags, mode="add"):
         """Accept resource IDs or legacy paths; return only changed resource IDs."""

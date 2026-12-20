@@ -8,6 +8,7 @@ from services.i18n import t, bind_text, translated
 import json
 import os
 import sqlite3
+from concurrent.futures import CancelledError
 from bisect import bisect_right
 from time import time_ns
 
@@ -2214,12 +2215,74 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def apply_tag_to_paths(self, paths, tag):
         """A resource dropped onto a tag: add the relation, then refresh."""
-        receipt, changed_ids = self._commit_tag_selection(paths, [tag])
-        if changed_ids:
+        def report(changed_ids):
             self.show_success(t('标签已更新'),
                               t('已为 {value_0} 项表情添加标签「{value_1}」').format(
                                   value_0=len(changed_ids), value_1=tag), quiet=True)
-        return receipt
+
+        tags = [tag] if tag in self.tag_model.names() else []
+        return self._submit_tag_drop(paths, tags, 'apply_tag', report=report)
+
+    def _submit_tag_drop(self, resources, tags, reason, *, subtree=None, report=None):
+        operation = current_drop_operation()
+        if operation is None:
+            receipt, ids = self._commit_resource_tags(resources, tags, reason)
+            if report and ids:
+                report(ids)
+            return receipt
+        if not tags:
+            return DropReceipt.REJECTED
+        if not resources:
+            return DropReceipt.UNCHANGED
+
+        from services.interactive_write import interactive_writes
+        from services.library_index import StaleTagDrop
+
+        storage = self.storage
+        try:
+            identities = tuple(resources if subtree is not None else storage.index.resource_ids(resources))
+        except (OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return DropReceipt.FAILED
+        if not all(identities):
+            return DropReceipt.REJECTED
+        tags = tuple(tags)
+
+        def work(index, cancelled):
+            return storage.write_queued_tag_drop(index, cancelled, identities, tags, subtree=subtree)
+
+        def finished(value, error):
+            if isinstance(error, CancelledError):
+                operation.complete(lambda: DropReceipt.CANCELLED)
+                return
+            if isinstance(error, StaleTagDrop):
+                operation.complete(lambda: DropReceipt.REJECTED)
+                self.show_error(t('操作未完成'), t('来源已改变，无法安全继续'))
+                return
+            if error is not None:
+                operation.complete(lambda: DropReceipt.FAILED)
+                self.show_error(t('操作未完成'), str(error))
+                return
+            changed_ids, changed_names = value
+            if not changed_ids:
+                operation.complete(lambda: DropReceipt.UNCHANGED)
+                return
+            operation.complete(lambda: DropReceipt.COMMITTED)
+            storage.publish_tag_edit(changed_ids, changed_names)
+            try:
+                self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
+            except (OSError, sqlite3.Error) as error:
+                # The database already committed; a failing projection cannot
+                # change that receipt or invite the user to re-apply the edit.
+                self.show_error(t('操作未完成'), str(error))
+            if report:
+                report(changed_ids)
+
+        cancel = interactive_writes(storage).submit(work, finished)
+        if cancel is None:
+            return DropReceipt.REJECTED
+        operation.defer_write(cancel)
+        return True
 
     def _commit_tag_selection(self, resource_ids, tag_ids):
         names = set(self.tag_model.names())
@@ -2253,7 +2316,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         operation = current_drop_operation()
         if operation is not None and operation.state != 'committing':
             return DropReceipt.CANCELLED
-        return self._commit_resource_tags([record['id'] for record in records], tags, 'category_tags')[0]
+        return self._submit_tag_drop([record['id'] for record in records], tags,
+                                     'category_tags', subtree=node_id)
 
     def _commit_tag_drop(self, target, tags):
         if target.effect == APPLY_TAG_TO_SUBTREE:
@@ -2261,8 +2325,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         entry = next((entry for entry in self._entries if entry['kind'] == 'resource' and entry['id'] == target.target_id), None)
         if entry is None:
             return DropReceipt.REJECTED
-        paths = self.get_selected_paths() if self._entry_key(entry) in self.selected_keys else [entry['path']]
-        return self._commit_tag_selection(paths, tags)[0]
+        if self._entry_key(entry) in self.selected_keys:
+            resources = [row['id'] for row in self._selected_entries() if row['kind'] == 'resource']
+        else:
+            resources = [entry['id']]
+        names = set(self.tag_model.names())
+        tags = [name for name in dict.fromkeys(tags) if name in names]
+        return self._submit_tag_drop(resources, tags, 'apply_tag')
 
     def _rebuild_category_tabs(self, title, *, nodes=None):
         self.tab_row.setVisible(True)

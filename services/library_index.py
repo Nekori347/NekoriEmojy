@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import uuid
+from concurrent.futures import CancelledError
 from threading import Lock, RLock
 import math
 from contextlib import contextmanager
@@ -35,6 +36,10 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
     THEN NOT COALESCE(json_extract(metadata_json,'$.animation.v')=1 AND
                       json_type(metadata_json,'$.animation.animated') IN ('true','false'),0)
     ELSE 1 END"""
+
+
+class StaleTagDrop(ValueError):
+    """The queued edit no longer matches the tag or scope the user chose."""
 
 
 class CategoryPromotionConflict(ValueError):
@@ -1047,20 +1052,44 @@ class LibraryIndex:
                    "WHERE value!=excluded.value",
                    (json.dumps(names, ensure_ascii=False),))
 
-    def edit_tags(self, transform, *, resources=None, order=None):
-        """Commit a tag edit and optional manual order together; return actual resource IDs."""
+    @staticmethod
+    def subtree_resources(db, node_id):
+        return db.execute(
+            "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL "
+            "SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id) "
+            "SELECT DISTINCT r.* FROM resources r JOIN content c ON c.resource_id=r.id "
+            "JOIN tree t ON c.parent_id=t.id", (node_id,)).fetchall()
+
+    def edit_tags(self, transform, *, resources=None, order=None, cancelled=None,
+                  known_tags=(), subtree=None):
+        """Commit one tag edit; queued drops revalidate the user-approved target."""
+        from services.index_transaction import begin_interactive
         changed = []
         with self.connect(search=False) as db:
-            db.execute('BEGIN IMMEDIATE')
+            begin_interactive(db, cancelled)
+            if known_tags:
+                row = db.execute("SELECT value FROM library_meta WHERE key='tag_order'").fetchone()
+                ordered = json.loads(row[0]) if row else []
+                if not isinstance(ordered, list) or not set(known_tags).issubset(ordered):
+                    raise StaleTagDrop()
+            if subtree is not None:
+                current = {row['id'] for row in self.subtree_resources(db, subtree)}
+                if current != set(resources):
+                    raise StaleTagDrop()
             if resources is None:
                 rows = db.execute("SELECT id,tags FROM resources WHERE tags!=''").fetchall()
             else:
                 rows = []
                 seen = set()
                 for value in resources:
-                    row = self._resource_row(db, value)
-                    if row is None:
-                        raise KeyError(value)
+                    if known_tags:
+                        row = db.execute("SELECT id,tags FROM resources WHERE id=?", (value,)).fetchone()
+                        if row is None:
+                            raise StaleTagDrop()
+                    else:
+                        row = self._resource_row(db, value)
+                        if row is None:
+                            raise KeyError(value)
                     if row['id'] not in seen:
                         seen.add(row['id'])
                         rows.append(row)
@@ -1072,6 +1101,9 @@ class LibraryIndex:
                     changed.append(row['id'])
             if order is not None:
                 self._store_tag_order(db, order)
+            if cancelled is not None and cancelled.is_set():
+                # Roll back the entire edit, including any rows already updated.
+                raise CancelledError()
         if changed:
             self._advance_revisions('catalog')
         return tuple(changed)
