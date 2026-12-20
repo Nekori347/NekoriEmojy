@@ -21,21 +21,21 @@ def test_contended_admission_durable_before_native_worker(queue_lab, tmp_path, m
     app, st, q, wait = queue_lab
     st.desktop_imports = q
     node = st.create_node('Target')
-    locked, released = Event(), Event()
+    path = sources(tmp_path, 1)[0]
+    locked, allow_release = Event(), Event()
     def writer():
         with st.index.connect(search=False) as db:
             db.execute('BEGIN IMMEDIATE')
+            acquired=monotonic()
             locked.set()
-            sleep(.650)
-        released.set()
+            if not allow_release.wait(10):
+                return  # Bound teardown even if a setup assertion fails.
+            sleep(max(0,.650-(monotonic()-acquired)))
     thread = Thread(target=writer)
-    thread.start()
-    assert locked.wait(2)
-    path = sources(tmp_path, 1)[0]
     stops = []
     def durable(*args, **kwargs):
         probes = ImportCheckpoint.discover(st.index)
-        stops.append((released.is_set(), probes))
+        stops.append((allow_release.is_set(), probes))
         return constructor(*args, **kwargs)
     constructor = ImportThread.__init__
     monkeypatch.setattr(ImportThread, '__init__', durable)
@@ -44,15 +44,18 @@ def test_contended_admission_durable_before_native_worker(queue_lab, tmp_path, m
     heartbeat.setInterval(10)
     heartbeat.timeout.connect(lambda: ticks.append(monotonic()))
     heartbeat.start()
-    started = monotonic()
-    rid = q.submit([path], ImportTarget(node,0), object())
+    thread.start()
     try:
+        assert locked.wait(2)
+        started = monotonic()
+        rid = q.submit([path], ImportTarget(node,0), object())
         assert monotonic() - started < .25
         assert q.busy and q.worker is None
         assert busy_reason(SimpleNamespace(storage=st))
         wait(lambda: len(ticks)>=12)
-        assert not released.is_set() and not stops
+        assert thread.is_alive() and not allow_release.is_set() and not stops
         assert not ImportCheckpoint.discover(st.index)
+        allow_release.set()
         wait(lambda: q.requests[rid].state=='completed' and q.worker is None)
         assert len(stops)==1 and stops[0][0]
         assert list(stops[0][1]) == [(rid, dict(sources=[str(Path(path).absolute())],
@@ -60,6 +63,7 @@ def test_contended_admission_durable_before_native_worker(queue_lab, tmp_path, m
         assert len(st.index.content(node))==1
         assert not ImportCheckpoint.discover(st.index) and not q.busy
     finally:
+        allow_release.set()
         heartbeat.stop()
         thread.join(2)
 
