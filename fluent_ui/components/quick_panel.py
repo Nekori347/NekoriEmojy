@@ -171,11 +171,13 @@ class QuickPanel(QWidget, CatalogPreviewSource):
     def set_target_hwnd(self, hwnd):
         self.send_target_service.remember(hwnd)
 
-    def _availability_changed(self, path, status):
+    def _availability_changed(self, changes):
         self._cached_query = self._cached_results = None
+        by_path = {path: status for _, path, status in changes}
         affected = False
         for card in self._all_card_widgets:
-            if card.image_path == path:
+            if card.image_path in by_path:
+                status = by_path[card.image_path]
                 card.set_thumbnail_source_stamp(None)
                 affected = True
                 card.setProperty('state', status)

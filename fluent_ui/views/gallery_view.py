@@ -3241,12 +3241,14 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         return ActionContext.build(self.storage, self.get_selected_paths() if paths is None else paths,
                                    self.content_scope_node(), revalidate=revalidate)
 
-    def _availability_changed(self, path, status):
-        self.renderer.loader.invalidate([path])
+    def _availability_changed(self, changes):
+        self.renderer.loader.invalidate([path for _, path, _ in changes])
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
-        self.refresh_content_incremental(reason='availability', paths=[path], parents=set())
+        # The model accepts resource IDs as well as paths; IDs avoid path scans.
+        self.refresh_content_incremental(
+            reason='availability', paths=[identity for identity, _, _ in changes], parents=set())
 
     def _copy_paths(self, paths):
         if ActionPolicy.enabled('copy_path', self._action_context(paths)):

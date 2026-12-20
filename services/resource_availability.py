@@ -21,7 +21,7 @@ def resource_file_present(path):
 
 
 class ResourceAvailability(QObject):
-    changed = Signal(str, str)  # absolute path, normal / missing
+    changed = Signal(object)  # committed tuple of (resource ID, absolute path, status)
     scan_failed = Signal(str)
 
     def __init__(self, index):
@@ -86,7 +86,7 @@ class ResourceAvailability(QObject):
                         and current['status'] == 'normal'):
                     return current['id']
                 return None
-            self.changed.emit(path, status)
+            self.changed.emit(((record['id'], path, status),))
         return record['id'] if status == 'normal' else None
 
     def refresh(self):
@@ -107,6 +107,6 @@ class ResourceAvailability(QObject):
             for status, identity, relative, original, path in changes:
                 if db.execute('UPDATE resources SET status=? WHERE id=? AND relative_path=? AND status=?',
                               (status, identity, relative, original)).rowcount:
-                    committed.append((path, status))
-        for path, status in committed:
-            self.changed.emit(path, status)
+                    committed.append((identity, path, status))
+        if committed:
+            self.changed.emit(tuple(committed))
