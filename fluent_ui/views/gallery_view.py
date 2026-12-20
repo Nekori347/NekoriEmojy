@@ -134,6 +134,7 @@ class ImportThread(QThread):
         self.target_node = target_node or ALL_RESOURCES
         self.insert_position = insert_position
         self.delete_after = delete_after
+        self.inbox_sources = {}; self.inbox_skipped = set()
         import threading
         self.cancel_event=threading.Event();self.job_id='';self.duplicate_resolver=None
         self.result_paths=[];self.errors=[];self.cancelled_count=0
@@ -149,10 +150,20 @@ class ImportThread(QThread):
 
     def cancel(self):self.cancel_event.set()
 
+    def _inbox_source_matches(self, source):
+        if source not in self.inbox_sources:
+            return True
+        from services.inbox_source import inbox_stamp
+        return inbox_stamp(source) == self.inbox_sources[source]
+
+    def _discard_imported_source(self, source):
+        if self.delete_after and isinstance(source, str) and os.path.isfile(source) and self._inbox_source_matches(source):
+            os.remove(source)
+
     def _handle_failed_import(self, filepath):
         import shutil
         from datetime import datetime
-        if self.delete_after and os.path.exists(filepath):
+        if self.delete_after and os.path.exists(filepath) and self._inbox_source_matches(filepath):
             abs_filepath = os.path.normcase(os.path.abspath(filepath))
             abs_inbox = os.path.normcase(os.path.abspath(self.storage.inbox_dir))
             if abs_filepath.startswith(abs_inbox) and not abs_filepath.startswith(
@@ -296,6 +307,8 @@ class ImportThread(QThread):
                     self.recovery_waiting=str(exc);break
             temporary=None;pending_before=len(pending);paths_before=len(self.result_paths)
             try:
+                if isinstance(source, str) and not self._inbox_source_matches(source):
+                    raise ImportSkipped()
                 if not unit:
                     position=self.storage.index.insertion_slot(self.target_node,before)
                     target=ImportTarget(self.target_node,position)
@@ -338,7 +351,7 @@ class ImportThread(QThread):
                     self.errors.extend(result.errors.values())
                     if unit and result.errors:self.recovery.mark(unit,state='failed')
                     if result.errors:self._handle_failed_import(source)
-                    elif self.delete_after and not result.cancelled and len(pending)==pending_before and os.path.isfile(source):os.remove(source)
+                    elif not result.cancelled and len(pending)==pending_before:self._discard_imported_source(source)
                 if unit and len(self.result_paths)>paths_before:
                     # register() committed the receipt; mirror it for this run's
                     # next sibling slot, including an initially empty category.
@@ -373,7 +386,12 @@ class ImportThread(QThread):
                     unit=self.recovery.units[candidate.checkpoint[1]] if self.recovery and candidate.checkpoint else None
                     if decision=='skip':
                         self.cancelled_count+=1
+                        if isinstance(candidate.source, str) and candidate.source in self.inbox_sources:
+                            self.inbox_skipped.add(candidate.source)
                         if unit:self.recovery.mark(unit,state='skipped')
+                        continue
+                    if isinstance(candidate.source, str) and not self._inbox_source_matches(candidate.source):
+                        self.cancelled_count+=1
                         continue
                     if unit:
                         self.recovery.validate(unit)
@@ -392,7 +410,7 @@ class ImportThread(QThread):
                         self.result_paths.append(saved);skipped_count+=int(duplicate);saved_count+=int(not duplicate)
                         self.new_resource_count+=int(not duplicate)
                         self.kept_count+=int(decision=='keep' and not duplicate)
-                        if self.delete_after and isinstance(candidate.source,str) and os.path.isfile(candidate.source):os.remove(candidate.source)
+                        self._discard_imported_source(candidate.source)
                     except InterruptedError:break
                     except RecoveryWait as exc:self.recovery_waiting=str(exc);break
                     except Exception as exc:
@@ -4315,51 +4333,42 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._check_inbox()
 
     def _check_inbox(self):
-        if self._inbox_scanning:
+        if self._inbox_scanning or getattr(self.storage, '_library_switching', False):
             return
         import time
+        from services.inbox_source import inbox_stamp
         current_time = time.time()
         if current_time - self._last_cleanup_time > CLEANUP_THROTTLE_HOURS * 3600:
             self._last_cleanup_time = current_time
             self._cleanup_failed_inbox()
-        if not os.path.exists(self.storage.inbox_dir):
+        pending = {}
+        present = set()
+        try:
+            with os.scandir(self.storage.inbox_dir) as entries:
+                for entry in entries:
+                    if not entry.name.lower().endswith(self.storage.SUPPORTED_FORMATS):
+                        continue
+                    present.add(entry.path)
+                    if entry.path in self.imports._inbox_claims:
+                        continue
+                    stamp = inbox_stamp(entry.path)
+                    if self.imports.inbox_candidate(entry.path, stamp):
+                        pending[entry.path] = stamp
+        except OSError:
             return
-        self._inbox_scanning = True
-        pending_files = []
-        for filename in os.listdir(self.storage.inbox_dir):
-            filepath = os.path.join(self.storage.inbox_dir, filename)
-            if not os.path.isfile(filepath):
-                continue
-            if not filename.lower().endswith(self.storage.SUPPORTED_FORMATS):
-                continue
-            try:
-                with open(filepath, 'a'):
-                    pass
-            except Exception:
-                continue
-            pending_files.append(filepath)
-        if not pending_files:
-            self._inbox_scanning = False
-            return
-        initial_sizes = {}
-        for filepath in pending_files:
-            try:
-                initial_sizes[filepath] = os.path.getsize(filepath)
-            except FileNotFoundError:
-                pass
-        QTimer.singleShot(1000, lambda: self._verify_and_import_inbox(initial_sizes))
+        self.imports.prune_inbox_skips(present)
+        if pending:
+            self._inbox_scanning = True
+            QTimer.singleShot(1000, self, lambda: self._verify_and_import_inbox(pending))
 
-    def _verify_and_import_inbox(self, initial_sizes):
-        ready_files = []
-        for filepath, size1 in initial_sizes.items():
-            try:
-                if os.path.getsize(filepath) == size1 and size1 > 0:
-                    ready_files.append(filepath)
-            except FileNotFoundError:
-                pass
-        if ready_files:
-            self._start_background_import(ready_files, delete_after=True, silent=True)
+    def _verify_and_import_inbox(self, pending):
+        from services.inbox_source import inbox_stamp
         self._inbox_scanning = False
+        if getattr(self.storage, '_library_switching', False) or self.imports._closing:
+            return
+        ready = {path:stamp for path,stamp in pending.items() if inbox_stamp(path) == stamp}
+        if ready:
+            self.imports.submit_inbox(ready, self)
 
     def _cleanup_failed_inbox(self):
         if not os.path.exists(self.storage.inbox_failed_dir):

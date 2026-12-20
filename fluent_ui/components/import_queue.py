@@ -43,6 +43,7 @@ class ImportRequest:
     stop_receipt:object=None
     stop_recovery_only:bool=False
     recovery_reason:str=''
+    inbox_sources:dict=field(default_factory=dict)
 
 
 class ImportQueue(QObject):
@@ -57,6 +58,9 @@ class ImportQueue(QObject):
         super().__init__(parent);self.storage=storage;self.requests={};self.waiting=deque();self.worker=None
         self.current=None;self._closing=False;self._decisions={};self._dialogs={}
         self._pending_batches={}
+        self._inbox_claims={}
+        self._inbox_skips={}
+        self.changed.connect(self._release_inbox_sources)
         self._quit_deferred=False
         self._admission=ThreadPoolExecutor(max_workers=1,thread_name_prefix='import-admission')
         self._pending_io={}
@@ -123,7 +127,38 @@ class ImportQueue(QObject):
                 'local_file' if isinstance(source,str) else 'unknown') for source in sources}
         return next(iter(kinds)) if len(kinds)==1 else 'mixed' if kinds else 'unknown'
 
-    def submit(self,sources,target,owner,*,delete_after=False,operation=None,kind='import',background=False,source_kind=None):
+    def inbox_candidate(self, path, stamp):
+        return stamp is not None and path not in self._inbox_claims and self._inbox_skips.get(path) != stamp
+
+    def prune_inbox_skips(self, present):
+        for path in self._inbox_skips.keys() - present:
+            del self._inbox_skips[path]
+
+    def submit_inbox(self, sources, owner):
+        sources = {path:stamp for path,stamp in sources.items() if self.inbox_candidate(path, stamp)}
+        if not sources:
+            return None
+        rid = self.submit(sources, ImportTarget(), owner, delete_after=True, background=True,
+                          inbox_sources=sources)
+        self._inbox_claims.update(dict.fromkeys(sources, rid))
+        return rid
+
+    @Slot(str)
+    def _release_inbox_sources(self, rid):
+        request = self.requests.get(rid)
+        if (request is None or not request.inbox_sources or self.current == rid
+                or request.state not in {'completed', 'failed', 'cancelled', 'interrupted',
+                                         'waiting_source', 'stop_failed', 'recognizing',
+                                         'ocr_interrupted'}):
+            return
+        # The file work is terminal even if its independent OCR tail remains.
+        for path in request.inbox_sources:
+            if self._inbox_claims.get(path) == rid:
+                del self._inbox_claims[path]
+        request.inbox_sources.clear()
+
+    def submit(self,sources,target,owner,*,delete_after=False,operation=None,kind='import',
+               background=False,source_kind=None,inbox_sources=None):
         if self._closing or getattr(self.storage, '_library_switching', False):
             raise RuntimeError('正在加载…')
         if target.insert_position is None:target=ImportTarget(target.parent_node,0)
@@ -131,6 +166,7 @@ class ImportQueue(QObject):
         request.operation=operation
         request.kind=kind
         request.background=background
+        request.inbox_sources=inbox_sources or {}
         if background:owner.window().installEventFilter(self)
         from services.crash_evidence import IMPORT_SOURCES
         request.source_kind=source_kind if source_kind in IMPORT_SOURCES else ('operation' if operation else self._source_kind(request.sources))
@@ -258,6 +294,7 @@ class ImportQueue(QObject):
         worker.job_id=request.id;worker.duplicate_resolver=lambda old,new:self._ask_duplicate(request,old,new)
         worker.duplicate_batch_resolver=lambda candidates:self._ask_batch(request,candidates)
         worker.operation=request.operation
+        worker.inbox_sources=request.inbox_sources
         worker.finish_storage = self._finish_storage
         if header and not header.get('unsupported') and not header.get('delete_after'):
             recovery.resuming=bool(request.phase)
@@ -366,6 +403,7 @@ class ImportQueue(QObject):
         request_id=self.current
         self.worker=None;self.current=None
         self._settle_stop(self.requests[request_id])
+        self._release_inbox_sources(request_id)
         # Start the next worker after the old QObject destructor returns.
         def advance():
             self.changed.emit(request_id)
@@ -399,6 +437,9 @@ class ImportQueue(QObject):
         request.paths=list(dict.fromkeys(worker.result_paths));request.errors=list(worker.errors)
         request.result=worker.result
         request.skipped=worker.cancelled_count
+        if request.inbox_sources:
+            self._inbox_skips.update({path:request.inbox_sources[path] for path in worker.inbox_skipped
+                                      if path in request.inbox_sources})
         # Recovery may include units accepted on an earlier run, and custom
         # operations don't use the normal commit stream. Reconcile those once,
         # alongside the tail already waiting for the GUI.
