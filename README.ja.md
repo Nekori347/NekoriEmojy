@@ -127,6 +127,10 @@ Windows 向けのローカルスタンプ管理ツールです。
 クリップボード経由で送る静止画にだけ適用されます。変換しても静止画に動きは加わらず、ライブラリ内の元画像も変更しません。動くスタンプは元の形式のままです。GIF や WebP がコンパクトなスタンプとして表示されるかは、送信先のアプリによって異なります。
 
 <p align="center">
+  <img src="docs/media/static-send-format-ja.png" alt="実際の設定画面：操作 → 送信 → 静止画の送信形式" width="82%">
+</p>
+
+<p align="center">
   <img src="docs/media/quick-panel.png" alt="クイックパネルと最近使ったスタンプ" width="60%">
 </p>
 

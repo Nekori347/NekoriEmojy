@@ -126,6 +126,10 @@ Go to **Settings → Interaction → Sending → Static image send format** and 
 This setting only applies to static images sent through the clipboard. Neither conversion animates the image or changes the file in your library. Existing animations keep their original format. Some chat apps display GIF or WebP more compactly; the receiving app controls how it looks.
 
 <p align="center">
+  <img src="docs/media/static-send-format-en.png" alt="Actual Settings page: Interaction → Sending → Static image send format" width="82%">
+</p>
+
+<p align="center">
   <img src="docs/media/quick-panel.png" alt="The quick panel and recently used stickers" width="60%">
 </p>
 

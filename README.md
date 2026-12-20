@@ -126,6 +126,10 @@
 这项设置只影响通过剪贴板发送的静态图。GIF 和 WebP 转换都不会让静态图动起来，也不会改写图库原件；已有动图保留原格式。某些聊天软件会把 GIF 或 WebP 显示为更紧凑的表情，实际效果由目标应用决定。
 
 <p align="center">
+  <img src="docs/media/static-send-format-zh.png" alt="实际设置页：交互 → 发送 → 静态图发送格式" width="82%">
+</p>
+
+<p align="center">
   <img src="docs/media/quick-panel.png" alt="快速面板与最近使用" width="60%">
 </p>
 
