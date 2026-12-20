@@ -960,26 +960,6 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.LAYOUT_TOP_MARGIN = 16
         self.LAYOUT_SPACING = 10
 
-        initial = None
-        try:
-            initial = self._begin_initial_location_read()
-            self._initialize_workspace()
-            # Even an already completed worker cannot publish UI work before
-            # the workspace, sidebar and service connections have been built.
-            self._load_location(initial=initial)
-        except BaseException:
-            if initial is not None:
-                initial[1].cancel()
-            # No callback was registered for an unmounted workspace. A read
-            # already executing is read-only and can unwind without blocking
-            # delivery of the original construction error.
-            executors = self.library_read_executors()
-            self._location_executor = self._statistics_executor = None
-            for executor in executors:
-                executor.shutdown(wait=False, cancel_futures=True)
-            raise
-
-    def _initialize_workspace(self):
         self._init_ui()
         QApplication.clipboard().dataChanged.connect(self._refresh_paste_availability)
         QApplication.instance().applicationStateChanged.connect(self._on_application_state_changed)
@@ -1019,6 +999,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.sidebar.tree.verticalScrollBar().valueChanged.connect(self._remember_sidebar_scroll)
         # Loading belongs to startup/mutations, never to palette refresh.
         self.sidebar.refresh_list(self.current_node)
+        self._load_location()
         self.storage.availability.changed.connect(self._availability_changed)
         self.storage.availability.scan_failed.connect(self._availability_scan_failed)
         QApplication.instance().aboutToQuit.connect(self.storage.availability.stop)
@@ -1723,63 +1704,33 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._deferred_library_read=False
             QTimer.singleShot(0,self,self._load_location)
 
-    def _location_request(self, location_anchor):
-        signature = self._view_signature()
-        index = self.storage.index
-        state = (index, signature, index.catalog_revision, location_anchor)
-        inputs = (self.current_node, signature[0], frozenset(self._expanded_nodes))
-        return state, inputs
-
-    def _begin_initial_location_read(self):
-        if getattr(self.storage, '_library_switching', False):
-            return None
-        request = self._location_request(None)
-        # A new entry model has no row cache. Only warm the exact resolved
-        # location, relative scope and expanded branches the regular load needs.
-        future = self._location_executor.submit(self.entry_model.read_location, *request[1], {})
-        return request, future
-
-    def _load_location(self, *, location_anchor=None, force_read=False, initial=None):
-        if getattr(self.storage, '_library_switching', False):
-            if initial is not None:
-                initial[1].cancel()
-            self._deferred_library_read = True
+    def _load_location(self, *, location_anchor=None, force_read=False):
+        if getattr(self.storage,'_library_switching',False):
+            self._deferred_library_read=True
             return
         if self.search_keyword.strip() or self.filter_state.is_active() or self.active_tags or self._resource_lens:
-            if initial is not None:
-                initial[1].cancel()
             self.refresh_content(location_anchor=location_anchor)
             return
         if self._location_executor is None:
-            if initial is not None:
-                initial[1].cancel()
             return
         previous, self._location_future = self._location_future, None
         if previous is not None:
             previous.cancel()
-        state, inputs = self._location_request(location_anchor)
-        index, signature, revision, _ = state
-        _, scope, expanded = inputs
-        ready = None
-        if initial is not None:
-            if not force_read and initial[0] == (state, inputs):
-                ready = initial[1]
-            else:
-                initial[1].cancel()
+        signature = self._view_signature()
+        index = self.storage.index
+        revision = index.catalog_revision
+        scope = self.content_scope_node()
+        expanded = frozenset(self._expanded_nodes)
         cached = {} if force_read else self.entry_model.location_cache(index, revision)
         if self.current_node in cached and scope in cached:
             # The current painted projection covers exactly this signature,
             # including formerly expanded descendants below collapsed nodes.
             if (signature == self._view_signature_at_build and
                     self._rendered_location == (index, revision, self.current_node)):
-                if ready is not None:
-                    ready.cancel()
                 self._set_location_interactive(True)
                 return
             if expanded.issubset(cached):
                 # Do not queue a fully cached location behind an obsolete read.
-                if ready is not None:
-                    ready.cancel()
                 self.refresh_content(location_anchor=location_anchor)
                 self._rendered_location = index, revision, self.current_node
                 return
@@ -1788,9 +1739,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if signature != self._view_signature_at_build:
             self._cancel_view_gestures()
             self._set_location_interactive(False)
-        future = ready if ready is not None else self._location_executor.submit(
-            self.entry_model.read_location, *inputs, cached)
+        future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
+                                                scope, expanded, cached)
         self._location_future = future
+        state = (index, signature, revision, location_anchor)
         future.add_done_callback(lambda done: self.location_read.emit(state, done))
 
     def _apply_location_read(self, state, future):
