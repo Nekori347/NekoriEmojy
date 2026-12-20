@@ -32,6 +32,11 @@ def wait_until(check, timeout=5):
     return check()
 
 
+def wait_for_write(storage):
+    """Wait for DB completion and Qt projection, not merely drop admission."""
+    assert wait_until(lambda: not getattr(getattr(storage, 'interactive_writes', None), 'busy', False))
+
+
 def settle(app):
     for _ in range(5):
         app.processEvents()

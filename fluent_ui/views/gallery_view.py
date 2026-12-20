@@ -628,14 +628,27 @@ class CategorySidebar(Surface):
     def _on_node_reparented(self, node_id, parent_id, position):
         self._on_nodes_dropped([node_id], parent_id, position)
 
-    def _on_nodes_dropped(self, node_ids, parent_id, position):
-        try:
-            changed_parents = self.storage.move_nodes(node_ids, parent_id, position)
-        except (KeyError, ValueError) as exc:
-            self._error(t('无法移动分类'), str(exc))
+    def _on_nodes_dropped(self, node_ids, parent_id, position, *, target=None):
+        ids = tuple(node_ids)
+        if not ids:
             return False
-        if not changed_parents:
-            return True
+        anchored = target is not None and target.placement in (INSERT_BEFORE, INSERT_AFTER)
+        anchor = target.target_id if anchored else None
+        after = anchored and target.placement == INSERT_AFTER
+        if target is not None and target.placement == APPEND:
+            position = None
+        def apply(outcome):
+            reordered, parents = outcome
+            self.storage._drag_order_completed(reordered, 'node')
+            if parents:
+                self._project_nodes_dropped(ids, parent_id, parents)
+            return bool(parents)
+        return self.gallery_view._submit_sort(
+            lambda index, cancel: index.move_nodes(ids, parent_id, position, report_parents=True,
+                                                   anchor=anchor, after=after, cancelled=cancel),
+            apply, t('无法移动分类'), is_change=lambda outcome: bool(outcome[1]))
+
+    def _project_nodes_dropped(self, node_ids, parent_id, changed_parents):
         self.tree.patch_nodes(node_ids, parent_id)
         counts = self.storage.node_counts(changed_parents)
         self.tree.patch_direct_counts(counts)
@@ -1742,6 +1755,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                      getattr(self, '_statistics_executor', None)) if executor is not None)
 
     def stop_location_reads(self):
+        writes = getattr(self.storage, 'interactive_writes', None)
+        if writes is not None:
+            writes.close()
         executors = self.library_read_executors()
         self._location_executor = self._statistics_executor = None
         self._location_future = self._frequent_future = self._recent_future = self._statistics_future = None
@@ -3248,11 +3264,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         grouped = {}
         for entry in self._structural_selection(self._selected_entries()):
             grouped.setdefault(entry['_parent'], set()).add((entry['kind'], entry['id']))
-        try:
-            parents = self.storage.move_content_blocks_to_edge(grouped, front=front)
-        except (ValueError, OSError, sqlite3.Error) as error:
-            self.show_error(t('无法排序'), str(error))
+        if not grouped:
             return False
+        return self._submit_sort(lambda index, cancel: index.move_content_blocks_to_edge(
+            grouped, front=front, cancelled=cancel),
+            lambda parents: self._project_edge_order(grouped, parents), t('无法排序'))
+
+    def _project_edge_order(self, grouped, parents):
         if parents:
             sidebar_changed = False
             for parent in parents:
@@ -3991,7 +4009,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _activate_drag_tab(self):
         session = self._tab_drag_session
         node_id = self._tab_hover_node
-        if session is None or session.committed or node_id not in self._tab_nodes:
+        if session is None or session.operation.state != 'dragging' or node_id not in self._tab_nodes:
             return
         from PySide6.QtCore import QMimeData
         mime = QMimeData()
@@ -4064,12 +4082,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def _node_insert_index(self, parent, target_node, placement, moving):
         """Canonical slot next to `target_node` once the moving block is out."""
-        stream = [entry for entry in self.storage.entries_of(parent)
-                  if entry['id'] not in moving]
-        for index, entry in enumerate(stream):
-            if entry['id'] == target_node:
-                return index + (1 if placement in (INSERT_AFTER, APPEND) else 0)
-        return len(stream)
+        session = getattr(self, '_gallery_drag_session', None)
+        streams = session.streams if session is not None else {}
+        if parent not in streams:
+            streams[parent] = tuple(row['id'] for row in self.storage.index.content(parent))
+        from services.manual_order import insertion_position
+        return insertion_position(streams[parent], moving, target_node,
+                                  placement in (INSERT_AFTER, APPEND))
 
     def _category_insertion_rect(self, index, placement, rect):
         """Keep the existing line painter at the actual mixed-flow boundary."""
@@ -4309,11 +4328,49 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not node_ids:
             return False
         parent = target.container_id
-        # Match the resource commit's stable-anchor rule when concurrent
-        # imports changed the numeric slot after the last dragMove event.
-        index = (self._node_insert_index(parent, target.target_id, target.placement, set(node_ids))
-                 if target.placement in (INSERT_BEFORE, INSERT_AFTER) else target.index)
-        return self.sidebar._on_nodes_dropped(node_ids, parent, index)
+        return self.sidebar._on_nodes_dropped(node_ids, parent, target.index, target=target)
+
+    def _submit_sort(self, write, project, error_title, *, is_change=bool):
+        from concurrent.futures import CancelledError
+        from fluent_ui.components.drop_contract import current_drop_operation, DropReceipt
+        from services.interactive_write import interactive_writes
+        from services.library_index import SortTargetChanged
+        from shiboken6 import isValid
+        operation = current_drop_operation()
+        def finished(value, error):
+            def deliver():
+                if isinstance(error, CancelledError):
+                    return DropReceipt.CANCELLED
+                if error is not None:
+                    if isValid(self):
+                        self.show_error(error_title, t('目标分类已改变，无法安全继续')
+                                        if isinstance(error, SortTargetChanged) else str(error))
+                    if isinstance(error, (KeyError, ValueError)):
+                        return DropReceipt.REJECTED
+                    if operation is not None:
+                        raise error  # preserve the error and failed state in the drag diagnostic
+                    return DropReceipt.FAILED
+                receipt = DropReceipt.COMMITTED if is_change(value) else DropReceipt.UNCHANGED
+                if isValid(self):
+                    try:
+                        project(value)
+                    except Exception:
+                        # SQL already committed. Recover the view from SQLite;
+                        # never re-run the write or turn a paint failure into a false failure receipt.
+                        import logging
+                        logging.getLogger(__name__).exception('Could not project committed library order')
+                        QTimer.singleShot(0, self, self.on_images_changed)
+                return receipt
+            if operation is not None:
+                operation.complete(deliver)
+            else:
+                deliver()
+        cancel = interactive_writes(self.storage).submit(write, finished)
+        if cancel is None:
+            return False
+        if operation is not None:
+            operation.defer_write(cancel)
+        return True  # drop admission, not a commit receipt
 
     def _reorder_by_drop(self, paths, target, global_pos=None, sources=None):
         if not paths:
@@ -4334,11 +4391,19 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             identities[self.storage.index.absolute_path(row)] = row['id']
         if not keys <= identities.keys():
             return False
-        changed = self.storage.move_resource_block(
-            parent, (identities[path] for path in paths),
-            anchor=target.target_id, after=target.placement in (INSERT_AFTER, APPEND),
-            fallback=target.index)
-        if (len(paths)==1 and self.selected_keys==set(paths)
+        selection_context = self._view_signature()
+        resource_ids = tuple(identities[path] for path in paths)
+        paths = tuple(paths)
+        anchor = target.target_id if target.placement in (INSERT_BEFORE, INSERT_AFTER) else None
+        after = target.placement == INSERT_AFTER
+        fallback = None if target.placement == APPEND else target.index
+        return self._submit_sort(lambda index, cancel: index.move_resource_block(
+            parent, resource_ids, anchor=anchor, after=after, fallback=fallback, cancelled=cancel),
+            lambda changed: self._project_resource_order(paths, parent, changed, selection_context), t('无法排序'))
+
+    def _project_resource_order(self, paths, parent, changed, selection_context):
+        self.storage._drag_order_completed(changed, 'resource')
+        if (self._view_signature() == selection_context and len(paths)==1 and self.selected_keys==set(paths)
                 and not getattr(self,'_explicit_selection',False)):
             self._drop_selection_only()
         if changed:

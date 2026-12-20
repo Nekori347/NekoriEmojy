@@ -733,7 +733,7 @@ class LibraryTree(QTreeWidget):
         if mime.hasFormat(NODE_MIME):
             if self.commit_node_drop is None:
                 return False
-            return self.commit_node_drop(block, target.container_id, target.index)
+            return self.commit_node_drop(block, target.container_id, target.index, target=target)
         if mime.hasFormat(RESOURCE_MIME):
             paths = parse_list_payload(mime.data(RESOURCE_MIME))
             if not paths or self.request_resource_drop is None:

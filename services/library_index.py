@@ -23,6 +23,10 @@ _POSITION_GAP = 1024
 _DAY_NS = 86_400 * 1_000_000_000
 
 
+class SortTargetChanged(ValueError):
+    """Selected occurrence or destination vanished while waiting to commit."""
+
+
 def _usage_decay(elapsed_ns, days):
     return 2.0 ** (-max(0, elapsed_ns) / (days * _DAY_NS))
 
@@ -586,14 +590,16 @@ class LibraryIndex:
             self._insert(db, parent_id, "node", node_id, position)
             if report_order:return before is not None and before!=self._entries(db,parent_id)
 
-    def move_nodes(self, node_ids, parent_id=ROOT, position=None, *, report_parents=False):
+    def move_nodes(self, node_ids, parent_id=ROOT, position=None, *, report_parents=False,
+                   anchor=None, after=False, cancelled=None):
         """Commit an ordered category block in one transaction and one order write per parent."""
         moving = list(dict.fromkeys(node_ids))
         parent_id = parent_id or ROOT
         if not moving or ROOT in moving:
             return (False, frozenset()) if report_parents else None
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+            from services.index_transaction import begin_interactive
+            begin_interactive(db, cancelled)
             parents = {row['id']: row['parent_id'] or ROOT for row in
                        db.execute('SELECT id,parent_id FROM nodes')}
             if any(node_id not in parents for node_id in moving):
@@ -614,12 +620,21 @@ class LibraryIndex:
             for key in affected:
                 streams[key] = [entry for entry in streams[key]
                                 if not (entry[0] == 'node' and entry[1] in selected)]
+            if anchor is not None:
+                remaining = [identity for _, identity in streams[parent_id]]
+                if anchor not in remaining:
+                    raise SortTargetChanged('Sort destination changed')
+                position = remaining.index(anchor) + int(after)
             from services.manual_order import insert_block
             streams[parent_id] = insert_block(streams[parent_id],
                                                [('node', node_id) for node_id in moving], position)
             changed_parents = frozenset(key for key in affected if streams[key] != before[key])
             if not changed_parents:
                 return (False, changed_parents) if report_parents else False
+            if same_parent:
+                self._write_permutation(db, parent_id, self._ordered_positions(db, parent_id), streams[parent_id])
+                self._check_sort_cancelled(cancelled)
+                return (True, changed_parents) if report_parents else True
             for node_id in moving:
                 if parents[node_id] == parent_id:
                     continue
@@ -636,6 +651,7 @@ class LibraryIndex:
                                [(key, item if kind == 'resource' else None,
                                  item if kind == 'node' else None, index)
                                 for index, (kind, item) in enumerate(streams[key])])
+            self._check_sort_cancelled(cancelled)
             order_changed = same_parent and parent_id in changed_parents
             return (order_changed, changed_parents) if report_parents else order_changed
 
@@ -714,29 +730,40 @@ class LibraryIndex:
             self._write_permutation(db, parent_id, positions, entries)
             return entries != list(positions)
 
-    def move_resource_block(self, parent, resource_ids, *, anchor=None, after=False, fallback=None):
+    def move_resource_block(self, parent, resource_ids, *, anchor=None, after=False, fallback=None, cancelled=None):
         """Resolve an existing mixed-stream drop and commit under the same write lock."""
         wanted = {('resource', identity) for identity in resource_ids}
-        return bool(self._move_content_blocks(((parent, wanted, anchor, after, fallback),)))
+        return bool(self._move_content_blocks(((parent, wanted, anchor, after, fallback),), cancelled))
 
-    def move_content_blocks_to_edge(self, groups, *, front):
+    def move_content_blocks_to_edge(self, groups, *, front, cancelled=None):
         """Move selected resource and node occurrences in their own parent streams."""
         return self._move_content_blocks(
-            (parent, set(wanted), None, False, 0 if front else None)
-            for parent, wanted in groups.items())
+            ((parent, set(wanted), None, False, 0 if front else None)
+             for parent, wanted in groups.items()), cancelled)
 
-    def _move_content_blocks(self, movements):
+    @staticmethod
+    def _check_sort_cancelled(cancelled):
+        if cancelled is not None and cancelled.is_set():
+            from concurrent.futures import CancelledError
+            raise CancelledError()
+
+    def _move_content_blocks(self, movements, cancelled=None):
         movements = tuple(move for move in movements if move[1])
         if not movements:
             return frozenset()
         updates = {}
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+            from services.index_transaction import begin_interactive
+            begin_interactive(db, cancelled)
             for parent, wanted, anchor, after, fallback in movements:
                 positions = self._ordered_positions(db, parent)
                 if not wanted <= positions.keys():
+                    if cancelled is not None:
+                        raise SortTargetChanged('Selected item no longer occurs in this category')
                     return frozenset()  # A selected occurrence disappeared; don't partially move.
                 current = list(positions)
+                if anchor is not None and not any(key[1] == anchor for key in current):
+                    raise SortTargetChanged('Sort destination changed')
                 moving = [key for key in current if key in wanted]
                 remaining = [key for key in current if key not in wanted]
                 ordinal = next((i + int(after) for i, key in enumerate(current) if key[1] == anchor),
@@ -747,6 +774,7 @@ class LibraryIndex:
                     updates[parent] = positions, updated
             for parent, (positions, updated) in updates.items():
                 self._write_permutation(db, parent, positions, updated)
+            self._check_sort_cancelled(cancelled)
         return frozenset(updates)
 
     def reorder_resources(self, parent_id, resource_ids):

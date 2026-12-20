@@ -1,4 +1,5 @@
 """Real UI/data contracts for the targeted real-library performance fixes."""
+from test_phase2_interaction import wait_for_write
 from PySide6.QtCore import Qt
 from test_management_mode import management
 from types import SimpleNamespace
@@ -114,6 +115,7 @@ def test_committed_placeholder_interacts_and_sorts_before_batch_finishes(managem
         assert sent==[new[0]['path']]
         target=view._entries[0]
         view._reorder_by_drop([paths[-1]],DropTarget(INSERT_BEFORE,MOVE,target['id'],parent,0))
+        wait_for_write(storage)
         existing_order=[e['id'] for e in storage.index.content(parent) if e['id']!=record['id']]
     finally:release.set()
     deadline=time.monotonic()+8

@@ -4,6 +4,7 @@ import json
 import sqlite3
 from unittest.mock import Mock
 
+from test_phase2_interaction import wait_for_write
 import pytest
 from PySide6.QtCore import QMimeData
 
@@ -32,14 +33,17 @@ def test_manage_arrange_moves_stable_ids_preserves_selection_and_skips_duplicate
     first, last = gallery.arrange_menu.actions()
     revision = index.catalog_revision
     first.trigger()
+    wait_for_write(surface.storage)
     assert stream(index, parent) == [b, c, a, node, missing]
     assert gallery.selected_keys == chosen
     assert index.catalog_revision == revision + 1
     assert refresh.call_count == 1 and refresh.call_args.kwargs['parents'] == {parent}
     first.trigger()
+    wait_for_write(surface.storage)
     assert stream(index, parent) == [b, c, a, node, missing]
     assert refresh.call_count == 1 and index.catalog_revision == revision + 1
     last.trigger()
+    wait_for_write(surface.storage)
     assert stream(index, parent) == [a, node, missing, b, c]
     assert gallery.selected_keys == chosen and refresh.call_count == 2
 
@@ -135,6 +139,7 @@ def test_arranged_category_sidebar_uses_its_existing_sort_mode(surface, display_
     row = tree._find_item(parent)
     row.setExpanded(False)
     assert gallery._move_selection_extreme(True)
+    wait_for_write(storage)
     assert [entry[1] for entry in stream(index, parent) if entry[0] == 'node'] == [sibling, surface.child]
     expected = [sibling, surface.child] if display_sort == 'manual' else [surface.child, sibling]
     assert [row.child(i).data(0, Qt.UserRole) for i in range(row.childCount())] == expected
@@ -156,18 +161,19 @@ def test_sidebar_node_drop_uses_shared_commit_result(surface, monkeypatch):
         try:
             accepted = tree.commit_target(
                 DropTarget(INTO, MOVE, surface.other, surface.other), mime, QPoint())
+            wait_for_write(surface.storage)
             return accepted, session.operation.state
         finally:
             tree._drag_session = None
 
-    move = surface.storage.move_nodes
-    def reject(*_args):
+    move = surface.storage.index.move_nodes
+    def reject(*_args, **_kwargs):
         raise ValueError('target was removed')
-    monkeypatch.setattr(surface.storage, 'move_nodes', reject)
-    assert drop() == (False, 'rejected')
+    monkeypatch.setattr(surface.storage.index, 'move_nodes', reject)
+    assert drop() == (True, 'rejected')  # OS drop admitted; transaction refused
     assert ('node', surface.child) in stream(surface.storage.index, surface.parent)
     feedback.assert_called_once()
-    monkeypatch.setattr(surface.storage, 'move_nodes', move)
+    monkeypatch.setattr(surface.storage.index, 'move_nodes', move)
     assert drop() == (True, 'committed')
     assert ('node', surface.child) in stream(surface.storage.index, surface.other)
 

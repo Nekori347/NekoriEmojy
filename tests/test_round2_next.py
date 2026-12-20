@@ -6,6 +6,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 from test_wpb_closeout import gallery
 from test_phase2_interaction import surface, settle
+from test_phase2_interaction import wait_for_write
 import pytest
 
 
@@ -55,6 +56,7 @@ def test_plain_single_reorder_releases_selection(gallery):
     g._select_key(paths[0],Qt.NoModifier)
     target=SimpleNamespace(container_id=parent,target_id=s._resource_id(paths[3]),placement=INSERT_BEFORE,index=3)
     g._reorder_by_drop(paths[:1],target)
+    wait_for_write(s)
     assert not g.selected_keys
 
 
@@ -148,6 +150,7 @@ def test_ctrl_single_selection_survives_sort(gallery):
     g._select_key(paths[0],Qt.ControlModifier)
     target=SimpleNamespace(container_id=parent,target_id=s._resource_id(paths[3]),placement=INSERT_BEFORE,index=3)
     g._reorder_by_drop(paths[:1],target)
+    wait_for_write(s)
     assert g.selected_keys==set(paths[:1])
 
 

@@ -1,4 +1,5 @@
 """Import-time order regression on an isolated Qt gallery."""
+from test_phase2_interaction import wait_for_write
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtGui import QImage, QColor
@@ -43,10 +44,12 @@ def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monke
         counts = Mock(wraps=storage.node_counts)
         monkeypatch.setattr(storage, 'node_counts', counts)
         assert view._reorder_by_drop([moving['path']], target)
+        wait_for_write(storage)
         # Pure reordering never changes library-wide statistics.
         assert all(call.args for call in counts.call_args_list)
         rev = storage.index.catalog_revision
-        assert not view._reorder_by_drop([moving['path']], target)
+        assert view._reorder_by_drop([moving['path']], target)  # admitted no-op
+        wait_for_write(storage)
         assert storage.index.catalog_revision == rev
         order = [e['path'] for e in storage.entries_of(node) if e['kind'] == 'resource']
         assert order[0] == imported

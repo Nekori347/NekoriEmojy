@@ -1,9 +1,9 @@
 """A per-library FIFO for user edits. UI admission is not a database receipt."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+import logging
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
-
 
 from services.index_transaction import begin_interactive
 
@@ -16,11 +16,12 @@ class InteractiveWrites(QObject):
         self.storage = storage
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Library edit')
         self._pending = {}
+        self._applying = 0
         self._ready.connect(self._consume, Qt.QueuedConnection)
 
     @property
     def busy(self):
-        return bool(self._pending)
+        return bool(self._pending or self._applying)
 
     def submit(self, work, finished):
         """GUI only. work(bound_index, cancel_event); finished(value, error) on GUI."""
@@ -37,12 +38,19 @@ class InteractiveWrites(QObject):
         pending = self._pending.pop(future, None)
         if pending is None:
             return
+        self._applying += 1
         try:
-            value = future.result()
-        except Exception as error:
-            pending[1](None, error)
-        else:
-            pending[1](value, None)
+            try:
+                value = future.result()
+            except Exception as error:
+                pending[1](None, error)
+            else:
+                pending[1](value, None)
+        except Exception:
+            # One failed GUI consumer must not skip other receipts at shutdown.
+            logging.getLogger(__name__).exception('Could not apply library edit receipt')
+        finally:
+            self._applying -= 1
 
     def close(self):
         if self._pool is None:

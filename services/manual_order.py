@@ -17,7 +17,8 @@ def selection_block(order, selected, parents=None):
 
 def insertion_position(order, moving, target=None, after=False, visible=None):
     """Resolve a stable anchor in canonical order after removing the block."""
-    remaining = [key for key in order if key not in set(moving)]
+    moving = set(moving)
+    remaining = [key for key in order if key not in moving]
     if target in remaining:
         return remaining.index(target) + int(after)
     if visible is not None:

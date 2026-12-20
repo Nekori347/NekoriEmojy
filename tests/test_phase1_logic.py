@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from test_phase2_interaction import wait_for_write
 import pytest
 from PIL import Image
 from PySide6.QtWidgets import QApplication
@@ -489,8 +490,10 @@ def test_noop_move_skips_write_and_cross_parent_refreshes_counts(gallery, storag
     settle(app)
     revision = storage.index.catalog_revision
     assert gallery.sidebar._on_nodes_dropped([child], left, 0)
+    wait_for_write(storage)
     assert storage.index.catalog_revision == revision
     assert gallery.sidebar._on_nodes_dropped([child], right, 0)
+    wait_for_write(storage)
     settle(app)
     tree = gallery.sidebar.tree
     assert tree._find_item(child).parent() == tree._find_item(right)
