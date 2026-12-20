@@ -114,4 +114,3 @@ def test_hover_seen_pending_writes_once_and_changes_only_overlay(surface,monkeyp
         assert revision == s.storage.index.catalog_revision
     finally:
         stage.close()
-

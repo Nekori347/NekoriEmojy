@@ -21,4 +21,3 @@ def begin_interactive(db, cancelled=None):
             if (getattr(error, 'sqlite_errorcode', 0) & 255) != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
                 raise
     raise CancelledError()
-
