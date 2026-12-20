@@ -37,6 +37,10 @@ class UnseenEvents(QObject):
     changed = Signal()
 
 
+class TagEvents(QObject):
+    changed = Signal(object)  # distinct changed tag texts, after commit
+
+
 class StorageService:
     SUPPORTED_FORMATS = ('.png', '.apng', '.jpg', '.jpeg', '.gif', '.webp', '.webm', '.tgs', '.bmp', '.tiff')
 
@@ -74,6 +78,8 @@ class StorageService:
         self._recent_events = RecentEvents()
         self.recent_changed = self._recent_events.changed
         self.usage_changed = self._recent_events.usage_changed
+        self._tag_events = TagEvents()
+        self.tags_changed = self._tag_events.changed
         self._sync_key_index = None
         self._sync_index_lock = threading.RLock()
         self._sync_index_event = threading.Event()
@@ -648,6 +654,20 @@ class StorageService:
                 counts[tag] = counts.get(tag, 0) + 1
         return counts
 
+    def _commit_tags(self, transform, **kwargs):
+        changed_names = set()
+
+        def record_delta(old):
+            new = transform(old)
+            if new != old:
+                changed_names.update(set(self.parse_tags(old)) ^ set(self.parse_tags(new)))
+            return new
+
+        changed_ids = self.index.edit_tags(record_delta, **kwargs)
+        if changed_ids and changed_names:
+            self.tags_changed.emit(frozenset(changed_names))
+        return changed_ids
+
     def rename_tag(self, old, new, *, order=None):
         """Rename one tag on every resource that carries it; files untouched."""
         new = (new or '').strip()
@@ -660,7 +680,7 @@ class StorageService:
                 return current
             return self.serialize_tags(dict.fromkeys(new if tag == old else tag for tag in tags))
 
-        return self.index.edit_tags(rename, order=order)
+        return self._commit_tags(rename, order=order)
 
     def delete_tags(self, names, *, order=None):
         """Drop the tag relation everywhere; no resource is removed."""
@@ -674,7 +694,7 @@ class StorageService:
                 return current
             return self.serialize_tags(tag for tag in tags if tag not in wanted)
 
-        return self.index.edit_tags(remove, order=order)
+        return self._commit_tags(remove, order=order)
 
     def edit_resource_tags(self, resources, *, add=(), remove=(), replace=None):
         """One commit for the whole selection, including mixed dialog edits."""
@@ -693,7 +713,7 @@ class StorageService:
             after.extend(tag for tag in additions if tag not in before and tag not in removals)
             return current if after == before else self.serialize_tags(after)
 
-        return self.index.edit_tags(apply, resources=resources)
+        return self._commit_tags(apply, resources=resources)
 
     def apply_tags(self, filepaths, tags, mode="add"):
         """Accept resource IDs or legacy paths; return only changed resource IDs."""

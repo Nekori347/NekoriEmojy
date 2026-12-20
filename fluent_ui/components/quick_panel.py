@@ -116,15 +116,43 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self._perform_search)
+        self._projection_timer = QTimer(self)
+        self._projection_timer.setSingleShot(True)
+        self._projection_timer.setInterval(24)
+        self._projection_timer.timeout.connect(self._refresh_projection)
+        self._projection_recheck_source = False
         QApplication.instance().aboutToQuit.connect(self.shutdown)
         
         self.update_theme()
         self.storage.availability.changed.connect(self._availability_changed)
         self.storage.recent_changed.connect(self._recent_changed)
+        self.storage.tags_changed.connect(self._tag_fields_changed)
+
+    def _schedule_projection(self, *, recheck_source=False):
+        # Distinct commits in one UI burst should not enqueue identical reads.
+        # A pending new user query already gets fresh rows/stamps.
+        if not self.isVisible() or self.search_timer.isActive():
+            return
+        self._projection_recheck_source |= recheck_source
+        if not self._projection_timer.isActive():
+            self._projection_timer.start()
+
+    def _refresh_projection(self):
+        recheck, self._projection_recheck_source = self._projection_recheck_source, False
+        if self.isVisible() and not self.search_timer.isActive():
+            self._perform_search(recheck_source=recheck)
 
     def _recent_changed(self):
         if self.isVisible() and not self.search_box.text().strip():
             self._perform_search(force=True)
+
+    def _tag_fields_changed(self, tags):
+        if not self.isVisible() or not self.search_box.text().strip():
+            return
+        from services.search_text import search_projection, search_query
+        query = search_query(self.search_box.text())
+        if query.rank(search_projection(tags=' '.join(tags))) is not None:
+            self._schedule_projection()
 
     def _init_ui(self):
         from fluent_ui.presentation.quick import build_quick
@@ -172,7 +200,6 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.send_target_service.remember(hwnd)
 
     def _availability_changed(self, changes):
-        self._cached_query = self._cached_results = None
         by_path = {path: status for _, path, status in changes}
         affected = False
         for card in self._all_card_widgets:
@@ -184,8 +211,10 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 from services.i18n import t
                 card.setToolTip(t('表情文件缺失') if status == 'missing' else '')
                 card.update_style()
-        if affected and self.isVisible():
-            self._perform_search(force=True)
+        # Recent hides missing files: restoration can introduce a row
+        # without there being an old card to update.
+        if affected or (not self.search_box.text().strip() and 'normal' in by_path.values()):
+            self._schedule_projection(recheck_source=affected)
 
     def showEvent(self,event):
         super().showEvent(event)
@@ -530,22 +559,23 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self._activation_guard_timer.start(180)
 
     def _thumbnail_sources_committed(self, paths, _parents):
-        # A same-path replacement need not change the availability status.
+        # Search can gain a new hit; Recent only needs existing card media
+        # rechecked on a replacement (import is not a usage event).
         changed = {os.path.normcase(path) for path in paths}
+        if not changed:
+            return
         affected = [card for card in self._all_card_widgets
                     if os.path.normcase(card.image_path) in changed]
-        if not affected:
-            return
-        self._cached_query = None
         for card in affected:
             card.set_thumbnail_source_stamp(None)
-        if self.isVisible():
-            self._perform_search(force=True)
+        if affected or self.search_box.text().strip():
+            self._schedule_projection(recheck_source=bool(affected))
 
     def _queued_import_finished(self,request):
-        self._cached_query=self._cached_results=None
         if request.owner is self:
-            self._perform_search(force=True);self._activation_guard_timer.start(180)
+            # The committed signal owns refresh. Finishing only releases the
+            # activation guard; it must not send a duplicate projection read.
+            self._activation_guard_timer.start(180)
 
     def library_read_executors(self):
         executor = getattr(self, '_search_executor', None)
@@ -558,6 +588,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             executor.shutdown(wait=True, cancel_futures=True)
         self.search_timer.stop()
         self._ocr_search_timer.stop()
+        self._projection_timer.stop()
         self._activation_guard_timer.stop()
         self.preview_controller.shutdown()
 
