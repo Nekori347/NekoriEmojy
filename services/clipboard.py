@@ -374,9 +374,9 @@ class ClipboardService(QObject):
                 if not current:
                     return False
                 if isinstance(data, _PreparedImage):
-                    if not data.still_current(data.source_stamp[0]):
-                        data.publication_refusal = 'resource_changed'
-                        return False
+                    # Resource binding is checked by the managed publication
+                    # guard. File stamp checks already ran on the preparation
+                    # worker and after a delayed handoff, never on this UI thread.
                     target_check = data.prepublication_target_change
                     if callable(target_check) and (reason := target_check()):
                         data.publication_refusal = reason
@@ -607,6 +607,6 @@ class ClipboardService(QObject):
         """Compatibility entry point; use the same preparation and ownership contract."""
         try:
             data = self.prepare_image(image_path, configured_send_format(self._get_config_service()))
-            return bool(data.still_current(image_path) and self.publish_prepared(data))
+            return self.publish_prepared(data)
         except (OSError, ValueError):
             return False

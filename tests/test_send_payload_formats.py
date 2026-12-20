@@ -3,12 +3,12 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, get_ident
 from time import time
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QObject, QMimeData, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QObject, QMimeData, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from services.clipboard import ClipboardService
@@ -173,19 +173,45 @@ def test_publication_refuses_stale_precommit_clipboard_ticket(service, tmp_path)
 
 
 
-def test_adapter_checks_target_and_resource_at_last_commit(service, tmp_path):
+def test_adapter_checks_target_at_commit_without_stat(service, tmp_path):
     clipboard, port, _ = service
     path = _sample(tmp_path / 'source.png')
     data = clipboard.prepare_image(path, 'webp')
+    data.still_current = lambda *_: pytest.fail('No source stat in native GUI publication')
     data.prepublication_target_change = lambda: 'focus_changed'
     assert not clipboard.publish_prepared(data)
     assert data.publication_refusal == 'focus_changed'
     assert port.writes == 0
     data.prepublication_target_change = None
-    Path(data[0]).write_bytes(b'changed while waiting for handoff')
-    assert not clipboard.publish_prepared(data)
-    assert data.publication_refusal == 'resource_changed'
-    assert port.writes == 0
+    assert clipboard.publish_prepared(data)
+
+
+def test_delayed_worker_revalidates_unmanaged_source_and_offer(service, tmp_path):
+    clipboard, port, _ = service
+    gui_id = get_ident()
+    class Availability:
+        def verify_prepared(self, path, data):
+            assert get_ident() != gui_id
+            return data.still_current(path)
+
+    for change in ('source', 'offer'):
+        path = _sample(tmp_path / (change + '.png'))
+        data = clipboard.prepare_image(path, 'webp')
+        if change == 'source':
+            Image.new('RGBA', (48, 48), 'orange').save(path)
+        else:
+            Path(data[0]).write_bytes(b'changed while waiting for handoff')
+        results = []
+        loop = QEventLoop()
+        def completed(payload, error):
+            results.append((payload, error))
+            loop.quit()
+        clipboard.revalidate_prepared_async(path, data, completed, availability=Availability())
+        QTimer.singleShot(3000, loop.quit)
+        loop.exec()
+        assert results == [(None, '')]
+        assert port.writes == 0
+
 
 def test_export_cleanup_keeps_pending_and_retired_offers(service, tmp_path):
     clipboard, port, _ = service
