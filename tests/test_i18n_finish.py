@@ -94,8 +94,8 @@ def test_frame_picker_center_and_frame_actions(case):
   d.resize(d.width()+100,d.height());case.app.processEvents()
   assert abs(d.preview.geometry().center().x()-d.body.contentsRect().center().x())<=1
   assert not [text for text in texts(d) if '[MISSING:' in text]
-  d.slider.setValue(1);d._apply();assert storage.resource_metadata(path).get('thumb_frame')==1
-  reset=FramePickerDialog(owner,storage,path);reset._reset();assert not storage.resource_metadata(path).get('thumb_frame')
+  d.slider.setValue(1);d._apply();assert wait_until(lambda: d.saved);assert storage.resource_metadata(path).get('thumb_frame')==1
+  reset=FramePickerDialog(owner,storage,path);reset._reset();assert wait_until(lambda: reset.saved);assert not storage.resource_metadata(path).get('thumb_frame')
   d.deleteLater();reset.deleteLater();case.app.processEvents()
 
 def test_preview_information_order_long_text_and_animation(case):
@@ -128,3 +128,5 @@ def test_preview_information_order_long_text_and_animation(case):
  p.show_preview(str(source),pane.mapToGlobal(QPoint(20,20)),320,'','',info=info)
  assert p.ocr_heading.isHidden() and p.tags.isHidden()
  p.hide_preview();p.deleteLater();pane.close();case.app.processEvents()
+
+from test_phase2_interaction import wait_until

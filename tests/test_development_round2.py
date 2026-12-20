@@ -80,6 +80,7 @@ def test_frame_buttons_share_slider_boundaries_and_saved_frame(surface):
     dialog.next_frame.click();assert dialog.slider.value()==1 and not dialog.next_frame.isEnabled()
     dialog.previous_frame.click();assert dialog.slider.value()==0
     dialog.next_frame.click();dialog._apply()
+    assert wait_until(lambda: dialog.saved)
     assert s.storage.resource_metadata(s.paths[4])['thumb_frame']==1
     dialog.deleteLater()
 
@@ -98,7 +99,7 @@ def test_unsupported_resume_does_not_construct_an_orphan_worker(surface):
 
 def test_thumbnail_disk_cache_never_reopens_original_for_anim(surface,monkeypatch):
     from PIL import Image
-    from fluent_ui.components.emoji_card import _ThumbnailLoadTask
+    from fluent_ui.components.emoji_card import _ThumbnailLoadTask, _thumbnail_write_pool
     from services.animation_attributes import probe_animation
     s=surface
     for fmt,suffix in (('GIF','.gif'),('WEBP','.webp'),('PNG','.png')):
@@ -109,6 +110,8 @@ def test_thumbnail_disk_cache_never_reopens_original_for_anim(surface,monkeypatc
         task=_ThumbnailLoadTask(str(path),64,1,cache_file=str(disk));images=[]
         task.signals.finished.connect(lambda p,image,*_:images.append(image));task.run()
         assert not images[0].isNull() and not images[0].text('nekori.animation_frames')
+        _thumbnail_write_pool.waitForDone()
+        assert disk.is_file()
         path.unlink()  # Disk cache is sufficient, not an animation metadata carrier.
         with monkeypatch.context() as patch:
             patch.setattr(Image,'open',Mock(side_effect=AssertionError('thumbnail must not probe animation')))
@@ -170,8 +173,8 @@ def test_new_resource_focus_is_independent_and_rejects_quick_pass_reuse_drag(sur
     assert identity in s.storage.unseen_resource_ids()
     markers.cancel();position[0]+=1;card._is_dragging=True;markers.eventFilter(card,event)
     assert markers.pending is None;card._is_dragging=False
-    position[0]+=1;markers.eventFilter(card,event);QTest.qWait(350)
-    assert identity not in s.storage.unseen_resource_ids()
+    position[0]+=1;markers.eventFilter(card,event)
+    assert wait_until(lambda: identity not in s.storage.unseen_resource_ids())
     markers.pending=(card,identity,card.mapToGlobal(card.rect().topLeft()))
     g.set_node(s.other);assert markers.pending is None
 
@@ -193,3 +196,5 @@ def test_setting_hint_uses_real_star_and_new_settings_have_save_semantics(surfac
     center._stage('auto_category_icons',True);assert not s.storage.node(s.parent)['icon']
     assert center.save() and s.storage.node(s.parent)['icon']
     center.discard();center.close();center.deleteLater()
+
+from test_phase2_interaction import wait_until

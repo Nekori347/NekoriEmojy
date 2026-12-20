@@ -498,7 +498,15 @@ class FramePickerDialog(NekoriDialog):
         self.storage = storage
         self.path = path
         self.on_apply = on_apply
-        self.metadata = storage.resource_metadata(path)
+        self.saved = self.changed = False
+        self._pending_edit = None
+        self._edit_identity = None
+        if on_apply is None:
+            index = storage.index
+            record = index.resource(path)
+            if record is not None:
+                binding = index.watch_resource_binding(record['id'])
+                self._edit_identity = index, record['id'], record['relative_path'], binding, binding.state
 
         from fluent_ui.components.crop_preview import CropPreview
         self.preview = CropPreview(self, storage.representative_crop(path))
@@ -535,8 +543,8 @@ class FramePickerDialog(NekoriDialog):
         self.add_widget(self.frame_label)
 
         self.add_button(t("取消"), on_click=self.reject)
-        self.add_button(t("恢复自动"), on_click=self._reset)
-        self.add_button(t("使用此帧"), role="primary", on_click=self._apply)
+        self._reset_action = self.add_button(t("恢复自动"), on_click=self._reset)
+        self._apply_action = self.add_button(t("使用此帧"), role="primary", on_click=self._apply)
         self.setMinimumWidth(300)
         self._render(self.slider.value())
 
@@ -573,24 +581,68 @@ class FramePickerDialog(NekoriDialog):
         bind_text(self.frame_label, t('帧 {value_0} / {value_1}').format(value_0=int(index) + 1, value_1=self.frame_count), 'setText')
 
     def _apply(self):
-        self.metadata["thumb_frame"] = int(self.slider.value())
-        if self.preview.crop:self.metadata["thumb_crop"]=list(self.preview.crop)
-        else:self.metadata.pop("thumb_crop",None)
+        frame = int(self.slider.value())
         if self.on_apply is not None:
-            self.on_apply(int(self.slider.value()))
+            self.on_apply(frame)
+            self.saved = self.changed = True
+            self.accept()
         else:
-            self.storage.set_resource_metadata(self.path, self.metadata)
-        # The owning gallery publishes the saved representative after exec.
-        self.saved = True
-        self.accept()
+            self._save_representative(frame, tuple(self.preview.crop) if self.preview.crop else None)
 
     def _reset(self):
-        self.metadata.pop("thumb_frame", None)
-        self.metadata.pop("thumb_crop", None)
         self.preview.reset_crop()
         if self.on_apply is not None:
             self.on_apply(0)
+            self.saved = self.changed = True
+            self.accept()
         else:
-            self.storage.set_resource_metadata(self.path, self.metadata)
-        self.saved = True
-        self.accept()
+            self._save_representative(None, None)
+
+    def _save_representative(self, frame, crop):
+        if self._pending_edit is not None:
+            return
+        if self._edit_identity is None:
+            return self._representative_error()
+        from services.interactive_write import interactive_writes
+        storage = self.storage
+        expected, resource_id, relative_path, binding, version = self._edit_identity
+
+        def write(index, cancel):
+            if index is not expected or not binding.unchanged(version):
+                return None
+            return storage.edit_resource_representative(index, cancel, resource_id, relative_path,
+                                                        binding, version, frame, crop)
+
+        self._pending_edit = interactive_writes(storage).submit(write, self._representative_done)
+        if self._pending_edit is not None:
+            self._apply_action.setEnabled(False)
+            self._reset_action.setEnabled(False)
+        else:
+            self._representative_error()
+
+    def _representative_error(self, details=''):
+        message(self, t("保存失败"), details or t("文件已发生变化"), code="FRAME")
+
+    def _representative_done(self, changed, error):
+        from concurrent.futures import CancelledError
+        from shiboken6 import isValid
+        if not isValid(self):
+            return
+        cancel, self._pending_edit = self._pending_edit, None
+        self._apply_action.setEnabled(True)
+        self._reset_action.setEnabled(True)
+        if isinstance(error, CancelledError) or (changed is None and cancel is not None and cancel.is_set()):
+            super().reject()
+        elif error is not None or changed is None:
+            self._representative_error(str(error) if error else '')
+        else:
+            # The owning gallery only publishes the committed result.
+            self.saved = True
+            self.changed = changed
+            self.accept()
+
+    def reject(self):
+        if self._pending_edit is not None:
+            self._pending_edit.set()
+            return
+        super().reject()

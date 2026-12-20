@@ -3359,7 +3359,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _choose_thumbnail_frame(self, path):
         if not ActionPolicy.enabled('thumbnail_frame', self._action_context([path], revalidate=True)):
             return
-        if not dialogs.FramePickerDialog(self.window(), self.storage, path).exec():
+        dialog = dialogs.FramePickerDialog(self.window(), self.storage, path)
+        if not dialog.exec() or not getattr(dialog, 'changed', True):
             return
         # One resource mutation, one projection/cache refresh, irrespective of
         # how many category occurrences currently display this resource.

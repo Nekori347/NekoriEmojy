@@ -12,6 +12,7 @@ class NewResourceMarkers(QWidget):
         self.gallery = gallery
         self.ids = set()
         self.pending = None
+        self._writing = set()
         self.last_pointer = QCursor.pos()
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -73,7 +74,41 @@ class NewResourceMarkers(QWidget):
                 or origin != card.mapToGlobal(card.rect().topLeft())):return
         hit = QApplication.widgetAt(QCursor.pos())
         if hit is None or (hit is not card and not card.isAncestorOf(hit)):return
-        self.gallery.storage.mark_resource_seen(identity)
+        if identity in self._writing:
+            return
+        from services.interactive_write import interactive_writes
+        storage = self.gallery.storage
+        library = storage.index
+        binding = library.watch_resource_binding(identity)
+        version = binding.state
+
+        def current():
+            return storage.index is library and binding.unchanged(version)
+
+        def write(index, cancel):
+            if index is library and current():
+                return storage.mark_resource_seen(identity, index=index, cancel=cancel,
+                                                  valid=current, notify=False)
+            return None
+
+        def finished(result, error):
+            from shiboken6 import isValid
+            if not isValid(self):
+                return
+            self._writing.discard(identity)
+            if error is None and result is not None and current():
+                # A quiet local flag, not a catalog or thumbnail invalidation.
+                self.ids.discard(identity)
+                self.setVisible(bool(self.ids) and storage.config.get('show_new_resource_markers', True))
+                self.update()
+            elif error is not None:
+                from concurrent.futures import CancelledError
+                if not isinstance(error, CancelledError):
+                    import logging
+                    logging.getLogger(__name__).warning('Could not mark a resource seen: %s', error)
+
+        if interactive_writes(storage).submit(write, finished) is not None:
+            self._writing.add(identity)
 
     def paintEvent(self, event):
         if not self.gallery.config.get('show_new_resource_markers', True):return

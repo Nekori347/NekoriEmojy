@@ -147,6 +147,7 @@ def test_picker_snapshot_and_backfill_each_preserve_newer_metadata(surface,monke
         # Enrichment while a stale picker is open must survive its actual save.
         assert idx.set_animation_attribute(idx.resource(path),True)
         picker.preview.crop=(.55,.1,.95,.9);picker.slider.setValue(1);picker._apply()
+        wait_until(lambda: picker.saved)
         assert idx.resource_metadata(record['id'])['animation']['animated'] is True
         assert s.storage.representative_crop(path)==(.55,.1,.95,.9)
         legacy();original=probe_animation

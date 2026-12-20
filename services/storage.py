@@ -448,10 +448,18 @@ class StorageService:
         with self.index.connect(search=False) as db:
             return {row[0] for row in db.execute('SELECT resource_id FROM resource_unseen')}
 
-    def mark_resource_seen(self, resource_id):
-        with self.index.connect(search=False) as db:
+    def mark_resource_seen(self, resource_id, *, index=None, cancel=None, valid=None, notify=True):
+        index = self.index if index is None else index
+        with index.connect(search=False) as db:
+            if cancel is not None:
+                from services.index_transaction import begin_interactive
+                begin_interactive(db, cancel)
+            if valid is not None and not valid():
+                return None
             changed = db.execute('DELETE FROM resource_unseen WHERE resource_id=?', (resource_id,)).rowcount
-        if changed:self.unseen_changed.emit()
+        if changed and notify:
+            self.unseen_changed.emit()
+        return bool(changed)
 
     def clear_unseen_resources(self):
         with self.index.connect(search=False) as db:
@@ -602,6 +610,40 @@ class StorageService:
         record = self.index.resource(filepath)
         if record:
             self.index.set_resource_metadata(record["id"], values)
+
+    def edit_resource_representative(self, index, cancel, resource_id, relative_path, binding, version, frame, crop):
+        from concurrent.futures import CancelledError
+        from services.index_transaction import begin_interactive
+        with index.connect(search=False) as db:
+            begin_interactive(db, cancel)
+            row = db.execute("SELECT relative_path,metadata_json FROM resources WHERE id=?", (resource_id,)).fetchone()
+            if (index is not self.index or not row or row[0] != relative_path
+                    or not binding.unchanged(version)):
+                return None
+            try:
+                prior = json.loads(row[1] or "{}")
+            except ValueError:
+                prior = {}
+            if not isinstance(prior, dict):
+                prior = {}
+            updated = dict(prior)
+            if frame is None:
+                updated.pop("thumb_frame", None)
+            else:
+                updated["thumb_frame"] = frame
+            if crop is None:
+                updated.pop("thumb_crop", None)
+            else:
+                updated["thumb_crop"] = list(crop)
+            if updated == prior:
+                return False
+            if cancel.is_set():
+                raise CancelledError()
+            db.execute("UPDATE resources SET metadata_json=? WHERE id=?",
+                       (json.dumps(updated, ensure_ascii=False), resource_id))
+            if cancel.is_set():
+                raise CancelledError()
+        return True
 
     def all_tags(self):
         """Tag to usage count, used by the quick filter strip."""
