@@ -99,6 +99,8 @@ class ImportQueue(QObject):
         reason=self.recovery_block_reason(rid)
         if reason:raise RuntimeError(reason)
         request.state='waiting';request.errors=[];request.paths=[]
+        from services.crash_evidence import record_import
+        record_import(rid,'queued',source=self._source_kind(request.sources),recovery=True)
         self.waiting.append(rid);self._track_active()
         self.changed.emit(rid);QTimer.singleShot(0,self,self._next)
 
@@ -141,6 +143,17 @@ class ImportQueue(QObject):
                             resolve_before=True,unsupported=not portable)
         self.changed.emit(request.id)
         return request.id
+
+    @staticmethod
+    def _discard_sources(request):
+        from services.resource_import import ImportBytes
+        # The queue owns these copied virtual-file payloads. If no worker
+        # consumed them, releasing the list alone does not retire their bytes.
+        for source in request.sources:
+            if isinstance(source,ImportBytes):
+                source.data=b''
+                source.fallback_url=''
+        request.sources.clear()
 
     @property
     def busy(self):
@@ -185,9 +198,9 @@ class ImportQueue(QObject):
             elif request.state=='stopping':
                 # create() is one transaction: a failed admission left nothing
                 # for the stop writer to retire. No worker can have started.
-                request.state='cancelled';request.sources.clear()
+                request.state='cancelled';self._discard_sources(request)
             else:
-                request.state='failed';request.failed=1;request.sources.clear()
+                request.state='failed';request.failed=1;self._discard_sources(request)
                 request.errors.append(str(result.exception()))
             self.changed.emit(rid)
         elif request.state=='waiting' and not self._closing:
@@ -281,7 +294,7 @@ class ImportQueue(QObject):
         if header.get('unsupported'):
             request.state='waiting_source'
             request.phase='此任务需要重新提供来源，不能安全重放'
-            request.sources.clear()
+            self._discard_sources(request)
         elif header.get('delete_after'):
             request.phase='删除来源任务需人工核对，不能自动重放'
         else:
@@ -477,7 +490,7 @@ class ImportQueue(QObject):
         if request.state!='stopping' or self.current==request.id or receipt is None or not receipt.done():return
         error=receipt.exception()
         if error is None:
-            request.state='cancelled';request.sources.clear()
+            request.state='cancelled';self._discard_sources(request)
         else:
             request.state='stop_failed';request.errors.append(str(error))
         self.changed.emit(request.id)

@@ -103,7 +103,10 @@ def test_waiting_virtual_cancel_discards_payload(surface):
     from services.resource_import import ImportBytes,ImportTarget
     payload=ImportBytes(b'owned','http://127.0.0.1/never-read')
     rid=surface.g.imports.submit([payload],ImportTarget(surface.parent),surface.g)
-    surface.g.imports.cancel(rid);QTest.qWait(30)
+    queue=surface.g.imports
+    queue.cancel(rid)
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda:queue.requests[rid].state=='cancelled' and not queue.busy)
     assert payload.data==b'' and payload.fallback_url==''
 
 

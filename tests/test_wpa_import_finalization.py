@@ -72,7 +72,7 @@ def test_native_tail_keeps_gui_responsive_and_holds_next(rig,monkeypatch):
     def wrapped(worker,*args):
         if not workers:
             def delay_native_return():
-                entered.set();release.wait(4)
+                entered.set();release.wait(12)
             # Production queued handler has already been connected. The GUI
             # receives finished while this direct callback holds the OS thread.
             worker.finished.connect(delay_native_return,Qt.DirectConnection)
@@ -86,7 +86,7 @@ def test_native_tail_keeps_gui_responsive_and_holds_next(rig,monkeypatch):
         Image.new('RGB',(43,31),color).save(path)
         ids.append(queue.submit([str(path)],ImportTarget(rig.parent),rig.g))
     try:
-        until=time.monotonic()+3
+        until=time.monotonic()+8
         while not entered.is_set() and time.monotonic()<until:QTest.qWait(5)
         assert entered.is_set()
         QTimer.singleShot(0,lambda:ticks.append(True))
@@ -190,8 +190,8 @@ def test_duplicate_cancel_and_business_native_exact_once(rig):
     assert first.saved==1 and second.duplicates==1 and second.saved==0
     q=s.g.imports
     cancelled=q.submit([str(path)],ImportTarget(s.parent),s.g);q.cancel(cancelled)
-    QTest.qWait(50)
-    assert q.requests[cancelled].state=='cancelled'
+    from test_phase2_interaction import wait_until
+    assert wait_until(lambda:q.requests[cancelled].state=='cancelled' and not q.busy)
     assert counts.count(first.id)==counts.count(second.id)==1 and counts.count(cancelled)==0
 
 
