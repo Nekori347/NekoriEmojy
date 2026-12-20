@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject,Signal,QTimer,QProcess,QProcessEnvironment,QEvent
 from PySide6.QtWidgets import QApplication,QWidget
 from services.backup_activity import activity_for
-from services.library_backup import atomic_json,output_directory,CONFIG_KEYS,utc_now
+from services.library_backup import BackupError,atomic_json,output_directory,CONFIG_KEYS,utc_now
 
 STATUS_TEXT={'never':'尚未备份','waiting':'等待开始','running':'正在备份',
              'paused':'因前台繁忙暂缓','success':'备份成功','failed':'备份失败'}
@@ -181,10 +181,29 @@ class BackupService(QObject):
             return
         if self._retry_at and now>=self._retry_at and not self._busy_reason():
             self._retry_at=0
+            rejected = None
             try:
                 self.request_backup(retry=True)
+            except (BackupError, OSError, ValueError) as error:
+                # Rejecting a retry before QProcess starts is terminal too.
+                # Reuse the original request's notification and keep the
+                # last verified backup until a later successful attempt.
+                reason = '\u65e0\u6cd5\u542f\u52a8\u5907\u4efd\u5de5\u4f5c\u8fdb\u7a0b'
+                self.state.update(state='failed', last_error=reason)
+                self.state.pop('active_job', None)
+                self.detail = reason
+                self.activity.tracking = False
+                self.diagnostic_details = str(error) or type(error).__name__
+                try:
+                    self._persist()
+                except OSError as persist_error:
+                    self.diagnostic_details += '\n' + str(persist_error)
+                rejected = dict(type='failed', reason=reason, details=self.diagnostic_details)
             finally:
                 self._sync_timer()
+            if rejected is not None:
+                self._publish(final='failed')
+                self.completed.emit(rejected)
             return
         if not self.config.get('backup_enabled',False):return
         anchors=[self.state.get(k) for k in ('last_attempt_at','enabled_since') if self.state.get(k)]

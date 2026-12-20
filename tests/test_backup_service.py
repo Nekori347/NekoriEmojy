@@ -190,18 +190,39 @@ def test_changed_attempt_reuses_notice_and_queued_retry_can_be_cancelled(tmp_pat
     s.shutdown();parent.deleteLater()
 
 
-def test_disabled_auto_backup_stops_timer_after_rejected_retry(tmp_path, monkeypatch):
-    import pytest
+def test_rejected_manual_backup_retry_is_terminal_even_with_auto_backup_off(tmp_path, monkeypatch):
+    from PySide6.QtCore import QProcess
+    from fluent_ui.components.feedback import FeedbackHost
+    from services.library_backup import BackupError
     _, parent, service = service_at(tmp_path)
+    service.host = FeedbackHost(parent)
+    service.job = dict(id='attempt', mode='backup')
+    service.notification_id = 'manual-request'
+    success = '2026-12-20T00:00:00+00:00'
+    service.state.update(last_success_at=success, last_valid_location='last-good.zip')
+    service.process = QProcess(service)
+    service.outcome = dict(type='changed', reason='library mutated')
+    service._finished(3, QProcess.NormalExit)
+    assert service.timer.isActive() and service.pending
+    notice = 'backup:manual-request'
+    assert service.host.named_tasks[notice]['state'] == 'waiting'
+    completed = []
+    service.completed.connect(completed.append)
     monkeypatch.setattr(service, 'request_backup',
-                        lambda **kwargs: (_ for _ in ()).throw(OSError('test destination unavailable')))
+                        lambda **kwargs: (_ for _ in ()).throw(BackupError('test destination unavailable')))
     service._retry_at = time.monotonic() - 1
-    service._sync_timer()
-    assert service.timer.isActive()
     try:
-        with pytest.raises(OSError):
-            service._tick()
+        service._tick()
         assert not service.pending and not service.timer.isActive()
+        assert service.state['state'] == 'failed' and service.state['last_success_at'] == success
+        assert service.state['last_valid_location'] == 'last-good.zip'
+        assert 'active_job' not in service.state
+        assert json.loads(service.state_path.read_text('utf-8'))['state'] == 'failed'
+        assert len(service.host.named_tasks) == 1
+        task = service.host.named_tasks[notice]
+        assert task['state'] == 'error' and task['resume'] is not None
+        assert 'test destination unavailable' in task['details']
+        assert len(completed) == 1 and completed[0]['type'] == 'failed'
     finally:
         service.shutdown()
         parent.deleteLater()
