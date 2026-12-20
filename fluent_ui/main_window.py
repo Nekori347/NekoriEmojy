@@ -831,6 +831,13 @@ class MainWindow(NekoriWindow):
         if changed_key in ('sidebar_mode', 'sidebar_icon_size', 'sidebar_show_labels'):
             self.gallery_interface.sidebar.apply_presentation()
             return
+        if changed_key == 'preview_delay':
+            self.gallery_interface.on_settings_changed(changed_key)
+            self.quick_panel.preview_controller.set_delay(self.config.get(changed_key, 500))
+            return
+        if changed_key == 'sound_volume' or changed_key.endswith(('_sound_enabled', '_sound_path')):
+            # Sound reads these preferences on playback, not via Qt styling.
+            return
         if changed_key == "always_on_top":
             self._sync_main_topmost()
 
@@ -887,8 +894,6 @@ class MainWindow(NekoriWindow):
 
         else:
             self.gallery_interface.on_settings_changed(changed_key)
-            if changed_key == "preview_delay":
-                self.quick_panel.preview_controller.set_delay(self.config.get(changed_key, 500))
             self.quick_panel.update_theme()
             if changed_key == "":
                 self._sync_main_topmost()

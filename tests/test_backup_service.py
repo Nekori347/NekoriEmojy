@@ -62,10 +62,17 @@ def test_cancel_shutdown_and_restart_preserve_last_success(tmp_path):
 def test_auto_backup_off_by_default_and_enable_does_not_start_immediately(tmp_path):
     app,parent,s=service_at(tmp_path)
     assert not s.config.get('backup_enabled') and not s.active and not s.directory.exists()
+    assert not s.timer.isActive()
     s.state['last_attempt_at']='2020-01-01T00:00:00+00:00'
     s.config.config['backup_enabled']=True;s.configure();s._tick()
     assert s.state['enabled_since'] and not s.active
     assert s.state['last_attempt_at']=='2020-01-01T00:00:00+00:00'
+    assert s.timer.isActive()
+    s.config.config['backup_enabled']=False;s.configure()
+    assert not s.timer.isActive()
+    assert s.request_backup() and s.timer.isActive()
+    until(lambda:not s.active)
+    assert s.state['state']=='success' and not s.timer.isActive()
     s.shutdown();parent.deleteLater()
 
 

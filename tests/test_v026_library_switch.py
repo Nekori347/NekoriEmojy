@@ -83,7 +83,7 @@ def test_roundtrip_settings_services_and_representative_signal(case, monkeypatch
     assert active.library_root==new.library_root
     assert departed.cancelled.is_set() and old.ocr._closing and old.desktop_imports._closing
     assert w.gallery_interface.renderer.loader.animation_backfill.timer.isActive()
-    assert w.gallery_interface.backups.timer.isActive()
+    assert w.gallery_interface.backups.timer.isActive() == bool(cfg.get('backup_enabled'))
     assert not active.unseen_resource_ids()
     assert old.unseen_resource_ids()
     assert active.node(b)['icon'] and not old.node(a)['icon']

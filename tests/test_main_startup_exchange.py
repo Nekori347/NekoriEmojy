@@ -56,3 +56,15 @@ def test_settings_visible_split_button_keeps_settings_as_owner(case, tmp_path, m
     with ZipFile(parts[0]) as archive:
         assert archive.testzip() is None and 'catalog.json' in archive.namelist()
     assert source.read_bytes() == source_bytes
+
+def test_saved_sound_and_preview_delay_do_not_restyle_quick_panel(case, monkeypatch):
+    from unittest.mock import Mock
+    _, window, *_ = case
+    restyle = Mock()
+    monkeypatch.setattr(window.quick_panel, 'update_theme', restyle)
+    window.config.config.update(sound_volume=48, send_sound_enabled=False, preview_delay=731)
+    for key in ('sound_volume', 'send_sound_enabled', 'preview_delay'):
+        window.setting_interface.settings_changed.emit(key)
+    restyle.assert_not_called()
+    assert window.quick_panel.preview_controller.delay == 731
+    assert window.gallery_interface.preview_controller.delay == 731
