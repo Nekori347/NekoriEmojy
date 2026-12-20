@@ -12,7 +12,8 @@ from PySide6.QtCore import QMimeData, QPoint, QThread, QTimer
 from fluent_ui.components.drop_contract import (
     DragSession, DropTarget, INSERT_BEFORE, MOVE, NODE_MIME, RESOURCE_MIME)
 from services.library_switch import busy_reason
-from test_phase2_interaction import surface, wait_for_write
+from test_phase2_interaction import surface, wait_for_write, wait_until
+from test_v026_library_switch import case, save_to
 
 
 def ids(s):
@@ -177,3 +178,47 @@ def test_sql_failure_reports_drag_failure_and_no_projection(surface, monkeypatch
     wait_for_write(s.storage)
     assert operation.state == 'failed' and 'sort_abort_test' in operation.error
     assert ids(s) == before and projected.call_count == 0 and notice.call_count == 1
+
+
+def test_pending_sort_guards_real_library_switch_and_never_writes_into_new_library(case):
+    from services.library_index import ROOT
+    app, window, old, new, config = case
+    existing = next(row['id'] for row in old.index.nodes() if row['name'] == 'OLD')
+    sibling = old.create_node('Second')
+    window.gallery_interface.sidebar.refresh_list(ROOT)
+    new_before = new.index.content(ROOT)
+    with sqlite3.connect(old.index.path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        assert window.gallery_interface.sidebar._on_nodes_dropped([sibling], ROOT, 0)
+        with pytest.raises(RuntimeError):
+            window.switch_library(new.library_root, 'open', dict(config.config))
+        assert window.storage is old
+    wait_for_write(old)
+    assert [r['id'] for r in old.index.content(ROOT)][:2] == [sibling, existing]
+    assert save_to(window, new)
+    assert window.storage.index.root == new.index.root and new.index.content(ROOT) == new_before
+    assert old.interactive_writes.submit(lambda *_: True, lambda *_: None) is None
+
+
+def test_resource_sort_not_serialized_behind_unrelated_storage_prepare_lock(surface):
+    s = surface
+    path, moving, anchor = resource(s)
+    # Represent the distinct storage-level RLock held by import media prep.
+    # Unlike the SQLite test, the sort transaction itself can complete now.
+    locked, release = Event(), Event()
+    def hold():
+        with s.storage.lock:
+            locked.set()
+            release.wait(3)
+    thread = Thread(target=hold)
+    thread.start()
+    try:
+        assert locked.wait(1)
+        operation = resource_drop(s, path, anchor)
+        assert wait_until(lambda: operation.state != 'awaiting_write', timeout=1)
+        assert operation.state == 'committed' and not release.is_set() and thread.is_alive()
+        order = ids(s)
+        assert order.index(moving) + 1 == order.index(anchor)
+    finally:
+        release.set()
+        thread.join(3)
