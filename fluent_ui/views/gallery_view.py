@@ -1836,6 +1836,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def _cancel_view_gestures(self):
         self.preview_controller.cancel()
+        markers = getattr(self, "new_markers", None)
+        if markers is not None:
+            markers.cancel()
         for card in self.renderer.active.values():
             if isinstance(card, EmojiCard):
                 card.cancel_pointer_press()

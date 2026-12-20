@@ -68,7 +68,8 @@ class NewResourceMarkers(QWidget):
         self.pending = None
         if not pending:return
         card, identity, origin = pending
-        if (not card.isVisible() or card.entry_id != identity or card._is_dragging
+        if (not self.gallery.scroll_area.isEnabled() or not card.isVisible()
+                or card.entry_id != identity or card._is_dragging
                 or QApplication.mouseButtons() or getattr(self.gallery,'_gallery_drag_session',None)
                 or not self.gallery.config.get('show_new_resource_markers',True)
                 or origin != card.mapToGlobal(card.rect().topLeft())):return
