@@ -47,6 +47,18 @@ class _ThumbnailWriteTask(QRunnable):
             _thumbnail_write_slots.release()
 
 
+def thumbnail_source_stamp(path):
+    """Opaque file version. Read on the QuickPanel query/decode lanes, not Qt."""
+    import stat
+    try:
+        current = os.stat(path)
+        if stat.S_ISREG(current.st_mode):
+            return (current.st_mtime_ns, current.st_size, current.st_ctime_ns, current.st_ino)
+    except OSError:
+        pass
+    return None
+
+
 class _ThumbnailLoadTask(QRunnable):
     """在线程池中解码缩略图，只传递 QImage，不在线程中创建 QPixmap。"""
 
@@ -66,11 +78,8 @@ class _ThumbnailLoadTask(QRunnable):
     def _matches_source(self):
         if self.source_stamp is None:
             return True
-        try:
-            current = os.stat(self.image_path)
-        except OSError:
-            return False
-        return (current.st_mtime_ns, current.st_size) == self.source_stamp
+        current = thumbnail_source_stamp(self.image_path)
+        return current is not None and current[:len(self.source_stamp)] == self.source_stamp
 
     def run(self):
         image = None
@@ -240,6 +249,8 @@ class EmojiCard(QLabel):
         self.frame = int(frame or 0)
         self.crop = crop
         self.thumbnail_library_id = library_id
+        self._versioned_thumbnail = False
+        self._thumbnail_source_stamp = None
         self._animated = animated is True
         # Set by the gallery: returns every path that should travel with one drag.
         self.drag_payload_provider = None
@@ -349,6 +360,14 @@ class EmojiCard(QLabel):
             self.update_size(self.current_size, load_image=True)
         return True
 
+    def set_thumbnail_source_stamp(self, stamp):
+        if self._versioned_thumbnail and self._thumbnail_source_stamp == stamp:
+            return False
+        self._versioned_thumbnail = True
+        self._thumbnail_source_stamp = stamp
+        self.clear_resources()
+        return True
+
     def _cancel_thumbnail_task(self):
         task = self._load_task
         self._load_task = None
@@ -369,7 +388,8 @@ class EmojiCard(QLabel):
     def _cache_key(self, target_img_size):
         # One key format for the whole app: the card and the shared cache must
         # agree, and the key carries the library identity.
-        return ThumbnailCache.cache_key(self.image_path, target_img_size, self.frame, self.crop, self.thumbnail_library_id)
+        key = ThumbnailCache.cache_key(self.image_path, target_img_size, self.frame, self.crop, self.thumbnail_library_id)
+        return f'{key}|source={self._thumbnail_source_stamp}' if self._versioned_thumbnail else key
 
     def _on_thumbnail_loaded(
         self, image_path, image, request_id, target_size
@@ -387,8 +407,9 @@ class EmojiCard(QLabel):
         if image is None or image.isNull():
             self._is_loaded = False
             self._loaded_size = 0
-            import os
-            self.setText("?" if not os.path.isfile(self.image_path) else " ")
+            present = (self._thumbnail_source_stamp is not None if self._versioned_thumbnail
+                       else os.path.isfile(self.image_path))
+            self.setText(" " if present else "?")
             return
 
         pixmap = QPixmap.fromImage(image)
@@ -406,6 +427,8 @@ class EmojiCard(QLabel):
         self._loaded_size = self.current_size
 
     def _load_thumbnail_async(self, target_size):
+        if self._versioned_thumbnail and self._thumbnail_source_stamp is None:
+            return
         if self._is_loading and self._loading_size == target_size:
             return
 
@@ -430,6 +453,7 @@ class EmojiCard(QLabel):
             request_id,
             self.frame,
             crop=self.crop,
+            source_stamp=self._thumbnail_source_stamp,
         )
         task.signals.finished.connect(self._on_thumbnail_loaded)
         self._load_task = task

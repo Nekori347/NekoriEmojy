@@ -9,7 +9,7 @@ from PySide6.QtGui import QCursor, QGuiApplication
 from fluent_ui.components.controls import SearchLineEdit
 from qfluentwidgets import ScrollArea, isDarkTheme, BodyLabel
 
-from fluent_ui.components.emoji_card import EmojiCard
+from fluent_ui.components.emoji_card import EmojiCard, thumbnail_source_stamp
 from fluent_ui.components.hover_preview import HoverPreviewPopup
 from fluent_ui.components.hover_preview_controller import CatalogPreviewSource, HoverPreviewController
 from services.send_target import SendTargetService, SendResult
@@ -59,6 +59,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self._painted_scope = None
         self._cached_query = None
         self._cached_results = None
+        self._cached_records = ()
         self._activation_guard = False
         # When the panel hides itself because it lost focus, remember when: a
         # tray click makes it lose focus, so the click that follows is the
@@ -90,6 +91,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         from fluent_ui.components.import_queue import import_queue
         self.imports=import_queue(self.storage)
         self.imports.files_finished.connect(self._queued_import_finished)
+        self.imports.resources_committed.connect(self._thumbnail_sources_committed)
         from services.backup_service import backup_service
         backup_service(self.storage).attach(self)
         
@@ -171,12 +173,17 @@ class QuickPanel(QWidget, CatalogPreviewSource):
 
     def _availability_changed(self, path, status):
         self._cached_query = self._cached_results = None
+        affected = False
         for card in self._all_card_widgets:
             if card.image_path == path:
+                card.set_thumbnail_source_stamp(None)
+                affected = True
                 card.setProperty('state', status)
                 from services.i18n import t
                 card.setToolTip(t('表情文件缺失') if status == 'missing' else '')
                 card.update_style()
+        if affected and self.isVisible():
+            self._perform_search(force=True)
 
     def showEvent(self,event):
         super().showEvent(event)
@@ -244,7 +251,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self._deferred_library_read=False
             self.search_timer.start(0)
 
-    def _perform_search(self, force=False):
+    def _perform_search(self, force=False, *, recheck_source=False):
         self._sync_result_scope()  # show_at_cursor may have blocked textChanged
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
@@ -254,7 +261,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         limit = self.config.get("recent_limit", 30)
         index = self.storage.index
         query_key = (index, keyword, limit, index.search_revision if keyword else index.recent_revision)
-        if not force and query_key == self._cached_query and self._cached_results is not None:
+        cached = not force and query_key == self._cached_query and self._cached_results is not None
+        if cached and not recheck_source:
             return
         if self._search_executor is None:
             return
@@ -263,8 +271,15 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 self._search_again |= force
                 return
             self._search_future.cancel()
-        future = (self._search_executor.submit(self.storage.search_records, keyword, limit=30) if keyword
-                  else self._search_executor.submit(self.storage.recent_records, limit))
+        storage = self.storage
+        cached_records = self._cached_records if cached else None
+        def read():
+            records = cached_records
+            if records is None:
+                records = storage.search_records(keyword, limit=30) if keyword else storage.recent_records(limit)
+            paths = tuple(index.absolute_path(row) for row in records)
+            return records, paths, tuple(thumbnail_source_stamp(path) for path in paths), cached
+        future = self._search_executor.submit(read)
         self._search_future = future
         self._search_key = query_key
         self._search_again = False
@@ -287,8 +302,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self._perform_search(force=True)
             return
         try:
-            records = future.result()
-            results = tuple(index.absolute_path(record) for record in records)
+            records, results, stamps, rechecked = future.result()
         except Exception:
             self._cached_query = None
             if not future.cancelled() and self.isVisible():
@@ -301,19 +315,33 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                     self.grid_layout.addWidget(self.empty_label, 0, 0)
                     self.empty_label.show()
         else:
-            self._cached_query, self._cached_results = query_key, results
-            self._apply_search_results(index, keyword, results, records)
+            if rechecked:
+                # The live card may already have a new representative frame
+                # not reflected in cached search metadata. Refresh pixels only.
+                if query_key == self._cached_query:
+                    by_key = {(row['id'], path): stamp for row, path, stamp in zip(records, results, stamps)}
+                    changed = False
+                    for card in self._all_card_widgets:
+                        identity = (card.entry_id, card.image_path)
+                        if card.entry_index is index and identity in by_key:
+                            changed |= card.set_thumbnail_source_stamp(by_key[identity])
+                    if changed and self.isVisible():
+                        self._apply_lazy_loading()
+            else:
+                self._cached_query, self._cached_results, self._cached_records = query_key, results, records
+                self._apply_search_results(index, keyword, results, records, stamps)
         finally:
             if again:
                 self._perform_search(force=True)
 
-    def _apply_search_results(self, index, keyword, results, records):
+    def _apply_search_results(self, index, keyword, results, records, stamps=()):
         # Retain a renderer for the same resource. Ordinary recent persistence
         # often supplies exactly the same list, including the card being clicked.
         old = self._all_card_widgets
         previous = {(c.entry_index, c.entry_id, c.image_path): (n, c) for n, c in enumerate(old)}
         cards = []
         size = self.config.get('quick_panel_thumbnail_size', 72)
+        thumbnails_changed = False
         for n, (path, record) in enumerate(zip(results, records)):
             frame = self.storage.representative_frame(record)
             crop = self.storage.representative_crop(record)
@@ -351,6 +379,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 card.activated.connect(send_card)
                 card.hover_started.connect(lambda path, w=card: self._on_card_hover_started(w, path))
                 card.hover_ended.connect(lambda w=card: self._on_card_hover_ended(w))
+            if n < len(stamps):
+                thumbnails_changed |= card.set_thumbnail_source_stamp(stamps[n])
             cards.append(card)
         if cards != old:
             self.preview_controller.cancel()
@@ -362,6 +392,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self._all_card_widgets = cards
             if cards and self.isVisible():
                 self._trigger_responsive_layout(force=True)
+        elif thumbnails_changed and self.isVisible():
+            self._apply_lazy_loading()
         if cards:
             self.grid_layout.removeWidget(self.empty_label)
             self.empty_label.hide()
@@ -494,6 +526,19 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         except Exception as error:
             self.feedback_host.finish(t('导入失败'), str(error), outcome='error')
             self._activation_guard_timer.start(180)
+
+    def _thumbnail_sources_committed(self, paths, _parents):
+        # A same-path replacement need not change the availability status.
+        changed = {os.path.normcase(path) for path in paths}
+        affected = [card for card in self._all_card_widgets
+                    if os.path.normcase(card.image_path) in changed]
+        if not affected:
+            return
+        self._cached_query = None
+        for card in affected:
+            card.set_thumbnail_source_stamp(None)
+        if self.isVisible():
+            self._perform_search(force=True)
 
     def _queued_import_finished(self,request):
         self._cached_query=self._cached_results=None
@@ -631,11 +676,11 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             from PySide6.QtCore import QSignalBlocker
             with QSignalBlocker(self.search_box):self.search_box.setText(search_text)
             self.search_timer.stop()
-            self._perform_search()
+            self._perform_search(recheck_source=True)
         elif self.search_box.text():
             self.search_box.clear()
         else:
-            self._perform_search()
+            self._perform_search(recheck_source=True)
         
         # 计算位置
         cursor_pos = QCursor.pos()
