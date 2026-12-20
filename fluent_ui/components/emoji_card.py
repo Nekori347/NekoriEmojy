@@ -1,4 +1,5 @@
 import os
+from threading import BoundedSemaphore
 
 from PySide6.QtWidgets import QLabel, QApplication, QMenu
 from PySide6.QtGui import QCursor, QDrag, QPixmap, QImageReader, QPixmapCache
@@ -13,10 +14,43 @@ class _ThumbnailLoadSignals(QObject):
     finished = Signal(str, object, int, int)
 
 
+# Disk persistence is opportunistic; cold paint must not wait for PNG encoding
+# and a stalled drive must not build an unbounded queue of decoded QImages.
+_thumbnail_write_pool = QThreadPool()
+_thumbnail_write_pool.setMaxThreadCount(1)
+_thumbnail_write_slots = BoundedSemaphore(8)
+
+
+class _ThumbnailWriteTask(QRunnable):
+    def __init__(self, path, image):
+        super().__init__()
+        self.path, self.image = path, image
+
+    def run(self):
+        import tempfile
+        temporary = None
+        try:
+            if os.path.isfile(self.path):
+                return
+            fd, temporary = tempfile.mkstemp(suffix='.tmp', dir=os.path.dirname(self.path))
+            os.close(fd)
+            if self.image.save(temporary, 'PNG'):
+                os.replace(temporary, self.path)
+        except OSError:
+            pass  # Atomic disk cache is optional, not a render failure.
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            _thumbnail_write_slots.release()
+
+
 class _ThumbnailLoadTask(QRunnable):
     """在线程池中解码缩略图，只传递 QImage，不在线程中创建 QPixmap。"""
 
-    def __init__(self, image_path, target_size, request_id, frame=0, cache_file=None, crop=None):
+    def __init__(self, image_path, target_size, request_id, frame=0, cache_file=None, crop=None, source_stamp=None):
         super().__init__()
         self.image_path = image_path
         self.target_size = target_size
@@ -24,9 +58,19 @@ class _ThumbnailLoadTask(QRunnable):
         self.frame = int(frame or 0)
         self.crop = crop
         self.cache_file = cache_file
+        self.source_stamp = source_stamp
         self.used_disk_cache = False
         self._cancelled = False
         self.signals = _ThumbnailLoadSignals()
+
+    def _matches_source(self):
+        if self.source_stamp is None:
+            return True
+        try:
+            current = os.stat(self.image_path)
+        except OSError:
+            return False
+        return (current.st_mtime_ns, current.st_size) == self.source_stamp
 
     def run(self):
         image = None
@@ -34,6 +78,9 @@ class _ThumbnailLoadTask(QRunnable):
             if self._cancelled:
                 return
 
+            if not self._matches_source():
+                self._emit_finished(self.image_path, None, self.request_id, self.target_size)
+                return
             if self.cache_file and os.path.isfile(self.cache_file):
                 cached = QImageReader(self.cache_file).read()
                 if not cached.isNull():
@@ -66,12 +113,8 @@ class _ThumbnailLoadTask(QRunnable):
                 loaded = reader.read()
             if self._cancelled:
                 return
-            if loaded and not loaded.isNull():
+            if loaded and not loaded.isNull() and self._matches_source():
                 image = loaded
-                if self.cache_file:
-                    temporary = self.cache_file + '.tmp'
-                    if image.save(temporary, 'PNG'):
-                        os.replace(temporary, self.cache_file)
         except Exception as e:
             print(
                 f"[Error] Async thumbnail failed: "
@@ -89,6 +132,11 @@ class _ThumbnailLoadTask(QRunnable):
             self.request_id,
             self.target_size
         )
+        if image is not None and self.cache_file and _thumbnail_write_slots.acquire(blocking=False):
+            try:
+                _thumbnail_write_pool.start(_ThumbnailWriteTask(self.cache_file, image))
+            except RuntimeError:
+                _thumbnail_write_slots.release()
 
     def _emit_finished(self, *args):
         """Emit unless the receiving card already went away.
