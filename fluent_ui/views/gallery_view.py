@@ -2994,16 +2994,18 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if self._delete_worker is not None:
             return
         resource_ids = tuple(dict.fromkeys(resource_ids))
-        def current_paths():
-            records = self.storage.index.resource_records(resource_ids)
-            return [self.storage.index.absolute_path(record) for record in records]
-        paths = current_paths()
-        if not paths:
+        storage = self.storage
+        try:
+            reviews = storage.review_resource_deletion(resource_ids)
+        except (OSError, sqlite3.Error) as error:
+            self.show_error(t('删除失败'), str(error))
             return
-        context = self._action_context(paths, revalidate=True)
-        if not ActionPolicy.enabled('delete', context):
+        if not reviews:
             return
-        missing_only = not context.existing
+        paths = [review.path for review in reviews]
+        existing = [review.path for review in reviews if review.stamp is not None]
+        context = ActionContext(tuple(paths), tuple(existing), self.content_scope_node(), False)
+        missing_only = not existing
         hint = ('只删除索引记录，磁盘文件不会被改动。' if missing_only else
                 '文件会进入 Windows 系统回收站，索引记录同时移除。' if len(context.existing) == len(paths) else
                 '现有文件进入 Windows 回收站；失效表情只移除索引记录。')
@@ -3015,19 +3017,15 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                                ok_text=t('移除记录' if missing_only else '删除'), danger=True, code="DELETE",
                                hint=hint):
             return
-        # The dialog has its own event loop. Re-resolve the drag's IDs rather
-        # than deleting current selection or stale paths after background work.
-        paths = current_paths()
-        if not paths:
-            return
+        # A modal still allows changes in the old catalogue and on disk.
+        # Keep the reviewed paths and the original per-item permission.
         if self._delete_worker is not None:
             return
         from fluent_ui.components.exchange_task_dialog import ExchangeWorker
-        storage = self.storage
         title = t('正在删除所选表情…')
         worker = ExchangeWorker(lambda progress: storage.delete_images_batch(
             paths, progress_callback=lambda done, total: progress(done, total, title),
-            expected_ids=resource_ids), self)
+            reviews=reviews), self)
         self._delete_worker = worker
         self._deletion_progress(0, len(paths), title)
         worker.progress.connect(self._deletion_progress)

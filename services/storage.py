@@ -14,6 +14,7 @@ from pathlib import Path
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 from services.library_index import LibraryIndex, ROOT
+from services.resource_identity import DeletionReview, file_stamp, source_path_key
 from services.resource_import import ResourceImporter, ImportTarget
 from services.exchange_icons import IMAGE_SUFFIXES, resolve_icon_path, portable_icon_path
 
@@ -1027,11 +1028,31 @@ class StorageService:
                 for key in [key for key, name in self._sync_key_index.items() if name in filenames]:
                     self._sync_key_index.pop(key)
 
-    def delete_images_batch(self, filepaths, progress_callback=None, cancel_check=None, *, expected_ids=None):
+    def review_resource_deletion(self, resource_ids):
+        """Capture the exact row and medium to be described in the prompt."""
+        from services.resource_availability import resource_file_present
+        from services.i18n import t
+        with self.lock:
+            index = self.index
+            reviews = []
+            for record in index.resource_records(resource_ids):
+                path = index.absolute_path(record)
+                existing = resource_file_present(path)
+                stamp = file_stamp(path) if existing else None
+                if existing and stamp is None:
+                    raise OSError(t('准备删除时资源已变更，请重新选择。'))
+                reviews.append(DeletionReview(index, record['id'], path, stamp))
+            return tuple(reviews)
+
+    def delete_images_batch(self, filepaths, progress_callback=None, cancel_check=None, *,
+                            expected_ids=None, reviews=None):
         from services.recycle_bin import recycle_file
         from services.resource_availability import resource_file_present
+        from services.i18n import t
         paths = list(dict.fromkeys(filepaths))
         expected_ids = set(expected_ids) if expected_ids is not None else None
+        reviewed = ({source_path_key(review.path): review for review in reviews}
+                    if reviews is not None else None)
         result = dict(requested=len(paths), deleted=0, missing_cleaned=0, failed=0,
                       cancelled=0, unprocessed=0, failure_details={}, removed_paths=[], affected_parents=set())
         removed_names=set()
@@ -1041,7 +1062,11 @@ class StorageService:
                 break
             try:
                 with self.lock:
-                    resource = self.index.resource(path)
+                    review = reviewed.get(source_path_key(path)) if reviewed is not None else None
+                    if reviewed is not None and (review is None or review.catalog is not self.index):
+                        raise ValueError(t('所选表情或图库已变更，请重新核对。'))
+                    resource = (self.index.resource_by_id(review.resource_id) if review is not None
+                                else self.index.resource(path))
                     if not resource:
                         raise ValueError('Resource is not owned by this library')
                     if expected_ids is not None and resource['id'] not in expected_ids:
@@ -1049,6 +1074,13 @@ class StorageService:
                     absolute = self.index.absolute_path(resource)
                     with self.index.changing_resource_binding(resource['id']):
                         existed=resource_file_present(absolute)
+                        if review is not None:
+                            if source_path_key(absolute) != source_path_key(review.path):
+                                raise ValueError(t('已核对的表情路径发生变化，请重新核对。'))
+                            if review.stamp is None and existed:
+                                raise ValueError(t('文件已恢复，本次未删除。请重新确认。'))
+                            if review.stamp is not None and (not existed or file_stamp(absolute) != review.stamp):
+                                raise ValueError(t('已核对的表情文件发生变化，本次未删除。'))
                         if existed:
                             recycle_file(absolute, self.library_root)
                             if resource_file_present(absolute):

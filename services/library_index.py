@@ -304,6 +304,14 @@ class LibraryIndex:
                     categories.append((tuple(i for i, _ in ordered), ' / '.join(n for _, n in ordered)))
             return dict(row), tuple(label for _, label in sorted(categories))
 
+    def resource_path_ids(self, paths):
+        """A narrow scan snapshot; not one legacy-path lookup per result."""
+        from services.resource_identity import source_path_key
+        wanted = {source_path_key(path) for path in paths}
+        with self.connect() as db:
+            return {key: row['id'] for row in db.execute('SELECT id, relative_path FROM resources')
+                    if (key := source_path_key(self.root / row['relative_path'])) in wanted}
+
     def resource_ids(self, values):
         """Resolve one batch through a single catalog connection."""
         with self.connect() as db:

@@ -3,6 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import os
+from services.resource_identity import file_stamp
 from pathlib import Path
 import re
 import shutil
@@ -26,15 +27,6 @@ RECIPES = {
 _TOKEN = re.compile(r'[a-f0-9]{32}')
 _DERIVATIVE = re.compile(r'[a-f0-9]{64}\.(?:gif|webp)')
 _TEMPORARY = re.compile(r'\.[a-f0-9]{32}\.part(?:\.[a-f0-9]{32}\.tmp)?')
-
-
-def file_stamp(path):
-    try:
-        st = os.stat(path)
-        return (os.path.normcase(os.path.abspath(path)), st.st_dev, st.st_ino,
-                st.st_size, st.st_mtime_ns)
-    except OSError:
-        return None
 
 
 def commit_snapshot(stage, destination):
