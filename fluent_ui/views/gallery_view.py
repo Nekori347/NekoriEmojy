@@ -2857,7 +2857,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             added, completed, changed_parents, icon_changed = self.storage.move_resources_to(
                 paths, node_id, copy=copy, sources=origins, position=position, detailed=True)
         except Exception as error:
-            self.show_error(t('分类调整未完成'), str(error))
+            self.show_error(t('分类操作未完成'), str(error))
             return
         self.selected_keys.difference_update(completed)
         self._shift_touched.difference_update(completed)
@@ -2878,7 +2878,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                                              nodes=nodes, counts=counts)
         self._commit_selection_visuals()
         if completed:
-            self.show_success(t('分类已更新'), t('{value_0} 张').format(value_0=added), quiet=True)
+            self.show_success(t('分类已更新'), t('{value_0} 项').format(value_0=added), quiet=True)
 
     def _drag_from_entry(self, entry, path):
         self._selection_parents[path]=entry['_parent']
