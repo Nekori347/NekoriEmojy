@@ -180,7 +180,12 @@ class BackupService(QObject):
                 self._pause=reason;self._command(dict(pause=reason))
             return
         if self._retry_at and now>=self._retry_at and not self._busy_reason():
-            self._retry_at=0;self.request_backup(retry=True);return
+            self._retry_at=0
+            try:
+                self.request_backup(retry=True)
+            finally:
+                self._sync_timer()
+            return
         if not self.config.get('backup_enabled',False):return
         anchors=[self.state.get(k) for k in ('last_attempt_at','enabled_since') if self.state.get(k)]
         if not anchors:return

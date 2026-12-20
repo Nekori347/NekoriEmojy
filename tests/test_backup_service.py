@@ -188,3 +188,20 @@ def test_changed_attempt_reuses_notice_and_queued_retry_can_be_cancelled(tmp_pat
     s.cancel()
     assert not s.pending and s.host.named_tasks['backup:logical-request']['state']=='cancelled'
     s.shutdown();parent.deleteLater()
+
+
+def test_disabled_auto_backup_stops_timer_after_rejected_retry(tmp_path, monkeypatch):
+    import pytest
+    _, parent, service = service_at(tmp_path)
+    monkeypatch.setattr(service, 'request_backup',
+                        lambda **kwargs: (_ for _ in ()).throw(OSError('test destination unavailable')))
+    service._retry_at = time.monotonic() - 1
+    service._sync_timer()
+    assert service.timer.isActive()
+    try:
+        with pytest.raises(OSError):
+            service._tick()
+        assert not service.pending and not service.timer.isActive()
+    finally:
+        service.shutdown()
+        parent.deleteLater()
