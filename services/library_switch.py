@@ -19,6 +19,7 @@ def busy_reason(window):
     if (QApplication.activeModalWidget() is not None or drag_activity().operation is not None or active_tasks()
         or getattr(getattr(window,'gallery_interface',None),'_delete_worker',None) is not None
         or getattr(getattr(window, 'send_target_service', None), 'busy', False)
+        or getattr(getattr(storage, 'interactive_writes', None), 'busy', False)
         or (imports and (imports.busy))
         or (ocr and (ocr.busy or ocr.installing)) or (backup and backup.pending)
         or getattr(storage,'_sync_index_building',False)):
