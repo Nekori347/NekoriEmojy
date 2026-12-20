@@ -48,7 +48,6 @@ class TagFlow(QWidget):
     selection_changed = Signal(list)
     context_requested = Signal(object, QPoint)      # tag name or None, global position
     reorder_requested = Signal(list, object, str)   # moving block, target tag, placement
-    apply_requested = Signal(list, str)             # resource paths, tag
     manual_required = Signal()                      # reorder attempted outside MANUAL order
     drag_hint_cleared = Signal(object)
 
@@ -63,6 +62,7 @@ class TagFlow(QWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setContextMenuPolicy(Qt.DefaultContextMenu)
+        self.commit_resource_drop = None
         self._items = []
         self._rects = []
         self._section_headers = []
@@ -400,7 +400,9 @@ class TagFlow(QWidget):
 
     def _commit_target(self, target, block):
         if target.effect == APPLY_TAG:
-            self.apply_requested.emit(block, target.target_id)
+            if self.commit_resource_drop is None:
+                return False
+            return self.commit_resource_drop(block, target.target_id)
         elif target.effect == MOVE:
             self.reorder_requested.emit(block, target.target_id, target.placement)
 
@@ -411,7 +413,6 @@ class TagPanel(QWidget):
     message_requested = Signal(str, str, bool)      # title, content, is_error
     tags_changed = Signal(object)                   # tuple of committed resource IDs
     filter_requested = Signal(str)
-    apply_requested = Signal(list, str)             # resource paths, tag
     toggle_collapse_requested = Signal()            # the host owns the state
 
     UNBOUNDED = 16777215            # Qt's QWIDGETSIZE_MAX, not exported by PySide6
@@ -421,6 +422,7 @@ class TagPanel(QWidget):
         self.model = model
         self.config = config
         self.sort_mode = SortProjection(config.get('tag_sort', 'manual') if config else 'manual')
+        self.commit_resource_drop = None
         self._source_items = []
         self._placement = TagPanelPlacement.BOTTOM
         self.collapsed = False
@@ -520,7 +522,7 @@ class TagPanel(QWidget):
         self.flow.selection_changed.connect(self._on_selection)
         self.flow.context_requested.connect(self._show_context_menu)
         self.flow.reorder_requested.connect(self._reorder)
-        self.flow.apply_requested.connect(self._apply_to_resources)
+        self.flow.commit_resource_drop = self._apply_to_resources
 
         self.setMinimumSize(110, 84)
         self.set_collapsed(False, True)
@@ -825,7 +827,9 @@ class TagPanel(QWidget):
             self.tags_changed.emit(())
 
     def _apply_to_resources(self, paths, tag):
-        self.apply_requested.emit(paths, tag)
+        if self.commit_resource_drop is None:
+            return False
+        return self.commit_resource_drop(paths, tag)
 
     # -- menus ---------------------------------------------------------
     def _show_context_menu(self, name, global_pos):

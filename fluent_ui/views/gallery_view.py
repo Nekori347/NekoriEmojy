@@ -36,7 +36,7 @@ from fluent_ui.components.drop_contract import (
     APPLY_TAG, APPLY_TAG_TO_SUBTREE, APPEND, COPY, EdgeAutoScroller, DropFeedback, DropCancelZone, DropTarget, IMPORT,
     INSERT_AFTER, INSERT_BEFORE, INTO, INVALID, INVALID_TARGET, MOVE, TAG_MIME,
     axis_ratio, edge_placement, parse_list_payload, parse_node_payload,
-    viewport_rect, tag_drop_target,
+    viewport_rect, tag_drop_target, current_drop_operation, DropReceipt,
 )
 from fluent_ui.components.tag_model import TagModel
 from fluent_ui.components.tag_panel import TagPanel
@@ -1227,7 +1227,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.tag_panel_host.occlusion_changed.connect(self._tag_overlay_changed)
         self.tag_panel.tags_changed.connect(self._on_tags_changed)
         self.tag_panel.filter_requested.connect(self._toggle_tag)
-        self.tag_panel.apply_requested.connect(self.apply_tag_to_paths)
+        self.tag_panel.commit_resource_drop = self.apply_tag_to_paths
         self.tag_panel.message_requested.connect(self._on_tag_panel_message)
         flow = self.tag_panel.flow
         flow.manual_required.connect(lambda: self.feedback_host.hint(
@@ -2185,15 +2185,23 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         else:
             self._rebuild_tag_panel()
 
-    def _apply_resource_tags(self, resources, tags, reason):
+    def _commit_resource_tags(self, resources, tags, reason):
+        if not tags:
+            return DropReceipt.REJECTED, ()
+        if not resources:
+            return DropReceipt.UNCHANGED, ()
         try:
             changed_ids = self.storage.apply_tags(resources, tags, 'add')
         except (KeyError, OSError, sqlite3.Error) as error:
             self.show_error(t('操作未完成'), str(error))
-            return ()
-        if changed_ids:
-            self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
-        return changed_ids
+            return DropReceipt.FAILED, ()
+        if not changed_ids:
+            return DropReceipt.UNCHANGED, ()
+        self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
+        return DropReceipt.COMMITTED, changed_ids
+
+    def _apply_resource_tags(self, resources, tags, reason):
+        return self._commit_resource_tags(resources, tags, reason)[1]
 
     def _on_tag_panel_message(self, title, content, is_error):
         if is_error:
@@ -2203,42 +2211,55 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def apply_tag_to_paths(self, paths, tag):
         """A resource dropped onto a tag: add the relation, then refresh."""
-        changed_ids = self.apply_tags(paths, [tag])
-        if not changed_ids:
-            return
-        self.show_success(t('标签已更新'),
-                          t('已为 {value_0} 项表情添加标签「{value_1}」').format(
-                              value_0=len(changed_ids), value_1=tag), quiet=True)
+        receipt, changed_ids = self._commit_tag_selection(paths, [tag])
+        if changed_ids:
+            self.show_success(t('标签已更新'),
+                              t('已为 {value_0} 项表情添加标签「{value_1}」').format(
+                                  value_0=len(changed_ids), value_1=tag), quiet=True)
+        return receipt
 
-    def apply_tags(self, resource_ids, tag_ids):
-        """One relation commit for either drag direction and selection blocks."""
+    def _commit_tag_selection(self, resource_ids, tag_ids):
         names = set(self.tag_model.names())
         tags = [name for name in dict.fromkeys(tag_ids) if name in names]
-        return self._apply_resource_tags(resource_ids, tags, 'apply_tag')
+        return self._commit_resource_tags(resource_ids, tags, 'apply_tag')
+
+    def apply_tags(self, resource_ids, tag_ids):
+        return self._commit_tag_selection(resource_ids, tag_ids)[1]
 
     def apply_tags_to_category(self, node_id, tags):
         tags = list(dict.fromkeys(tag for tag in tags if tag in self.tag_model.names()))
-        node = self.storage.node(node_id)
-        if not tags or not node or node_id == ROOT:
-            return
-        # Scope/count is deliberately resolved only at commit, never dragMove.
-        records = self.storage.resources_in_subtree(node_id)
+        if not tags or node_id == ROOT:
+            return DropReceipt.REJECTED
+        try:
+            node = self.storage.node(node_id)
+            if not node:
+                return DropReceipt.REJECTED
+            # Scope/count is resolved only at commit, never dragMove.
+            records = self.storage.resources_in_subtree(node_id)
+        except (KeyError, OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return DropReceipt.FAILED
+        if not records:
+            return DropReceipt.UNCHANGED
         question = t('将 {tags} 个标签添加到「{category}」中的 {resources} 个表情？').format(
             tags=len(tags), category=node['name'], resources=len(records))
         if not dialogs.confirm(self.window(), t('添加标签到分类'), question,
                                hint=t('已存在的标签关系会跳过，不会修改或删除任何表情文件。')):
-            return
-        self._apply_resource_tags([record['id'] for record in records], tags, 'category_tags')
+            return DropReceipt.CANCELLED
+        # A nested dialog event loop can destroy the receiver while prompting.
+        operation = current_drop_operation()
+        if operation is not None and operation.state != 'committing':
+            return DropReceipt.CANCELLED
+        return self._commit_resource_tags([record['id'] for record in records], tags, 'category_tags')[0]
 
     def _commit_tag_drop(self, target, tags):
         if target.effect == APPLY_TAG_TO_SUBTREE:
-            self.apply_tags_to_category(target.container_id, tags)
-            return
+            return self.apply_tags_to_category(target.container_id, tags)
         entry = next((entry for entry in self._entries if entry['kind'] == 'resource' and entry['id'] == target.target_id), None)
         if entry is None:
-            return
+            return DropReceipt.REJECTED
         paths = self.get_selected_paths() if self._entry_key(entry) in self.selected_keys else [entry['path']]
-        self.apply_tags(paths, tags)
+        return self._commit_tag_selection(paths, tags)[0]
 
     def _rebuild_category_tabs(self, title, *, nodes=None):
         self.tab_row.setVisible(True)
