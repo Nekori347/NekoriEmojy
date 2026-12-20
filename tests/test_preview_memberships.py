@@ -39,3 +39,24 @@ def test_preview_memberships_follow_category_move_and_delete(tmp_path):
     assert storage.get_categories_by_image(path) == storage.get_image_to_categories_map()[path]
     index.delete_node(second)
     assert storage.get_categories_by_image(path) == storage.get_image_to_categories_map()[path]
+
+
+def test_preview_snapshot_is_coherent_across_concurrent_category_delete(tmp_path, monkeypatch):
+    storage = storage_at(tmp_path)
+    index = storage.index
+    category = index.create_node('Before removal')
+    path, _ = storage.save_file(str(image_file(tmp_path / 'image.png', 'red')))
+    rid = index.resource(path)['id']
+    index.add_membership(rid, category)
+    before = index._resource_row
+
+    def retire_after_snapshot_has_opened(db, value):
+        row = before(db, value)
+        monkeypatch.setattr(index, '_resource_row', before)
+        index.delete_node(category)
+        return row
+
+    monkeypatch.setattr(index, '_resource_row', retire_after_snapshot_has_opened)
+    record, labels = index.preview_snapshot(path)
+    assert record['id'] == rid and labels == ('Before removal',)
+    assert index.preview_snapshot(path)[1] == ()

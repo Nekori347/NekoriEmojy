@@ -19,6 +19,11 @@ def test_real_card_hover_displays_catalog_image(surface, monkeypatch, source):
     panel = None
     try:
         if source == 'quick':
+            # Offscreen Qt may activate the floating tool even with native
+            # no-activate flags. Use the real non-activating browse mode;
+            # Windows native activation now has its own acceptance boundary.
+            from fluent_ui.components.browse_focus import KEY
+            s.config.config[KEY] = True
             panel = QuickPanel(s.storage, s.clipboard, s.config)
             panel.resize(520, 540)
             panel.show()
@@ -43,7 +48,7 @@ def test_real_card_hover_displays_catalog_image(surface, monkeypatch, source):
         controller.hover_timer.stop()
         controller._on_delay_timeout()
         popup = owner.preview_popup
-        assert popup.isVisible()
+        assert wait_until(popup.isVisible)
         image = popup.image_label.pixmap().toImage()
         assert not image.isNull() and image.pixelColor(image.rect().center()).name() == '#ff0000'
         assert popup.current_name_str == Path(path).name

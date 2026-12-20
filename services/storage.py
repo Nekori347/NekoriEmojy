@@ -207,26 +207,8 @@ class StorageService:
         traversed the entire category tree and opened connections for every
         category twice, even when this image belonged to no category.
         """
-        record = self.index.resource(filepath)
-        if not record:
-            return []
-        with self.index.connect() as db:
-            parents = [row[0] for row in db.execute(
-                'SELECT parent_id FROM content WHERE resource_id=? AND parent_id!=?',
-                (record['id'], ROOT))]
-        if not parents:
-            return []
-        nodes = {node['id']: node for node in self.index.nodes()}
-        result = []
-        for parent in parents:
-            trail, positions = [], []
-            while parent != ROOT:
-                node = nodes[parent]
-                trail.append(node['name'].replace('%', '%25').replace('/', '%2F'))
-                positions.append(node['position'])
-                parent = node['parent_id'] or ROOT
-            result.append((tuple(reversed(positions)), ' / '.join(reversed(trail))))
-        return [label for _, label in sorted(result)]
+        _, categories = self.index.preview_snapshot(filepath)
+        return list(categories)
 
     def get_image_to_categories_map(self):
         result = {}

@@ -271,6 +271,32 @@ class LibraryIndex:
             row = self._resource_row(db, value)
             return dict(row) if row else None
 
+    def preview_snapshot(self, value):
+        """Resource and ordered category labels from one read transaction."""
+        with self.connect(search=False) as db:
+            db.execute('BEGIN')
+            row = self._resource_row(db, value)
+            if row is None:
+                return None, ()
+            categories = []
+            for (parent,) in db.execute(
+                    'SELECT parent_id FROM content WHERE resource_id=? AND parent_id!=?',
+                    (row['id'], ROOT)):
+                trail, visited = [], set()
+                while parent and parent != ROOT and parent not in visited:
+                    visited.add(parent)
+                    node = db.execute(
+                        'SELECT n.name,n.parent_id,c.position FROM nodes n JOIN content c '
+                        'ON c.node_id=n.id WHERE n.id=?', (parent,)).fetchone()
+                    if node is None:
+                        break
+                    trail.append((node['position'], node['name'].replace('%', '%25').replace('/', '%2F')))
+                    parent = node['parent_id']
+                if trail and parent == ROOT:
+                    ordered = tuple(reversed(trail))
+                    categories.append((tuple(i for i, _ in ordered), ' / '.join(n for _, n in ordered)))
+            return dict(row), tuple(label for _, label in sorted(categories))
+
     def resource_ids(self, values):
         """Resolve one batch through a single catalog connection."""
         with self.connect() as db:
@@ -915,6 +941,7 @@ class LibraryIndex:
         if self._search_snapshot is not None and self._search_snapshot[0]==revision:
             return self._search_snapshot[1]
         with self.connect() as db:
+            db.execute("BEGIN")
             names = {}
             for resource_id, name in db.execute("SELECT c.resource_id,n.name FROM content c "
                     "JOIN nodes n ON c.parent_id=n.id WHERE c.resource_id IS NOT NULL AND n.id!=?", (ROOT,)):
