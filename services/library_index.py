@@ -829,27 +829,30 @@ class LibraryIndex:
                 self._write_order(db, parent, source_streams[parent])
             return added
 
-    def rebind(self, resource_id, path):
+    def rebind(self, resource_id, path, *, connection=None):
+        if connection is None:
+            with self.changing_resource_binding(resource_id), self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                return self.rebind(resource_id, path, connection=db)
         relative = self.relative_path(path)
         if not Path(path).is_file():
             raise FileNotFoundError(path)
-        with self.changing_resource_binding(resource_id), self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM resources WHERE id=?', (resource_id,)).fetchone()
-            if row:
-                state = self._ocr_state(dict(row))
-                state.update(source=None, revision=state.get('revision',0)+1)
-                if not state.get('manual'):
-                    state['status']='unrecognized'
-                    db.execute("UPDATE resources SET ocr_text='' WHERE id=?", (resource_id,))
-                db.execute('UPDATE resources SET ocr_state_json=? WHERE id=?', (json.dumps(state,ensure_ascii=False),resource_id))
-            if not db.execute(
-                "UPDATE resources SET relative_path=?,status='normal',metadata_json="
-                "CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
-                "THEN json_remove(metadata_json,'$.animation') ELSE metadata_json END WHERE id=?",
-                (relative, resource_id),
-            ).rowcount:
-                raise KeyError(resource_id)
+        db = connection
+        row = db.execute('SELECT * FROM resources WHERE id=?', (resource_id,)).fetchone()
+        if row:
+            state = self._ocr_state(dict(row))
+            state.update(source=None, revision=state.get('revision',0)+1)
+            if not state.get('manual'):
+                state['status']='unrecognized'
+                db.execute("UPDATE resources SET ocr_text='' WHERE id=?", (resource_id,))
+            db.execute('UPDATE resources SET ocr_state_json=? WHERE id=?', (json.dumps(state,ensure_ascii=False),resource_id))
+        if not db.execute(
+            "UPDATE resources SET relative_path=?,status='normal',metadata_json="
+            "CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
+            "THEN json_remove(metadata_json,'$.animation') ELSE metadata_json END WHERE id=?",
+            (relative, resource_id),
+        ).rowcount:
+            raise KeyError(resource_id)
 
     def forget_resource(self, resource_id, *, connection=None):
         if connection is not None:

@@ -889,17 +889,74 @@ class StorageService:
         self.availability.refresh()
 
     def rebind_resource(self, resource_id, path):
-        resource = self.index.resource(resource_id)
-        if not resource:
-            raise KeyError(resource_id)
-        self.index.rebind(resource_id, path)
-        self._remove_feature_record(resource['filename'])
-        self._hashes_cache = self._load_hashes()
-        self._sync_key_index = None
+        # Restore the existing identity, never import a second catalog row.
+        target = Path(path).resolve(strict=True)
+        copied = False
+        with self.lock:
+            record = self.index.resource_by_id(resource_id)
+            if not record:
+                raise KeyError(resource_id)
+            try:
+                self.index.relative_path(target)
+            except ValueError:
+                target = self._stage_external_rebind(target)
+                copied = True
+            try:
+                with self.index.changing_resource_binding(resource_id), self._sync_index_lock:
+                    filename = record['filename']
+                    with self.index.connect() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        self.index.rebind(resource_id, target, connection=db)
+                        old = db.execute('SELECT md5 FROM image_features WHERE image_path=?', (filename,)).fetchone()
+                        db.execute('DELETE FROM image_features WHERE image_path=?', (filename,))
+                        old_hash = old[0] if old else None
+                        alternate = (self._feature_replacement(db, 'md5', old_hash)
+                                     if old_hash and self._hashes_cache.get(old_hash) == filename else None)
+                    if old_hash and self._hashes_cache.get(old_hash) == filename:
+                        if alternate is None:
+                            self._hashes_cache.pop(old_hash, None)
+                        else:
+                            self._hashes_cache[old_hash] = alternate
+                    self._sync_key_index = None
+                    if self._sync_index_building:
+                        self._deleted_during_sync_build.add(filename)
+            except Exception:
+                if copied:
+                    target.unlink(missing_ok=True)
+                raise
         backfill = getattr(self, 'animation_backfill', None)
         if backfill is not None:
             backfill.requested.emit(resource_id)
             backfill.changed.emit({resource_id: None})
+        return self.index.absolute_path({'relative_path': self.index.relative_path(target)})
+
+    def _stage_external_rebind(self, source):
+        # Publish complete bytes before the transaction without overwriting another file.
+        from tempfile import NamedTemporaryFile
+        data, ext, _, _ = self._normalized_media(source.read_bytes(), source_path=source)
+        committed_path = Path(self.images_dir) / ('rebind-' + uuid.uuid4().hex + ext)
+        with NamedTemporaryFile(dir=self.images_dir, suffix='.new', delete=False) as stream:
+            stage = Path(stream.name)
+            try:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            except Exception:
+                stream.close()
+                stage.unlink(missing_ok=True)
+                raise
+        try:
+            # Reserve an exclusive name before replacing our own empty file.
+            with committed_path.open('xb'):
+                pass
+            try:
+                stage.replace(committed_path)
+            except Exception:
+                committed_path.unlink(missing_ok=True)
+                raise
+            return committed_path
+        finally:
+            stage.unlink(missing_ok=True)
 
     def forget_resource(self, resource_id):
         with self.lock:
@@ -1410,48 +1467,54 @@ class StorageService:
         return data_bytes, fmt, False
 
     @_storage_locked
+    def _normalized_media(self, data_bytes, *, source_path=None, pil_source=None, on_decoded=None):
+        clean_img = None
+        if pil_source is not None:
+            img = pil_source
+            is_animated = False
+            final_ext = '.png'
+        else:
+            norm_bytes, norm_fmt, is_norm_animated = self._convert_source_to_standard_bytes(data_bytes, source_path)
+            img = Image.open(io.BytesIO(norm_bytes))
+            decoded_animated = bool(getattr(img, "is_animated", False))
+            is_animated = decoded_animated or is_norm_animated
+            final_ext = '.gif' if is_animated else '.png'
+
+        if on_decoded is not None:
+            on_decoded(decoded_animated if pil_source is None else False)
+
+        # 步骤 2：清洗与编码
+        if is_animated:
+            # 动态资源（GIF）保留原始帧与透明通道，对转换后的最终 GIF 执行哈希
+            final_bytes = norm_bytes
+            file_hash = self._calculate_bytes_hash(final_bytes)
+        else:
+            # 静态资源（静态 WebP/PNG/JPG/BMP 等）
+            if img.mode != 'RGBA':
+                img = img.convert('RGBA')
+
+            clean_img = Image.new('RGBA', img.size)
+            clean_img.paste(img, (0, 0))
+
+            output_io = io.BytesIO()
+            clean_img.save(output_io, format="PNG", optimize=True)
+            final_bytes = output_io.getvalue()
+            final_ext = '.png'
+
+            # 语义钉死：写入 image_features.md5 的值一律是 file_md5
+            file_hash = self._calculate_bytes_hash(final_bytes)
+
+        return final_bytes, final_ext, file_hash, clean_img
+
     def _standardize_and_save(self, data_bytes, original_ext, source_path=None, pil_source=None, strict=False, force_new=False, on_decoded=None):
         from services.crash_evidence import import_stage
         import_stage(self.import_context,'decode')
         stage = "清洗失败"
         try:
-            # 步骤 1：格式归一化预处理
-            if pil_source is not None:
-                img = pil_source
-                is_animated = False
-                final_ext = '.png'
-            else:
-                norm_bytes, norm_fmt, is_norm_animated = self._convert_source_to_standard_bytes(data_bytes, source_path)
-                img = Image.open(io.BytesIO(norm_bytes))
-                decoded_animated = bool(getattr(img, "is_animated", False))
-                is_animated = decoded_animated or is_norm_animated
-                final_ext = '.gif' if is_animated else '.png'
+            final_bytes, final_ext, file_hash, clean_img = self._normalized_media(
+                data_bytes, source_path=source_path, pil_source=pil_source, on_decoded=on_decoded)
+            is_animated = clean_img is None
 
-            if on_decoded is not None:
-                on_decoded(decoded_animated if pil_source is None else False)
-
-            # 步骤 2：清洗与编码
-            if is_animated:
-                # 动态资源（GIF）保留原始帧与透明通道，对转换后的最终 GIF 执行哈希
-                final_bytes = norm_bytes
-                file_hash = self._calculate_bytes_hash(final_bytes)
-            else:
-                # 静态资源（静态 WebP/PNG/JPG/BMP 等）
-                if img.mode != 'RGBA':
-                    img = img.convert('RGBA')
-
-                clean_img = Image.new('RGBA', img.size)
-                clean_img.paste(img, (0, 0))
-
-                output_io = io.BytesIO()
-                clean_img.save(output_io, format="PNG", optimize=True)
-                final_bytes = output_io.getvalue()
-                final_ext = '.png'
-
-                # 语义钉死：写入 image_features.md5 的值一律是 file_md5
-                file_hash = self._calculate_bytes_hash(final_bytes)
-
-            # 步骤 3：哈希查重与去重入库
             import_stage(self.import_context,'store')
             stage = "索引保存失败"
             # L1 快路径：用最终入库文件的 file_md5 在 _hashes_cache 中查找

@@ -907,7 +907,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._frequent_entries = None
         self._frequent_future = None
         self._frequent_again = False
-        self._recent_paths = ()
+        self._recent_ids = ()
         self._recent_future = None
         self._recent_again = False
         self.recent_read.connect(self._apply_recent_read, Qt.QueuedConnection)
@@ -1526,9 +1526,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 return self.active_tags.issubset(tags) and self._matches_filter(entry, tags, categories)
             if self._resource_lens == 'frequent':
                 return [entry for entry in self._frequent_entries or () if matches(entry)]
-            entries = {e['path']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
-            return [dict(entries[path], _parent=ROOT, _depth=0) for path in self._recent_paths
-                    if path in entries and matches(entries[path])]
+            entries = {e['id']: e for e in self.entry_model.entries_of(ROOT) if e['kind'] == 'resource'}
+            return [dict(entries[identity], _parent=ROOT, _depth=0) for identity in self._recent_ids
+                    if identity in entries and matches(entries[identity])]
         return project_gallery(self.storage, self.entry_model.entries_of, *self._projection_input())
 
     def _matches_filter(self, entry, tags, categories_map):
@@ -1609,7 +1609,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         index = self.storage.index
         limit = self.config.get('recent_limit', 30)
         revision = index.recent_revision
-        future = self._location_executor.submit(self.storage.get_recent_images, limit)
+        future = self._location_executor.submit(self.storage.recent_records, limit)
         self._recent_future = future
         future.add_done_callback(lambda done: self.recent_read.emit((index, limit, revision), done))
 
@@ -1627,13 +1627,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._request_recent_read()
             return
         try:
-            paths = tuple(future.result())
+            identities = tuple(row['id'] for row in future.result())
         except Exception as error:
             if not future.cancelled():
                 self.show_error(t('无法访问资源库'), str(error))
         else:
-            if paths != self._recent_paths:
-                self._recent_paths = paths
+            if identities != self._recent_ids:
+                self._recent_ids = identities
                 self.entry_model.invalidate_projections(lens='recent')
                 self.refresh_content(reason='recent')
 
@@ -3373,26 +3373,14 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not chosen:
             return
         try:
-            target = self._ensure_inside_library(chosen)
-            self.storage.rebind_resource(record["id"], target)
+            target = self.storage.rebind_resource(record["id"], chosen)
         except Exception as exc:
             self.show_error(t("重新绑定失败"), str(exc))
             return
         self.renderer.loader.invalidate([path, target])
-        self.refresh_content_incremental(reason='rebind', paths=[target])
+        self.refresh_content_incremental(reason='rebind', paths=[record['id']], parents=set())
+        self._request_recent_read()
         self.show_success(t("重新绑定成功"), t("分类、排序、标签与已有元数据均已保留"), quiet=True)
-
-    def _ensure_inside_library(self, path):
-        """Rebinding accepts library files; outside files are imported first."""
-        try:
-            self.storage.index.relative_path(path)
-            return path
-        except ValueError:
-            pass
-        result = self.storage.import_paths([path])
-        if not result.paths:
-            raise RuntimeError("无法把该文件导入表情库")
-        return result.paths[0]
 
     def forget_resource(self, path):
         if not ActionPolicy.enabled('forget', self._action_context([path], revalidate=True)):

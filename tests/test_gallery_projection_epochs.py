@@ -120,22 +120,23 @@ def test_cold_location_does_not_disable_previous_warm_location(surface, monkeypa
 def test_recent_retains_last_good_order_while_superseding_an_old_read(surface, monkeypatch):
     s=surface;g=s.g
     a,b,c=s.paths[0],s.paths[1],s.paths[3]
+    aid=s.storage.index.resource(a)['id']
     s.storage.add_recent_image(a,60)
     g._set_resource_lens('recent')
-    assert wait_until(lambda:g._recent_future is None and g._recent_paths==(a,))
-    real=s.storage.get_recent_images
+    assert wait_until(lambda:g._recent_future is None and g._recent_ids==(aid,))
+    real=s.storage.recent_records
     begun=[Event(),Event()]
     gates=[Event(),Event()]
     reads=[]
     def blocked(limit):
         values=real(limit)
         slot=len(reads)
-        reads.append(values)
+        reads.append([s.storage.index.absolute_path(row) for row in values])
         if slot<2:
             begun[slot].set()
             assert gates[slot].wait(8)
         return values
-    monkeypatch.setattr(s.storage,'get_recent_images',blocked)
+    monkeypatch.setattr(s.storage,'recent_records',blocked)
     try:
         s.storage.add_recent_image(b,60)
         assert wait_until(begun[0].is_set)
@@ -145,7 +146,7 @@ def test_recent_retains_last_good_order_while_superseding_an_old_read(surface, m
         gates[0].set()
         assert wait_until(begun[1].is_set)
         assert reads[1]==[c,b,a]
-        assert g._recent_paths==(a,) and scope(g)==[a]
+        assert g._recent_ids==(aid,) and scope(g)==[a]
         assert g.scroll_area.isEnabled()
     finally:
         for gate in gates:
