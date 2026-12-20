@@ -1447,6 +1447,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.set_node(labels.get(category_name, category_name))
 
     def set_search_keyword(self, keyword):
+        if self.search_keyword.strip() != keyword.strip():
+            self._cancel_view_gestures()
         self.search_keyword = keyword
         self._search_timer.start(280)
 
@@ -1780,7 +1782,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         # A same-scope read may refresh data without disabling the current view.
         # Leave a different scope inert until the requested location is known.
         if signature != self._view_signature_at_build:
-            self.preview_controller.cancel()
+            self._cancel_view_gestures()
             self._set_location_interactive(False)
         future = self._location_executor.submit(self.entry_model.read_location, self.current_node,
                                                 scope, expanded, cached)
@@ -1819,6 +1821,12 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.entry_model.accept_location(index, revision, direct)
         self.refresh_content(location_anchor=anchor, fresh_rows=True)
         self._rendered_location = index, revision, self.current_node
+
+    def _cancel_view_gestures(self):
+        self.preview_controller.cancel()
+        for card in self.renderer.active.values():
+            if isinstance(card, EmojiCard):
+                card.cancel_pointer_press()
 
     def _set_location_interactive(self, enabled):
         self.scroll_area.setEnabled(enabled)
@@ -2252,6 +2260,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         for key in (Qt.Key_Home,Qt.Key_End,Qt.Key_Return,Qt.Key_Enter):
             shortcut=QShortcut(QKeySequence(key),self)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            if key in (Qt.Key_Return,Qt.Key_Enter):
+                shortcut.setAutoRepeat(False)
             shortcut.activated.connect(lambda k=key:self._view_key(k))
             self._view_shortcuts[key]=shortcut
         QApplication.instance().focusChanged.connect(self._sync_view_shortcuts)
@@ -4397,7 +4407,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def use_resource(self, path, *, expected=None):
         if (self.mode == 'manage' or getattr(self.storage, '_library_switching', False)
-                or expected is not None and expected[1] is not self.storage.index):
+                or expected is not None and (expected[1] is not self.storage.index
+                                              or self._view_signature_at_build != self._view_signature())):
             return
         # The sender rechecks the gesture's identity on the preparation worker.
         if expected is None:

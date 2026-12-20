@@ -56,6 +56,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             
         self._all_card_widgets = []
         self._current_columns = 0
+        self._painted_scope = None
         self._cached_query = None
         self._cached_results = None
         self._activation_guard = False
@@ -215,7 +216,19 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         if self.isVisible() and self.search_box.text().strip() and not self._ocr_search_timer.isActive():
             self._ocr_search_timer.start()
 
+    def _sync_result_scope(self):
+        # Revisions refresh the same list; a different keyword/library does not.
+        current = self._painted_scope == (self.storage.index, self.search_box.text().strip())
+        if self.grid_container.isEnabled() != current:
+            if not current:
+                for card in self._all_card_widgets:
+                    card.cancel_pointer_press()
+                self.preview_controller.cancel()
+            self.grid_container.setEnabled(current)
+        return current
+
     def _on_search_text_changed(self, text):
+        self._sync_result_scope()
         self.search_timer.start(150)
 
     def _update_i18n_texts(self, lang):
@@ -232,6 +245,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self.search_timer.start(0)
 
     def _perform_search(self, force=False):
+        self._sync_result_scope()  # show_at_cursor may have blocked textChanged
         if getattr(self.storage,'_library_switching',False):
             self._deferred_library_read=True
             return
@@ -278,10 +292,11 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         except Exception:
             self._cached_query = None
             if not future.cancelled() and self.isVisible():
-                # A refresh error is not a new (empty) result set.
-                if self._all_card_widgets:
+                # Keep usable rows only for a failed refresh of the same scope.
+                if self._all_card_widgets and self._sync_result_scope():
                     self.feedback_host.toast(t('无法刷新表情，仍可使用当前列表。'))
                 else:
+                    self._apply_search_results(index, keyword, (), ())
                     self.empty_label.setText(t('无法加载表情'))
                     self.grid_layout.addWidget(self.empty_label, 0, 0)
                     self.empty_label.show()
@@ -324,7 +339,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 card.entry_id, card.entry_index = record['id'], index
                 card.installEventFilter(self)
                 def send_card(path, _modifiers=None, *, w=card):
-                    self._on_card_clicked(path, expected=(w.entry_id, w.entry_index))
+                    if w in self._all_card_widgets and self._sync_result_scope():
+                        self._on_card_clicked(path, expected=(w.entry_id, w.entry_index))
                 card.clicked.connect(send_card)
                 card.double_clicked.connect(send_card)
                 card.activated.connect(send_card)
@@ -348,6 +364,9 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self.empty_label.setText(t('没有找到匹配的表情') if keyword else t('暂无最近使用的表情'))
             self.grid_layout.addWidget(self.empty_label, 0, 0)
             self.empty_label.show()
+
+        self._painted_scope = index, keyword
+        self._sync_result_scope()
 
     def _representative_changed(self, path):
         cards = [card for card in self._all_card_widgets
