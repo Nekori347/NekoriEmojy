@@ -14,7 +14,7 @@ from test_send_delivery_transactions import transaction
 
 
 @pytest.mark.parametrize('bound_at_press', [False, True])
-def test_lost_target_after_verified_publication_is_not_a_new_copy_intent(
+def test_accepted_local_use_is_not_retracted_when_target_disappears(
         transaction, tmp_path, monkeypatch, bound_at_press):
     t = transaction
     storage, path, send = prepare_real_usage_case(t, tmp_path)
@@ -33,10 +33,11 @@ def test_lost_target_after_verified_publication_is_not_a_new_copy_intent(
         assert t.port.mimeData().hasImage() and not t.seen  # no redelivery
         if bound_at_press:
             assert result == (SendResult.COPIED_ONLY, 'target_changed')
-            assert storage.get_recent_images() == []
         else:
             assert result == (SendResult.COPIED_ONLY, 'no_target')
-            assert storage.get_recent_images() == [path]
+        assert storage.get_recent_images() == [path]
+        with storage.index.connect() as db:
+            assert [r[0] for r in db.execute("SELECT use_count FROM resource_usage")] == [1]
     finally:
         storage.availability.stop()
 

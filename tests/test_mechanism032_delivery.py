@@ -157,7 +157,7 @@ def test_usage_is_intent_not_native_success_and_cancels_stale_target(transaction
 
 
 # Existing upstream Qt fixture creates real widgets, not OS input.
-from test_send_ingress_gestures import make_gallery, session, viewport_card, wait
+from test_send_ingress_gestures import make_gallery, qt_click, session, viewport_card, wait
 from test_send_focus_boundary import Inputs
 from fluent_ui.components.quick_panel import QuickPanel
 from PySide6.QtCore import Qt
@@ -202,3 +202,44 @@ def test_pointer_keeps_press_target_for_both_nonactivating_surfaces(
         assert outcomes == [SendResult.SENT]
         assert outcome.hwnd == 102 and len(t.seen) == 1
     assert not api.restored
+
+
+@pytest.mark.parametrize('surface', ['gallery', 'quick'])
+def test_click_records_one_local_use_when_receiver_vanishes_after_publication(
+        session, transaction, surface, monkeypatch):
+    s, t = session, transaction
+    s.sender = t.service
+    if surface == 'gallery':
+        window = make_gallery(s)
+        window.clipboard = t.clipboard
+    else:
+        for path in s.paths:
+            s.storage.add_recent_image(path, 60)
+        window = QuickPanel(s.storage, t.clipboard, s.config, send_target_service=t.service)
+        s.windows.append(window)
+        window.show()
+        window._perform_search()
+        wait(lambda: bool(window._all_card_widgets) and window._search_future is None)
+    window._mouse_browsing = True
+    card = viewport_card(window, window.scroll_area, window._all_card_widgets)
+    path = str(card.image_path)
+    rid = s.storage.index.resource(path)['id']
+    def use_count():
+        with s.storage.index.connect() as db:
+            row = db.execute('SELECT use_count FROM resource_usage WHERE resource_id=?', (rid,)).fetchone()
+            return row[0] if row else 0
+    before = use_count()
+    publish = t.port.setMimeData
+    def publish_then_lose_window(mime):
+        publish(mime)
+        monkeypatch.setattr(t.service.api, 'is_window', lambda _wnd: False)
+    monkeypatch.setattr(t.port, 'setMimeData', publish_then_lose_window)
+    outcomes = []
+    window.send_finished.connect(outcomes.append)
+    qt_click(window, card)
+    t.until(lambda: outcomes and not t.service.busy)
+    assert outcomes == [SendResult.COPIED_ONLY]
+    assert t.service.last_outcome.reason == 'target_changed'
+    assert t.port.mimeData().hasImage() and not t.seen
+    assert use_count() == before + 1
+    assert s.storage.get_recent_images()[0] == path

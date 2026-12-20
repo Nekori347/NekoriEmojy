@@ -663,8 +663,8 @@ class SendTargetService(QObject):
                 if (self.last_external_hwnd, self._target_pid) == (request.hwnd, request.pid):
                     self._forget()
                 # A bound HWND can disappear after our offer is committed,
-                # without ever needing activation. Do not turn that stale
-                # target into a fresh manual-copy intent or record its usage.
+                # without ever needing activation. Do not target a new
+                # window; the local resource was already used.
                 return fallback('target_changed' if request.hwnd else 'no_target')
             current = self.api.foreground()
             if current == request.hwnd:
@@ -781,9 +781,10 @@ class SendTargetService(QObject):
             # Existing test/standalone ports that only supply the old recorder.
             self._record_legacy_copy(request)
             return
+        # Cancelled before local acceptance is not a use. Once published, a
+        # lost target can stop paste but cannot retract that accepted gesture.
         if (result == SendResult.CANCELLED or request.resource_id is None
-                or reason in ('resource_missing', 'resource_changed', 'library_changed',
-                              'focus_changed', 'foreground_changed', 'target_changed')
+                or reason in ('resource_missing', 'resource_changed', 'library_changed')
                 or not _library_current(request) or not _binding_current(request)):
             return
         from services.resource_usage import UsageEvent
@@ -856,11 +857,7 @@ class SendTargetService(QObject):
             # Preserve a verified copy already offered to the user, not queued
             # requests interrupted before they took effect.
             if request.copied:
-                try:
-                    target_change = self._prepublication_target_change(request)
-                except (OSError, RuntimeError):
-                    target_change = 'target_changed'
-                self._record_usage(request, SendResult.COPIED_ONLY, target_change or 'shutdown_after_copy')
+                self._record_usage(request, SendResult.COPIED_ONLY, 'shutdown_after_copy')
             request.done=True
             request.resource_binding = None
             pressure=getattr(request,'backup_pressure',None)
