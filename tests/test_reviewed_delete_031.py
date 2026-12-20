@@ -2,6 +2,7 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -31,7 +32,8 @@ def _resource(storage, path):
     return storage.index.resource(path)['id']
 
 
-def test_index_only_gallery_confirmation_never_recycles_a_restored_file(management, monkeypatch):
+@pytest.mark.parametrize('restored_at', ('confirmation', 'catalogue_write'))
+def test_index_only_gallery_confirmation_never_recycles_a_restored_file(management, monkeypatch, restored_at):
     gallery, storage, parent, _, paths, _ = management
     path = Path(paths[0])
     resource_id = _resource(storage, str(path))
@@ -40,9 +42,18 @@ def test_index_only_gallery_confirmation_never_recycles_a_restored_file(manageme
 
     def confirm(*args, **kwargs):
         assert t('只删除索引记录，磁盘文件不会被改动。') in kwargs['hint']
-        path.write_bytes(content)
+        if restored_at == 'confirmation':
+            path.write_bytes(content)
         return True
 
+    if restored_at == 'catalogue_write':
+        forget = storage._forget_resource
+
+        def restore_before_write(*args, **kwargs):
+            path.write_bytes(content)
+            return forget(*args, **kwargs)
+
+        monkeypatch.setattr(storage, '_forget_resource', restore_before_write)
     monkeypatch.setattr(dialogs, 'confirm', confirm)
     notice = Mock()
     monkeypatch.setattr(gallery.feedback_host, 'notice', notice)

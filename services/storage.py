@@ -989,7 +989,7 @@ class StorageService:
             self._prune_deleted_cache_entries({resource['filename']})
             return True
 
-    def _forget_resource(self, resource):
+    def _forget_resource(self, resource, *, require_missing=False):
         filename = resource['filename']
         with self.index.changing_resource_binding(resource['id']), self._sync_index_lock:
             replacements = []
@@ -998,6 +998,13 @@ class StorageService:
                 parents = {row[0] for row in db.execute('SELECT parent_id FROM content WHERE resource_id=?',
                                                         (resource['id'],))}
                 keys = db.execute('SELECT md5,sync_key FROM image_features WHERE image_path=?', (filename,)).fetchone()
+                if require_missing:
+                    # Acquiring the SQLite writer may have waited behind an
+                    # import. Recheck after admission, immediately before DELETE.
+                    from services.i18n import t
+                    from services.resource_availability import resource_file_present
+                    if resource_file_present(self.index.absolute_path(resource)):
+                        raise ValueError(t('文件已恢复，本次未删除。请重新确认。'))
                 if not self.index.forget_resource(resource['id'], connection=db):
                     raise KeyError(resource['id'])
                 db.execute('DELETE FROM image_features WHERE image_path=?', (filename,))
@@ -1086,7 +1093,8 @@ class StorageService:
                             if resource_file_present(absolute):
                                 raise OSError('The original file is still present after recycling')
                         try:
-                            parents=self._forget_resource(resource)
+                            parents = self._forget_resource(resource, require_missing=True) if (
+                                review is not None and review.stamp is None) else self._forget_resource(resource)
                         except Exception:
                             # Recycling can succeed before a catalog write fails.
                             # Revalidate the surviving record as missing in that case.
