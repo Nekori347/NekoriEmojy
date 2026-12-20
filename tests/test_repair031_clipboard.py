@@ -88,6 +88,9 @@ def test_snapshot_retention_pins_live_offer_and_does_not_accumulate_old_versions
     folders = [Path(data[0]).parent for data in prepared]
     for folder in folders:
         os.utime(folder, (now - 8 * 86400, now - 8 * 86400))
+    # The second prepared payload is deliberately released before sweeping;
+    # an in-flight worker result is pinned until no request can publish it.
+    prepared.pop()
     t.clipboard.prepare_image(paths[2], False)
     assert Path(prepared[0][0]).read_bytes() == Path(paths[0]).read_bytes()
     assert not folders[1].exists()

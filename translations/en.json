@@ -1,4 +1,10 @@
 {
+  "静态图发送格式": "Static image send format",
+  "仅影响静态图通过剪贴板发送；已有动图保留原格式。接收效果由聊天软件决定。": "Applies to static images sent through the clipboard only. Existing animations keep their formats. The chat app determines how images are received.",
+  "原图": "Original",
+  "GIF（兼容）": "GIF (compatibility)",
+  "无损 WebP": "Lossless WebP",
+  "静态图发送格式不受支持": "Unsupported static image send format",
   "表情已变更，未执行粘贴。请重新选择。": "The selected emote changed. Nothing was pasted. Choose it again.",
   "表情库已切换，未执行粘贴。请重新选择。": "The library changed. Nothing was pasted. Choose the emote again.",
   "未执行粘贴，请重新选择。": "Nothing was pasted. Choose the emote again.",

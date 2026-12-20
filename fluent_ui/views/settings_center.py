@@ -27,6 +27,7 @@ from fluent_ui.components.setting_rows import (
 )
 from fluent_ui.theme import THEMES
 from services.autostart import AutostartService
+from services.send_format import FORMAT_KEY, MODES, configured_send_format, send_format_changes
 from services.i18n import SUPPORTED_LANGUAGES, i18n_engine, t, bind_text, translated
 
 PREVIEW_KEYS = {"show_new_resource_markers", "show_animation_badges", "appearance_mode", "light_theme_key", "dark_theme_key",
@@ -635,10 +636,11 @@ class SettingsCenter(QWidget):
             '选择单击表情后的操作；快速面板始终单击发送。',
             'gallery_click_action', self.config.get('gallery_click_action', 'select'),
             [('select', '单击选中'), ('send', '单击发送')], self), 'gallery_click_action', 'select'))
-        section.add_row(self._track(SwitchRow('发送时将静态图转为 GIF',
-            '复制静态图时转为单帧 GIF，避免在聊天软件中显示为超大原图。',
-            'convert_static_to_gif', self.config.get('convert_static_to_gif', True), self),
-            'convert_static_to_gif', True))
+        section.add_row(self._track(ModeRow('静态图发送格式',
+            '仅影响静态图通过剪贴板发送；已有动图保留原格式。接收效果由聊天软件决定。',
+            FORMAT_KEY, configured_send_format(self.config),
+            [('original', '原图'), ('gif', 'GIF（兼容）'), ('webp', '无损 WebP')], self),
+            FORMAT_KEY, 'gif'))
         section.add_row(self._track(SwitchRow('发送后自动隐藏主面板',
             '表情发送成功后隐藏主面板。',
             'hide_main_after_paste', self.config.get('hide_main_after_paste', False), self),
@@ -1023,6 +1025,7 @@ class SettingsCenter(QWidget):
         if not keys:
             return True
         switch_owner=getattr(self.window(),'owner',None)
+        keys.update(send_format_changes(keys))
         switching = False
         if 'library_path' in keys and hasattr(switch_owner, 'switch_library'):
             from services.library_switch import same_library
@@ -1334,6 +1337,10 @@ class SettingsCenter(QWidget):
             return
         defaults = self._default_config()
         values = {k: v for k, v in payload.items() if k in defaults and k!='win10_acrylic_confirmed' and type(v) is type(defaults[k])}
+        if FORMAT_KEY in values and values[FORMAT_KEY] not in MODES:
+            self.show_error(t('导入失败'), t('静态图发送格式不受支持'))
+            return
+        values.update(send_format_changes(values))
         if values.get('appearance_mode', 'system') not in ('system', 'light', 'dark') or any(values.get(k, 'nekori') not in THEMES for k in ('light_theme_key', 'dark_theme_key')):
             self.show_error(t('导入失败'), t('主题设置值不受支持'))
             return

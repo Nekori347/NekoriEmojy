@@ -2,7 +2,8 @@ from PySide6.QtGui import QGuiApplication, QImage, QClipboard
 from PySide6.QtCore import QObject, QMimeData, QUrl, Signal, Slot, QRunnable, QThreadPool, QTimer, Qt
 import os
 import re
-import shutil
+from collections import OrderedDict
+from threading import Lock
 from contextlib import nullcontext
 from pathlib import Path
 import html
@@ -10,8 +11,10 @@ import hashlib
 import uuid
 from dataclasses import dataclass
 from math import ceil
-from time import monotonic, time
+from time import monotonic
 from PIL import Image
+from services.send_format import configured_send_format, send_format
+from services.send_payload_cache import PayloadCache, commit_snapshot as _commit_snapshot, file_stamp as _file_stamp
 
 
 _SEND_MARKER = 'application/x-nekori-send-request'
@@ -27,34 +30,20 @@ class ClipboardHandoffPolicy:
     maximum_hold: float = .250
 
 
-def _file_stamp(path):
-    try:
-        f = os.stat(path)
-        return (os.path.normcase(os.path.abspath(path)), f.st_dev, f.st_ino,
-                f.st_size, f.st_mtime_ns)
-    except OSError:
-        return None
-
-
-def _commit_snapshot(stage, destination):
-    # Keep the first complete file and its identity; another sender can be
-    # offering that exact path. Any hard link here is to our private staged
-    # copy and never to the managed library file.
-    try:
-        if os.name == 'nt':
-            os.rename(stage, destination)
-        else:
-            os.link(stage, destination)
-    except FileExistsError:
-        pass
-
-
 class _PreparedImage(tuple):
-    def __new__(cls, path, image, stamp, source_stamp=None):
+    def __new__(cls, path, image, stamp, source_stamp=None, *, requested_format='original',
+                effective_format='original', fallback_reason=None, export_pin=None):
         value = super().__new__(cls, (path, image))
         value.stamp = stamp
         value.resource_binding = None
         value.source_stamp = source_stamp
+        value.requested_format = requested_format
+        value.effective_format = effective_format
+        value.fallback_reason = fallback_reason
+        value.export_pin = export_pin
+        value.expected_clipboard_ticket = None
+        value.prepublication_target_change = None
+        value.publication_refusal = None
         return value
 
     @property
@@ -78,6 +67,10 @@ class _Publication:
     ticket: tuple | None = None
     started: float | None = None
     payload_requested: bool = False
+    requested_format: str = 'original'
+    effective_format: str = 'original'
+    fallback_reason: str | None = None
+    export_pin: object = None
 
 
 class _DeliveryMimeData(QMimeData):
@@ -115,20 +108,22 @@ class _PrepareImage(QRunnable):
         self.signals.finished.emit(self.identity,result,error)
 
 class ClipboardService(QObject):
-    def __init__(self, config_service=None, *, handoff_policy=None):
+    def __init__(self, config_service=None, *, handoff_policy=None, clipboard_port=None):
         super().__init__()
         # Explicitly experimental: generic Qt/Win32 does not identify
         # which receiver requested MIME data. Safe publication/ownership
         # checks are independent and remain active in the default path.
         self.handoff_policy = handoff_policy
         # 获取系统的剪切板
-        self.clipboard = QGuiApplication.clipboard()
+        self.clipboard = QGuiApplication.clipboard() if clipboard_port is None else clipboard_port
+        self._native_clipboard = clipboard_port is None
+        self._retired_pins = OrderedDict()
         self.config_service = config_service
         self._revision = 0
         self._publication = None
         self._publishing = None
-        self._snapshot_scan = None
-        self._next_snapshot_prune = 0.0
+        self._payload_cache = None
+        self._payload_cache_lock = Lock()
         self._handoff_waiter = None
         self._handoff_timer = QTimer(self)
         self._handoff_timer.setSingleShot(True)
@@ -136,6 +131,10 @@ class ClipboardService(QObject):
         self.clipboard.dataChanged.connect(self._clipboard_changed)
         self._preparations={}
         self._prepare_pool=QThreadPool(self);self._prepare_pool.setMaxThreadCount(1)
+        self._payload_maintenance = QTimer(self)
+        self._payload_maintenance.setInterval(60_000)
+        self._payload_maintenance.timeout.connect(self._maintain_payload_cache)
+        self._payload_maintenance.start()
         
         # 确定缓存目录
         from services.app_paths import app_data_dir
@@ -157,11 +156,28 @@ class ClipboardService(QObject):
 
     def _clipboard_changed(self):
         self._revision += 1
+        if (self._publishing is None and self._publication is not None
+                and self._publication.export_pin is not None
+                and self._owned_marker() != self._publication.token):
+            self._retire_publication(self._publication)
         if self._handoff_waiter is not None:
             self._handoff_timer.start(0)
 
+    def _retire_publication(self, publication):
+        pin = publication.export_pin if publication is not None else None
+        if pin is not None:
+            self._retired_pins[pin.folder] = (pin, monotonic() + 600)
+            self._retired_pins.move_to_end(pin.folder)
+            publication.export_pin = None
+        self._expire_retired_pins()
+
+    def _expire_retired_pins(self):
+        now = monotonic()
+        while self._retired_pins and next(iter(self._retired_pins.values()))[1] <= now:
+            self._retired_pins.popitem(last=False)
+
     def _sequence(self):
-        if os.name == 'nt' and QGuiApplication.platformName() == 'windows':
+        if self._native_clipboard and os.name == 'nt' and QGuiApplication.platformName() == 'windows':
             import ctypes
             return int(ctypes.windll.user32.GetClipboardSequenceNumber())
         return self._revision
@@ -273,73 +289,40 @@ class ClipboardService(QObject):
         self._handoff_waiter = None
         QTimer.singleShot(0, self, resume)
 
-    def prepare_image(self,image_path,convert_enabled):
-        """Only file IO, Pillow and reentrant QImage; safe on the worker."""
-        source_before = _file_stamp(image_path)
-        if source_before is None:
-            raise FileNotFoundError(image_path)
-        key = hashlib.sha256(repr(source_before).encode('utf-8', 'surrogatepass')).hexdigest()
-        cache_root = Path(self.cache_dir).parent / 'send_files'
-        folder = cache_root / key
-        folder.mkdir(parents=True, exist_ok=True)
-        snapshot = folder / Path(image_path).name
-        if not snapshot.exists():
-            stage = folder / ('.' + uuid.uuid4().hex + '.part')
-            try:
-                shutil.copyfile(image_path, stage)
-                if _file_stamp(image_path) != source_before:
-                    # Do not cache a partial or newer read under this version.
-                    return _PreparedImage(str(snapshot), QImage(), None, None)
-                _commit_snapshot(stage, snapshot)
-            finally:
-                stage.unlink(missing_ok=True)
-        os.utime(folder, None)
-        self._prune_snapshots(cache_root, folder)
-        final_path=str(snapshot)
-        if convert_enabled and os.path.splitext(image_path)[1].lower()!='.gif':
-            converted=self._convert_static_to_1frame_gif(
-                str(snapshot), str(snapshot.with_suffix('.gif')))
-            if converted and os.path.isfile(converted):final_path=converted
-        before = _file_stamp(final_path)
-        image = QImage(final_path)
-        return _PreparedImage(final_path, image,
-                              before if before == _file_stamp(final_path) else None,
-                              source_before if source_before == _file_stamp(image_path) else None)
+    def prepare_image(self, image_path, convert_enabled):
+        """File IO/Pillow/QImage only; bool callers retain their old semantics."""
+        mode = send_format(convert_enabled, convert_enabled)
+        root = Path(self.cache_dir).parent / 'send_payloads_v2'
+        with self._payload_cache_lock:
+            if self._payload_cache is None or self._payload_cache.exports.parent != root:
+                self._payload_cache = PayloadCache(root)
+            cache = self._payload_cache
+        payload = cache.prepare(
+            image_path, mode, self._convert_static_to_1frame_gif,
+            allow_export_sweep=self._publication is not None)
+        if payload is None:
+            return _PreparedImage(str(image_path), QImage(), None, None, requested_format=mode)
+        offer, pin, image, source_stamp, effective, fallback = payload
+        return _PreparedImage(str(offer.path), image, offer.stamp, source_stamp,
+                              requested_format=mode, effective_format=effective,
+                              fallback_reason=fallback, export_pin=pin)
 
-    def _prune_snapshots(self, root, preparing):
-        # Worker only. Wait for a successful publication in this process so
-        # opening the app cannot invalidate an outstanding clipboard file.
-        publication = self._publication
-        if not publication or not publication.stamp or monotonic() < self._next_snapshot_prune:
+    def _maintain_payload_cache(self):
+        self._expire_retired_pins()
+        cache = self._payload_cache
+        if cache is None or self._preparations:
             return
-        protected = {preparing, Path(publication.stamp[0]).parent}
-        cutoff = time() - 7 * 86400
-        try:
-            if self._snapshot_scan is None:
-                self._snapshot_scan = os.scandir(root)
-            # Bound maintenance per send, not proportional to the whole gallery.
-            for _ in range(8):
-                entry = next(self._snapshot_scan, None)
-                if entry is None:
-                    self._snapshot_scan.close()
-                    self._snapshot_scan = None
-                    self._next_snapshot_prune = monotonic() + 3600
-                    break
-                child = Path(entry.path)
-                if (child not in protected and re.fullmatch('[0-9a-f]{64}', entry.name)
-                        and entry.is_dir(follow_symlinks=False)
-                        and child.resolve().parent == root.resolve() and entry.stat().st_mtime < cutoff):
-                    shutil.rmtree(child, ignore_errors=True)
-        except OSError:
-            pass  # cache maintenance cannot fail a send
+        allow_exports = self._publication is not None
+        self._queue_preparation(lambda: cache.sweep(allow_exports=allow_exports),
+                                lambda _data, _error: None)
 
     def prepare_image_async(self,path,completed, *, availability=None):
         config=self._get_config_service()
-        convert=config.get('convert_static_to_gif',True) if config else True
+        mode = configured_send_format(config)
         def prepare():
             if availability is not None and not availability.exists(path, revalidate=True):
                 return None
-            data = self.prepare_image(path, convert)
+            data = self.prepare_image(path, mode)
             verify = getattr(type(availability), 'verify_prepared', None)
             return data if not verify or verify(availability, path, data) else None
         self._queue_preparation(prepare, completed)
@@ -367,7 +350,16 @@ class ClipboardService(QObject):
         if data is None or self._publishing is not None:
             return False
         path, image = data
-        publication = _Publication(uuid.uuid4().hex, getattr(data, 'stamp', None))
+        if isinstance(data, _PreparedImage):
+            data.publication_refusal = None
+            if data.source_stamp is None or data.stamp is None:
+                return False
+        publication = _Publication(
+            uuid.uuid4().hex, getattr(data, 'stamp', None),
+            requested_format=getattr(data, 'requested_format', 'original'),
+            effective_format=getattr(data, 'effective_format', 'original'),
+            fallback_reason=getattr(data, 'fallback_reason', None),
+            export_pin=getattr(data, 'export_pin', None))
         mime = _DeliveryMimeData(lambda: self._note_payload_read(publication))
         mime.setUrls([QUrl.fromLocalFile(path)])
         mime.setData(_SEND_MARKER, publication.token.encode())
@@ -381,11 +373,24 @@ class ClipboardService(QObject):
             with (watch[0].publication(watch[1]) if watch else nullcontext(True)) as current:
                 if not current:
                     return False
+                if isinstance(data, _PreparedImage):
+                    if not data.still_current(data.source_stamp[0]):
+                        data.publication_refusal = 'resource_changed'
+                        return False
+                    target_check = data.prepublication_target_change
+                    if callable(target_check) and (reason := target_check()):
+                        data.publication_refusal = reason
+                        return False
+                    expected = data.expected_clipboard_ticket
+                    if expected is not None and not self.delivery_matches(expected):
+                        data.publication_refusal = 'clipboard_changed'
+                        return False
                 self.clipboard.setMimeData(mime)
             observed = self.delivery_revision()
             if observed[1] != publication.token:
                 return False
             publication.ticket = observed
+            self._retire_publication(self._publication)
             self._publication = publication
             return True
         finally:
@@ -599,52 +604,9 @@ class ClipboardService(QObject):
         return False
 
     def copy_image_to_clipboard(self, image_path):
-        """
-        将本地图片复制到系统剪切板（以文件和图像双重形式，确保聊天软件能识别表情并自适应气泡大小）
-        - 若已是 GIF 格式，直接按原文件复制
-        - 若是 PNG/JPG/WEBP 等静态图且开启了设置，则转为 1 帧 GIF 路径放入剪贴板
-        - 发生任何异常时自动回退至原图路径，确保复制操作绝对可靠
-        :param image_path: 图片绝对路径
-        :return: bool 是否复制成功
-        """
+        """Compatibility entry point; use the same preparation and ownership contract."""
         try:
-            mime_data = QMimeData()
-            final_path = image_path
-
-            # 检查用户是否开启了“静态图转 GIF”设置（默认开启）
-            cfg = self._get_config_service()
-            convert_enabled = cfg.get("convert_static_to_gif", True) if cfg else True
-
-            _, ext = os.path.splitext(image_path)
-            is_gif = ext.lower() == '.gif'
-
-            # 仅在非 GIF 且开关开启时执行转 1 帧 GIF
-            if convert_enabled and not is_gif:
-                converted_gif = self._convert_static_to_1frame_gif(image_path)
-                if converted_gif and os.path.exists(converted_gif):
-                    final_path = converted_gif
-
-            # 1. 放入文件路径 (这是支持表情发送的关键，微信QQ等会优先读取路径按表情或图片发送)
-            mime_data.setUrls([QUrl.fromLocalFile(final_path)])
-            
-            # 2. 放入图像数据 (这是兜底，某些只支持接收位图的场景)
-            image = QImage(final_path if os.path.exists(final_path) else image_path)
-            if not image.isNull():
-                mime_data.setImageData(image)
-                
-            self.clipboard.setMimeData(mime_data)
-            return True
-        except Exception as e:
-            print(f"复制图片到剪切板失败: {e}")
-            # 最终兜底尝试复制原图路径
-            try:
-                fallback_mime = QMimeData()
-                fallback_mime.setUrls([QUrl.fromLocalFile(image_path)])
-                img = QImage(image_path)
-                if not img.isNull():
-                    fallback_mime.setImageData(img)
-                self.clipboard.setMimeData(fallback_mime)
-                return True
-            except Exception as fallback_err:
-                print(f"剪贴板兜底回退复制失败: {fallback_err}")
-        return False
+            data = self.prepare_image(image_path, configured_send_format(self._get_config_service()))
+            return bool(data.still_current(image_path) and self.publish_prepared(data))
+        except (OSError, ValueError):
+            return False

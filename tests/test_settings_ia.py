@@ -59,7 +59,7 @@ def test_exact_structure_and_single_ownership(settings):
     assert ownership['hide_main_after_paste']=='发送'
     assert ownership['send_sound_path']==ownership['import_sound_enabled']=='音效'
     page(s,2,1)
-    assert set(c._rows)=={'gallery_click_action','convert_static_to_gif','hide_main_after_paste'}
+    assert set(c._rows)=={'gallery_click_action','static_send_format','hide_main_after_paste','nonactivating_browse'}
     assert [x.title_label.text() for x in c._sections]==['发送行为']
     page(s,1,1)
     assert [r.key for r in c._sections[0].body.findChildren(type(c._rows['thumbnail_size'][0]))]==['thumbnail_size','gallery_node_icon_size']
@@ -218,3 +218,25 @@ def test_language_labels_fit_and_no_new_untranslated_copy(settings,lang):
         for w in c.body_widget.findChildren(QLabel)+c.body_widget.findChildren(QAbstractButton):
             assert '[MISSING:' not in w.text(),w.text()
     assert c._rows['tag_panel_placement'][0].value()=='bottom'
+
+def test_static_send_format_three_states_save_and_legacy_import(settings, monkeypatch):
+    s = settings
+    page(s, 2, 1)
+    row = s.center._rows['static_send_format'][0]
+    assert tuple(key for key, _ in row.options) == ('original', 'gif', 'webp')
+    assert row.value() == 'gif'
+    QTest.mouseClick(row.segment.items['webp'], Qt.LeftButton)
+    assert s.center.pending == {'static_send_format': 'webp'}
+    assert s.center.save()
+    assert s.config.get('static_send_format') == 'webp'
+    assert s.config.get('convert_static_to_gif') is False
+    legacy = s.tmp / 'legacy.json'
+    legacy.write_text(json.dumps({'convert_static_to_gif': False}), encoding='utf-8')
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *_args: (str(legacy), 'JSON'))
+    s.center._import_settings()
+    assert row.value() == 'original'
+    assert s.center.save()
+    with open(s.config.config_path, encoding='utf-8') as handle:
+        stored = json.load(handle)
+    assert stored['static_send_format'] == 'original'
+    assert stored['convert_static_to_gif'] is False
