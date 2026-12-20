@@ -31,7 +31,6 @@ HOVER_EXPAND_MS = 700
 class LibraryTree(QTreeWidget):
     node_selected = Signal(str)
     node_reparented = Signal(str, str, object)     # node_id, parent_id, position
-    resources_dropped = Signal(str, list, QPoint, object)  # plus original membership parents
     files_dropped = Signal(str, list)              # node_id, local paths
     node_menu_requested = Signal(str, QPoint, str)   # node_id, global pos, 'into' / 'before' / 'after'
     blank_menu_requested = Signal(QPoint)
@@ -43,6 +42,7 @@ class LibraryTree(QTreeWidget):
         self.storage = storage
         self.sidebar = parent
         self.commit_node_drop = None
+        self.request_resource_drop = None
         self.setColumnCount(3)
         from fluent_ui.components.navigation import NavigationItem
         self.setItemDelegate(NavigationItem(self))
@@ -735,10 +735,10 @@ class LibraryTree(QTreeWidget):
             return self.commit_node_drop(block, target.container_id, target.index)
         if mime.hasFormat(RESOURCE_MIME):
             paths = parse_list_payload(mime.data(RESOURCE_MIME))
-            if paths:
-                self.resources_dropped.emit(target.container_id or ALL_RESOURCES, paths,
-                                            global_pos, self._drag_session.sources)
-            return
+            if not paths or self.request_resource_drop is None:
+                return False
+            return self.request_resource_drop(target.container_id or ALL_RESOURCES, paths,
+                                              global_pos, self._drag_session.sources)
         if mime.hasUrls():
             local = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
             if local:

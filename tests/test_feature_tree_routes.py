@@ -170,3 +170,19 @@ def test_sidebar_node_drop_uses_shared_commit_result(surface, monkeypatch):
     monkeypatch.setattr(surface.storage, 'move_nodes', move)
     assert drop() == (True, 'committed')
     assert ('node', surface.child) in stream(surface.storage.index, surface.other)
+
+
+def test_sidebar_resource_drop_rejects_same_parent_in_sorted_view(surface):
+    from PySide6.QtCore import QPoint
+    tree = surface.g.sidebar.tree
+    mime = QMimeData()
+    mime.setData(RESOURCE_MIME, json.dumps([surface.paths[0]]).encode())
+    surface.g.content_sort = 'name_asc'
+    session = DragSession(mime)
+    tree._drag_session = session
+    try:
+        assert not tree.commit_target(
+            DropTarget(INTO, MOVE, surface.parent, surface.parent), mime, QPoint())
+        assert session.operation.state == 'rejected'
+    finally:
+        tree._drag_session = None

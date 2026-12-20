@@ -651,7 +651,8 @@ class CategorySidebar(Surface):
 
     def _on_resources_dropped(self, node_id, paths, global_pos, sources=None):
         if self.gallery_view:
-            self.gallery_view.request_resource_drop(paths, node_id, global_pos=global_pos, sources=sources)
+            return self.gallery_view.request_resource_drop(paths, node_id, global_pos=global_pos, sources=sources)
+        return False
 
     def _on_files_dropped(self, node_id, paths):
         if self.gallery_view:
