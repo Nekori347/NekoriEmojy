@@ -1097,8 +1097,21 @@ class LibraryIndex:
             begin_interactive(db, cancelled)
             if known_tags:
                 row = db.execute("SELECT value FROM library_meta WHERE key='tag_order'").fetchone()
-                ordered = json.loads(row[0]) if row else []
-                if not isinstance(ordered, list) or not set(known_tags).issubset(ordered):
+                try:
+                    ordered = json.loads(row[0]) if row else []
+                except ValueError:
+                    ordered = []
+                names = {name for name in ordered if isinstance(name, str)} if isinstance(ordered, list) else set()
+                unknown = set(known_tags) - names
+                if unknown:
+                    # A projected/imported tag need not be in the manually
+                    # saved order. Verify actual use in the canonical catalog,
+                    # inside the same transaction, before applying it.
+                    for resource in db.execute("SELECT DISTINCT tags FROM resources WHERE tags!=''"):
+                        unknown.difference_update(resource['tags'].split(' '))
+                        if not unknown:
+                            break
+                if unknown:
                     raise StaleTagDrop()
             if subtree is not None:
                 current = {row['id'] for row in self.subtree_resources(db, subtree)}

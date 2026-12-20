@@ -60,6 +60,10 @@ def test_tag_rename_order_failure_rolls_back_resource_edit(surface, monkeypatch)
     gallery, storage = surface.g, surface.storage
     panel, index = gallery.tag_panel, storage.index
     assert wait_until(lambda: 'Cat' in gallery.tag_model.names())
+    # Projection no longer persists a manual order. Set up an actual manual
+    # order to test rolling back its update, not failure to discover a tag.
+    storage.set_tag_order(['Cat'])
+    gallery.tag_model.reload()
     with index.connect(search=False) as db:
         db.execute("CREATE TRIGGER test_fail_order BEFORE UPDATE ON library_meta "
                    "WHEN NEW.key='tag_order' BEGIN SELECT RAISE(ABORT,'test failure'); END")

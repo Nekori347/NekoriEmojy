@@ -203,3 +203,72 @@ def test_category_tag_write_under_lock_keeps_qt_responsive(tag_surface, monkeypa
               'scope_changed': 'rejected'}[disposition]
     assert wait_until(lambda: op.state == result)
     assert ('AuditTag' in s.storage.resource_of(s.paths[0])['tags']) is (disposition == 'commit')
+
+
+def test_late_tag_projection_never_reads_or_writes_the_catalog_on_gui(tag_surface, monkeypatch):
+    from threading import Event, Thread
+
+    s = tag_surface
+    g = s.g
+    # Explicit manual order wins; imported/legacy tag metadata can arrive
+    # after the view did its earlier read. Both may coexist.
+    s.storage.set_tag_order(['ManualZ', 'ManualA'])
+    g.tag_model.reload()
+    s.storage.apply_tags([s.paths[0]], ['LatentZ'])
+    s.storage.apply_tags([s.paths[3]], ['LatentA'])
+    entered, release = Event(), Event()
+
+    def hold():
+        with sqlite3.connect(str(s.storage.index.path), timeout=1) as blocker:
+            blocker.execute('BEGIN IMMEDIATE')
+            entered.set()
+            release.wait(.65)
+
+    locker = Thread(target=hold, daemon=True)
+    locker.start()
+    assert entered.wait(1)
+    written = []
+    persist = s.storage.set_tag_order
+    monkeypatch.setattr(s.storage, 'set_tag_order',
+                        lambda names: (written.append(list(names)), persist(names))[1])
+    try:
+        before = monotonic()
+        g._rebuild_tag_panel(usage=({'LatentZ': 1}, {'LatentA': 1, 'LatentZ': 1}))
+        elapsed = monotonic() - before
+        assert elapsed < .35
+        assert not written
+        assert not release.is_set() and locker.is_alive()
+        assert g.tag_model.visible() == ['ManualZ', 'ManualA', 'LatentZ']
+        assert g.tag_model.order() == ['ManualZ', 'ManualA', 'LatentA', 'LatentZ']
+        # Another view still uses one deterministic order, not first-visited
+        # append order. An inferred tag that loses every use does not linger.
+        g._rebuild_tag_panel(usage=({'LatentA': 1}, {'LatentA': 1, 'LatentZ': 1}))
+        assert g.tag_model.visible() == ['ManualZ', 'ManualA', 'LatentA']
+        g._rebuild_tag_panel(usage=({'LatentA': 1}, {'LatentA': 1}))
+        assert g.tag_model.order() == ['ManualZ', 'ManualA', 'LatentA']
+        assert s.storage.tag_order() == ['ManualZ', 'ManualA']
+    finally:
+        release.set()
+        locker.join()
+
+    assert g.tag_model.reorder(['LatentA'], 'ManualZ')
+    assert s.storage.tag_order() == ['LatentA', 'ManualZ', 'ManualA']
+    assert written == [['LatentA', 'ManualZ', 'ManualA']]
+
+
+def test_discovered_legacy_tag_can_be_applied_without_materializing_order(tag_surface):
+    s = tag_surface
+    g = s.g
+    s.storage.set_tag_order([])
+    g.tag_model.reload()
+    s.storage.apply_tags([s.paths[0]], ['LegacyTag'])
+    g._rebuild_tag_panel(usage=({'LegacyTag': 1}, {'LegacyTag': 1}))
+    assert s.storage.tag_order() == []
+    flow = g.tag_panel.flow
+    i = next(i for i, item in enumerate(flow._items) if item.name == 'LegacyTag')
+    operation, accepted = _dispatch(flow, flow._rects[i].center(), RESOURCE_MIME, [s.paths[1]])
+    assert accepted
+    assert wait_until(lambda: operation.state not in ('dragging', 'committing', 'awaiting_write'))
+    assert operation.state == 'committed'
+    assert 'LegacyTag' in s.storage.resource_of(s.paths[1])['tags']
+    assert s.storage.tag_order() == []
