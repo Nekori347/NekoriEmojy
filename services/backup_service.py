@@ -154,7 +154,7 @@ class BackupService(QObject):
         from services.drag_activity import drag_activity
         if drag_activity().operation is not None:return '正在拖动表情'
         queue=getattr(self.storage,'desktop_imports',None)
-        if queue is not None and (queue.worker is not None or queue.waiting):return '正在导入表情'
+        if queue is not None and queue.busy:return '正在导入表情'
         if self.host is not None and any(not key.startswith('backup:') and value.get('state')=='running'
                                          for key,value in self.host.named_tasks.items()):return '正在处理其他后台任务'
         return self.activity.busy()

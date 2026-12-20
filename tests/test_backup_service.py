@@ -226,3 +226,28 @@ def test_rejected_manual_backup_retry_is_terminal_even_with_auto_backup_off(tmp_
     finally:
         service.shutdown()
         parent.deleteLater()
+
+def test_automatic_backup_waits_for_import_admission_without_a_live_worker(surface, monkeypatch):
+    s = BackupService(surface.storage, surface.g)
+    queue = surface.g.imports
+    assert surface.storage.desktop_imports is queue
+    calls = []
+    monkeypatch.setattr(s, "request_backup", lambda **kw: calls.append(kw))
+    s.config.config["backup_enabled"] = True
+    s.configure()
+    s.state.update(enabled_since="2020-01-01T00:00:00+00:00", last_attempt_at="")
+    s.activity.last_activity = 0
+    assert not queue.waiting and queue.worker is None and not queue.busy
+    try:
+        # Model the exact interval after the dequeued request was handed to
+        # the existing ImportQueue preflight worker, before starting import.
+        queue._pending_io["held-admission"] = "preflight"
+        assert queue.busy
+        s._tick()
+        assert s.state["state"] == "waiting" and calls == []
+        queue._pending_io.clear()
+        s._tick()
+        assert not queue.busy and calls == [{}]
+    finally:
+        queue._pending_io.pop("held-admission", None)
+        s.shutdown()
