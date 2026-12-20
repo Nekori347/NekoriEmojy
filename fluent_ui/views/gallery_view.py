@@ -2464,8 +2464,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths, snapshot)
             card.recycle_requested.connect(self._recycle_drag_completed)
             card.customContextMenuRequested.connect(lambda pos, w=card: self.show_context_menu(w, pos))
-            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(w.content_entry, mods, index=w.entry_index))
-            card.double_clicked.connect(lambda key, mods, w=card: self._resource_double_clicked(w.content_entry, mods, w.entry_index))
+            card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(
+                w.content_entry, mods, index=w.entry_index, pointer_target=w.pointer_send_target()))
+            card.double_clicked.connect(lambda key, mods, w=card: self._resource_double_clicked(
+                w.content_entry, mods, w.entry_index, pointer_target=w.pointer_send_target()))
             card.activated.connect(lambda key, w=card: self._activate_resource_entry(w.content_entry, index=w.entry_index))
             card.drag_started.connect(self._show_drag_cancel)
             card._drag_cleanup=self._hide_drag_cancel
@@ -2681,18 +2683,21 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         self._select_key(image_path,modifiers)
 
-    def _activate_resource_entry(self, entry, *, index=None):
+    def _activate_resource_entry(self, entry, *, index=None, pointer_target=None):
         if len(self.selected_keys) <= 1:
-            self.use_resource(entry['path'], expected=(entry['id'], self.storage.index if index is None else index))
+            expected = (entry['id'], self.storage.index if index is None else index)
+            if pointer_target is not None:
+                expected += (pointer_target,)
+            self.use_resource(entry['path'], expected=expected)
 
-    def _resource_double_clicked(self, entry, modifiers, index):
+    def _resource_double_clicked(self, entry, modifiers, index, *, pointer_target=None):
         if self.mode == 'manage':
             return
         if self.config.get('gallery_click_action', 'select') == 'send' or modifiers:
-            self._entry_clicked(entry, modifiers, index=index)
+            self._entry_clicked(entry, modifiers, index=index, pointer_target=pointer_target)
         else:
             # Select mode: first release selected the card, second release sends once.
-            self._activate_resource_entry(entry, index=index)
+            self._activate_resource_entry(entry, index=index, pointer_target=pointer_target)
 
     def _select_key(self,key,modifiers):
         self._explicit_selection=bool(modifiers & (Qt.ControlModifier|Qt.ShiftModifier)) or self.mode=='manage'
@@ -2717,6 +2722,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             else:
                 self._on_send_finished(result)
         guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
+        if expected is not None and len(expected) > 2:
+            guard['pointer_target'] = expected[2]
         self.send_target_service.send(image_path, self.clipboard, self.storage,
                                       completed, self.config.get('recent_limit', 30), **guard)
 
@@ -4390,7 +4397,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.refresh_content(anchor=anchor, first_key=node_id)
         self._save_view_state()
 
-    def _entry_clicked(self, entry, modifiers, *, index=None):
+    def _entry_clicked(self, entry, modifiers, *, index=None, pointer_target=None):
         if index is not None and index is not self.storage.index:
             return
         key = self._entry_key(entry)
@@ -4398,7 +4405,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if entry['kind'] == 'node':
             self._select_key(key, modifiers)
         else:
-            self.on_image_clicked(key, modifiers, expected=(entry['id'], self.storage.index))
+            expected = (entry['id'], self.storage.index)
+            if pointer_target is not None:
+                expected += (pointer_target,)
+            self.on_image_clicked(key, modifiers, expected=expected)
 
     def _select_single(self, key):
         changed=self.selected_keys ^ {key}

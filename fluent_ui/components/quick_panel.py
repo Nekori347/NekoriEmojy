@@ -339,11 +339,15 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 card.entry_id, card.entry_index = record['id'], index
                 card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths)
                 card.installEventFilter(self)
-                def send_card(path, _modifiers=None, *, w=card):
+                def send_card(path, _modifiers=None, *, w=card, pointer=False):
                     if w in self._all_card_widgets and self._sync_result_scope():
-                        self._on_card_clicked(path, expected=(w.entry_id, w.entry_index))
-                card.clicked.connect(send_card)
-                card.double_clicked.connect(send_card)
+                        self._on_card_clicked(
+                            path, expected=(w.entry_id, w.entry_index),
+                            pointer_target=w.pointer_send_target() if pointer else None)
+                def send_pointer(path, mods, *, dispatch=send_card):
+                    dispatch(path, mods, pointer=True)
+                card.clicked.connect(send_pointer)
+                card.double_clicked.connect(send_pointer)
                 card.activated.connect(send_card)
                 card.hover_started.connect(lambda path, w=card: self._on_card_hover_started(w, path))
                 card.hover_ended.connect(lambda w=card: self._on_card_hover_ended(w))
@@ -554,7 +558,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return capture_drag_completion(self.storage, self.send_target_service, (card.entry_id,),
                                        self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
-    def _on_card_clicked(self, path, modifiers=None, *, expected=None):
+    def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None):
         if getattr(self.storage, '_library_switching', False):
             return
         if expected is not None and expected[1] is not self.storage.index:
@@ -563,6 +567,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self._activation_guard = True
         self._activation_guard_timer.stop()
         guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
+        if pointer_target is not None:
+            guard['pointer_target'] = pointer_target
         self.send_target_service.send(path, self.clipboard, self.storage,
                                       self._on_send_finished, self.config.get('recent_limit', 30), **guard)
 

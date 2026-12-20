@@ -110,6 +110,20 @@ class WindowsTargetAPI:
         return int(focus), pid
 
 
+@dataclass(frozen=True)
+class PasteAttempt:
+    key_events: int
+
+    def __bool__(self):
+        return self.key_events == 4
+
+    @property
+    def may_have_triggered(self):
+        # Ctrl+V can be handled on V-down; a missing V-up or Ctrl-up cannot
+        # undo an event already in the target thread's input stream.
+        return self.key_events >= 2
+
+
 class PasteInjector:
     def __init__(self, api):
         self.api = api
@@ -125,13 +139,15 @@ class PasteInjector:
         sent = self.api.native.SendInput(len(inputs), inputs, ctypes.sizeof(INPUT))
         self.last_error=ctypes.get_last_error() if sent!=len(inputs) else 0
         if 0 < sent < len(inputs):
-            # Release modifiers if Windows accepted only part of the sequence.
-            releases = (INPUT * 2)()
-            for index, key in enumerate((0x56, 0x11)):
+            # Only release injected keys that might still be down. Cleanup is
+            # never a second attempt at delivering the paste.
+            keys = (0x56, 0x11) if sent == 2 else (0x11,)
+            releases = (INPUT * len(keys))()
+            for index, key in enumerate(keys):
                 releases[index].type = 1
                 releases[index].data.ki = KEYBDINPUT(key, 0, 2, 0, None)
-            self.api.native.SendInput(2, releases, ctypes.sizeof(INPUT))
-        return sent == len(inputs)
+            self.api.native.SendInput(len(releases), releases, ctypes.sizeof(INPUT))
+        return PasteAttempt(sent)
 
 
 @dataclass(frozen=True)
@@ -143,6 +159,14 @@ class SendOutcome:
     pid: int | None
     elapsed_ms: float
     details: str = ''
+
+
+@dataclass(frozen=True)
+class PointerTarget:
+    """External input context at a press on a nonactivating surface."""
+    hwnd: int | None
+    pid: int | None = None
+    focus: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -239,8 +263,23 @@ class _SendAvailability:
 
     def verify_prepared(self, path, data):
         request = self.request
-        if request.expected_resource_id is not None and not self.exists(path, revalidate=True):
+        if not _library_current(request):
+            request.preparation_failure = 'library_changed'
             return False
+        if request.expected_resource_id is not None:
+            index = request.expected_library
+            lookup = getattr(type(index), 'resource', None)
+            # Initial availability did the physical-file check. Re-read the
+            # catalog identity and let the prepared file stamps validate the
+            # actual bytes instead of running availability/missing bookkeeping
+            # twice (and again after the hold).
+            if callable(lookup):
+                current = lookup(index, path)
+                if current is None or current['id'] != request.expected_resource_id:
+                    request.preparation_failure = 'resource_changed'
+                    return False
+            elif not self.exists(path, revalidate=True):
+                return False
         if not _binding_current(request) or not data.still_current(path):
             request.preparation_failure = 'resource_changed'
             return False
@@ -318,6 +357,20 @@ class SendTargetService(QObject):
     def capture_foreground(self):
         return self.remember(self.api.foreground())
 
+    def capture_pointer_target(self):
+        # Do not update remembered focus: only this particular pointer
+        # gesture may use the captured target, and it may never restore it.
+        try:
+            hwnd = self.api.foreground()
+            if self.valid(hwnd):
+                pid = self.api.process_id(hwnd)
+                focus = self._input_focus(hwnd)
+                if self.api.foreground() == hwnd and self.valid(hwnd, pid):
+                    return PointerTarget(hwnd, pid, focus)
+        except (OSError, RuntimeError):
+            pass
+        return PointerTarget(None)
+
     def capture_before_activation(self):
         """WM_MOUSEACTIVATE runs before Qt takes the foreground from the other app."""
         try:
@@ -356,7 +409,7 @@ class SendTargetService(QObject):
         request.focus = self._target_focus
 
     def send(self, path, clipboard, storage, completed, recent_limit=30, *,
-             expected_resource_id=None, expected_library=None):
+             expected_resource_id=None, expected_library=None, pointer_target=None):
         # Freeze the intended external window before file conversion can yield.
         if self._closed:
             completed(SendResult.COPY_FAILED)
@@ -366,7 +419,7 @@ class SendTargetService(QObject):
                                expected_resource_id=expected_resource_id,
                                expected_library=expected_library,
                                availability=getattr(storage, 'availability', None),
-                               enqueued_at=time.monotonic())
+                               used_at=time.time_ns(), enqueued_at=time.monotonic())
         if request.expected_library is None and isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
             request.expected_library = storage.index
         if not _library_current(request):
@@ -377,9 +430,20 @@ class SendTargetService(QObject):
             watch = binding(request.expected_library, request.expected_resource_id)
             request.resource_binding = watch, watch.state
         try:
-            self._bind_target(request)
+            if pointer_target is None:
+                self._bind_target(request)
+            else:
+                request.hwnd, request.pid, request.focus = (
+                    pointer_target.hwnd, pointer_target.pid, pointer_target.focus)
+                target_change = self._prepublication_target_change(request)
+                if target_change:
+                    self._finish(request, SendResult.CANCELLED, target_change)
+                    return request.identity
         except (OSError, RuntimeError):
             self._forget()
+            if pointer_target is not None:
+                self._finish(request, SendResult.CANCELLED, 'target_changed')
+                return request.identity
         if isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
             request.backup_pressure = storage.index.backup_activity
             request.backup_pressure.operation(request.identity,'正在发送表情',True)
@@ -439,6 +503,11 @@ class SendTargetService(QObject):
                     self._finish(request,SendResult.CANCELLED,'clipboard_changed');return
             if data is None and not error:
                 self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
+            if not error:
+                target_change = self._prepublication_target_change(request)
+                if target_change:
+                    self._finish(request, SendResult.CANCELLED, target_change)
+                    return
             handoff = getattr(type(request.clipboard), 'handoff_successor', None)
             if not error and self._publish_hold_seconds:
                 if self._respect_publish_hold(request, data):
@@ -454,7 +523,24 @@ class SendTargetService(QObject):
                 if decision == 'reuse':
                     self._copied(request, ticket)
                     return
-            if error or not request.clipboard.publish_prepared(data):
+            # The adapter repeats this generation check after assembling MIME,
+            # at its write boundary. A native refusal unrelated to the user's
+            # clipboard must remain a COPY_FAILED, not a false cancellation.
+            if hasattr(data, 'expected_clipboard_ticket'):
+                data.expected_clipboard_ticket = request.preparation_ticket
+            if hasattr(data, 'prepublication_target_change'):
+                data.prepublication_target_change = lambda: self._prepublication_target_change(request)
+            try:
+                published = not error and request.clipboard.publish_prepared(data)
+            finally:
+                if hasattr(data, 'prepublication_target_change'):
+                    data.prepublication_target_change = None
+            if not published:
+                refusal = getattr(data, 'publication_refusal', None)
+                if refusal in ('clipboard_changed', 'resource_changed', 'focus_changed',
+                               'foreground_changed', 'target_changed'):
+                    self._finish(request, SendResult.CANCELLED, refusal)
+                    return
                 if not _binding_current(request):
                     self._finish(request, SendResult.CANCELLED, 'resource_changed')
                     return
@@ -473,6 +559,25 @@ class SendTargetService(QObject):
         recheck(request.clipboard, request.path, data,
                 lambda ready, error: self._prepared(request, ready, error),
                 availability=_SendAvailability(request))
+
+    def _prepublication_target_change(self, request):
+        # A gesture that started without a target deliberately remains usable
+        # as a manual copy. Losing a bound target is a different situation:
+        # never let whether we happened to wait change what we put on clipboard.
+        if not request.hwnd:
+            return ''
+        if not self.valid(request.hwnd, request.pid):
+            return 'target_changed'
+        foreground = self.api.foreground()
+        if foreground == request.hwnd:
+            focus = self._input_focus(foreground)
+            if focus:
+                if request.focus is not None and request.focus != focus:
+                    return 'focus_changed'
+                request.focus = focus
+        elif foreground != request.restore_from or not self._own(foreground):
+            return 'foreground_changed'
+        return ''
 
     def _respect_publish_hold(self, request, data):
         # This experiment does not inspect or rely on any MIME read. The
@@ -498,22 +603,6 @@ class SendTargetService(QObject):
                 return True
 
         if request.held_for_previous:
-            # A held action must not republish into an interaction the user
-            # already left. Keep existing same-window restoration behavior.
-            if request.hwnd:
-                if not self.valid(request.hwnd, request.pid):
-                    self._finish(request, SendResult.CANCELLED, 'target_changed')
-                    return True
-                foreground = self.api.foreground()
-                if foreground != request.hwnd:
-                    if foreground != request.restore_from or not self._own(foreground):
-                        self._finish(request, SendResult.CANCELLED, 'foreground_changed')
-                        return True
-                elif request.focus is not None:
-                    focus = self._input_focus(request.hwnd)
-                    if focus is not None and focus != request.focus:
-                        self._finish(request, SendResult.CANCELLED, 'focus_changed')
-                        return True
             if not request.held_payload_checked:
                 # No disk I/O on the GUI after the bounded wait. Verify the
                 # same source/output versions before publishing them; if they
@@ -525,7 +614,6 @@ class SendTargetService(QObject):
 
     def _copied(self, request, verified_ticket=None):
         request.copied = True
-        request.used_at = time.time_ns()
         clipboard = request.clipboard
         receipt = getattr(type(clipboard), 'publication_ticket', None)
         getter = getattr(type(clipboard), 'delivery_revision', None)
@@ -552,6 +640,12 @@ class SendTargetService(QObject):
         matches = getattr(type(request.clipboard), 'delivery_matches', None)
         return (matches(request.clipboard, ticket) if matches else
                 request.clipboard.delivery_revision() == ticket)
+
+    def _hold_after_input(self, request):
+        if self._publish_hold_seconds and request.clipboard_ticket is not None and self._still_owned(request):
+            self._held_publication = _HeldPublication(
+                request.clipboard, request.clipboard_ticket, request.expected_library,
+                request.payload_identity, time.monotonic() + self._publish_hold_seconds)
 
     def _attempt(self, request, remaining=150):
         if request.done or self._closed:
@@ -634,15 +728,16 @@ class SendTargetService(QObject):
                     cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
                 raise
             if not submitted:
-                if cancel_handoff:
+                might_have_pasted = isinstance(submitted, PasteAttempt) and submitted.may_have_triggered
+                if might_have_pasted:
+                    self._hold_after_input(request)
+                elif cancel_handoff:
                     cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
-                self._finish(request, SendResult.COPIED_ONLY, 'input_failed',
+                self._finish(request, SendResult.COPIED_ONLY,
+                             'input_maybe_submitted' if might_have_pasted else 'input_failed',
                              str(getattr(self.injector, 'last_error', '')))
                 return
-            if self._publish_hold_seconds and request.clipboard_ticket is not None and self._still_owned(request):
-                self._held_publication = _HeldPublication(
-                    request.clipboard, request.clipboard_ticket, request.expected_library,
-                    request.payload_identity, time.monotonic() + self._publish_hold_seconds)
+            self._hold_after_input(request)
             self._finish(request, SendResult.SENT, 'input_submitted')
             config = getattr(request.storage, 'config', None)
             if config is not None:
@@ -661,7 +756,45 @@ class SendTargetService(QObject):
         return bool(self._active or self._queue or
                     (self._history_tail is not None and not self._history_tail.done()))
 
-    def _record_copy(self, request):
+    def submit_usage(self, storage, event):
+        """Enqueue a frozen event without holding up the clipboard or input."""
+        if event is None or self._closed:
+            return
+
+        def persist():
+            try:
+                event.persist(storage)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                logging.getLogger('nekori.send').exception('Resource usage could not be saved')
+        try:
+            self._history_tail = self._history.submit(persist)
+        except RuntimeError:
+            logging.getLogger('nekori.send').exception('Resource usage worker is unavailable')
+
+    def _record_usage(self, request, result, reason):
+        storage = request.storage
+        recorder = getattr(type(storage), 'record_resource_usage', None)
+        if not callable(recorder):
+            # Existing test/standalone ports that only supply the old recorder.
+            self._record_legacy_copy(request)
+            return
+        if (result == SendResult.CANCELLED or request.resource_id is None
+                or reason in ('resource_missing', 'resource_changed', 'library_changed',
+                              'focus_changed', 'foreground_changed', 'target_changed')
+                or not _library_current(request) or not _binding_current(request)):
+            return
+        from services.resource_usage import UsageEvent
+        bindings = (request.resource_binding,) if request.resource_binding is not None else ()
+        try:
+            event = UsageEvent.capture(storage, (request.resource_id,), request.recent_limit,
+                                       used_at=request.used_at, expected_library=request.expected_library,
+                                       kind='send', bindings=bindings)
+        except (OSError, RuntimeError, ValueError):
+            logging.getLogger('nekori.send').exception('Resource usage could not be captured')
+        else:
+            self.submit_usage(storage, event)
+
+    def _record_legacy_copy(self, request):
         if not request.copied:
             return
         request.copied = False
@@ -683,12 +816,12 @@ class SendTargetService(QObject):
     def _finish(self,request,result,reason,details=''):
         if request.done:return
         request.done=True
+        self._record_usage(request, result, reason)
         request.resource_binding = None
         if self._active is request:
             self._active = None
         if self._queue and not self._closed:
             QTimer.singleShot(0, self, self._start_next)
-        self._record_copy(request)
         pressure=getattr(request,'backup_pressure',None)
         if pressure is not None:pressure.operation(request.identity,'正在发送表情',False)
         outcome=SendOutcome(request.identity,result,reason,request.hwnd,request.pid,
@@ -716,12 +849,19 @@ class SendTargetService(QObject):
     def cancel_requests(self,*_):
         if self._closed:
             return
-        self._closed=True
         for request in ([self._active] if self._active else [])+list(self._queue):
-            self._record_copy(request)
+            # Preserve a verified copy already offered to the user, not queued
+            # requests interrupted before they took effect.
+            if request.copied:
+                try:
+                    target_change = self._prepublication_target_change(request)
+                except (OSError, RuntimeError):
+                    target_change = 'target_changed'
+                self._record_usage(request, SendResult.COPIED_ONLY, target_change or 'shutdown_after_copy')
             request.done=True
             request.resource_binding = None
             pressure=getattr(request,'backup_pressure',None)
             if pressure is not None:pressure.operation(request.identity,'正在发送表情',False)
+        self._closed=True
         self._queue.clear();self._active=None
         self._history.shutdown(wait=False, cancel_futures=False)

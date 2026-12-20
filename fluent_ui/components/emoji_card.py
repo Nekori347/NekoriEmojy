@@ -434,6 +434,7 @@ class EmojiCard(QLabel):
     def cancel_pointer_press(self):
         """Retire an uncommitted click without interrupting a native drag."""
         self._pressed_resource = None
+        self._pressed_pointer_target = None
         self._drag_start_pos = None
         self._pressed_modifiers = Qt.NoModifier
         self._double_press = False
@@ -445,6 +446,11 @@ class EmojiCard(QLabel):
         self._pressed_resource = self.interaction_identity()
         self._pressed_modifiers = event.modifiers()
         self._double_press = double
+        top = self.window()
+        service = getattr(top, 'send_target_service', None)
+        capture = getattr(service, 'capture_pointer_target', None)
+        self._pressed_pointer_target = (capture() if getattr(top, '_mouse_browsing', False)
+                                        and callable(capture) else None)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -533,6 +539,9 @@ class EmojiCard(QLabel):
             dialogs.message(self.window(), t('无法拖出表情'),
                             t('准备外部拖放文件失败，图库原件未改动。'), code='DROP')
 
+    def pointer_send_target(self):
+        return getattr(self, '_releasing_pointer_target', None)
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             target = self._pressed_resource
@@ -543,14 +552,20 @@ class EmojiCard(QLabel):
             # gesture into a send. Reset before invoking callbacks that can relayout.
             modifiers = self._pressed_modifiers | event.modifiers()
             double = self._double_press
+            pointer_target = getattr(self, '_pressed_pointer_target', None) if valid else None
             self.cancel_pointer_press()
             if valid:
-                if double:
-                    self.double_clicked.emit(target[2], modifiers)
-                elif self.is_selectable and not modifiers:
-                    self.set_selected(not self.is_selected)
-                else:
-                    self.clicked.emit(target[2], modifiers)
+                previous = self.pointer_send_target()
+                self._releasing_pointer_target = pointer_target
+                try:
+                    if double:
+                        self.double_clicked.emit(target[2], modifiers)
+                    elif self.is_selectable and not modifiers:
+                        self.set_selected(not self.is_selected)
+                    else:
+                        self.clicked.emit(target[2], modifiers)
+                finally:
+                    self._releasing_pointer_target = previous
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):

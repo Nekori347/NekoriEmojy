@@ -200,7 +200,7 @@ def test_async_preparation_does_not_steal_changed_user_context(app,changed):
     if changed=='clipboard':clip.revision+=1
     else:api.current=303
     clip.callback(('a.gif',None),'')
-    assert results==[SendResult.CANCELLED if changed=='clipboard' else SendResult.COPIED_ONLY]
+    assert results==[SendResult.CANCELLED]
     assert service.last_outcome.reason==changed+'_changed'
-    if changed=='clipboard':clip.publish.assert_not_called()
+    clip.publish.assert_not_called()
     injector.paste.assert_not_called()
