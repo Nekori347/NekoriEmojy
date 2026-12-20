@@ -38,8 +38,16 @@ def test_drop_uses_visible_resource_anchor_after_import_prepends(tmp_path, monke
         incoming = tmp_path / 'incoming.png'
         image.fill(QColor(240, 30, 90)); image.save(str(incoming))
         imported = storage.save_file(str(incoming), target=ImportTarget(node, 0))[0]
-        view._reorder_by_drop([moving['path']],
-                              DropTarget(INSERT_BEFORE, MOVE, anchor['id'], node, 7))
+        from unittest.mock import Mock
+        target = DropTarget(INSERT_BEFORE, MOVE, anchor['id'], node, 7)
+        counts = Mock(wraps=storage.node_counts)
+        monkeypatch.setattr(storage, 'node_counts', counts)
+        assert view._reorder_by_drop([moving['path']], target)
+        # Pure reordering never changes library-wide statistics.
+        assert all(call.args for call in counts.call_args_list)
+        rev = storage.index.catalog_revision
+        assert not view._reorder_by_drop([moving['path']], target)
+        assert storage.index.catalog_revision == rev
         order = [e['path'] for e in storage.entries_of(node) if e['kind'] == 'resource']
         assert order[0] == imported
         assert order.index(moving['path']) + 1 == order.index(anchor['path'])

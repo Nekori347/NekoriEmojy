@@ -414,6 +414,12 @@ class StorageService:
             changed=self.index.set_order(node_id or ROOT, [(e["kind"], e["id"]) for e in entries])
             self._drag_order_completed(changed,'resource')
 
+    def move_resource_block(self, parent, resource_ids, **placement):
+        with self.lock:
+            changed = self.index.move_resource_block(parent, resource_ids, **placement)
+            self._drag_order_completed(changed, 'resource')
+            return changed
+
     def _drag_order_active(self,kind):
         if not self.config.get('reorder_sound_enabled',False):return False
         from fluent_ui.components.drop_contract import current_drop_operation,RESOURCE_MIME,NODE_MIME,TAG_MIME,MOVE

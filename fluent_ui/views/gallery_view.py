@@ -4207,29 +4207,25 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if any(source != parent for source in sources.values()):
             return self.request_resource_drop(paths, parent, position=target.index, global_pos=global_pos, sources=sources,
                                        anchor=(target.target_id,target.placement) if target.target_id else None)
-        with self.storage.lock:
-            stream = self.storage.entries_of(parent)
-            keys = set(paths)
-            moving = [e for e in stream if e['kind'] == 'resource' and e['path'] in keys]
-            if not moving:
-                self.assign_resources(paths, parent, position=target.index)
-                return
-            # The worker may prepend imports while the user drags over a
-            # still-visible card. Resolve against that card's stable ID, not
-            # the old numeric slot captured by the viewport.
-            anchor = next((i for i, e in enumerate(stream)
-                           if e['id'] == target.target_id), None)
-            position = (anchor + (target.placement in (INSERT_AFTER, APPEND))) if anchor is not None else (
-                target.index if target.index is not None else len(stream))
-            before = stream[:position]
-            position = sum(not(e['kind'] == 'resource' and e['path'] in keys) for e in before)
-            remaining = [e for e in stream if not(e['kind'] == 'resource' and e['path'] in keys)]
-            from services.manual_order import insert_block
-            self.storage.set_content_order(parent, insert_block(remaining, moving, position))
+        keys = set(paths)
+        identities = {entry['path']: entry['id'] for entry in self._entries
+                      if entry['kind'] == 'resource' and entry['path'] in keys}
+        missing = keys - identities.keys()
+        for row in self.storage.index.resource_records(missing) if missing else ():
+            identities[self.storage.index.absolute_path(row)] = row['id']
+        if not keys <= identities.keys():
+            return False
+        changed = self.storage.move_resource_block(
+            parent, (identities[path] for path in paths),
+            anchor=target.target_id, after=target.placement in (INSERT_AFTER, APPEND),
+            fallback=target.index)
         if (len(paths)==1 and self.selected_keys==set(paths)
                 and not getattr(self,'_explicit_selection',False)):
             self._drop_selection_only()
-        self.refresh_content_incremental(reason='drop_order', parents={parent})
+        if changed:
+            self.refresh_content_incremental(reason='drop_order', parents={parent},
+                                             counts={}, partial_counts=True)
+        return changed
 
     def _import_urls(self, mime, target):
         from services.clipboard import ClipboardService

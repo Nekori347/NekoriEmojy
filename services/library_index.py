@@ -670,29 +670,55 @@ class LibraryIndex:
             count = db.execute('SELECT COUNT(*) FROM content WHERE parent_id=?', (parent,)).fetchone()[0]
             return count if fallback is None else min(fallback, count)
 
+    @staticmethod
+    def _ordered_positions(db, parent):
+        return {('resource' if row['resource_id'] else 'node',row['resource_id'] or row['node_id']):row['position']
+                for row in db.execute('SELECT resource_id,node_id,position FROM content '
+                                      'WHERE parent_id=? ORDER BY position', (parent,))}
+
+    @staticmethod
+    def _write_permutation(db, parent, positions, entries):
+        # Keep membership rows and write only the positions that changed.
+        slots = sorted(positions.values())
+        if len(set(slots)) != len(slots):
+            slots = [i * _POSITION_GAP for i in range(len(entries))]
+        for kind, column in [('resource','resource_id'),('node','node_id')]:
+            updates = [(slot,parent,item) for slot,(entry_kind,item) in zip(slots,entries)
+                       if entry_kind == kind and positions[(entry_kind,item)] != slot]
+            db.executemany('UPDATE content SET position=? WHERE parent_id=? AND '+column+'=?', updates)
+
     def set_order(self, parent_id, entries):
         parent_id = parent_id or ROOT
         entries = [(e["kind"], e["id"]) if isinstance(e, dict) else tuple(e) for e in entries]
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            current = self._entries(db, parent_id)
-            if len(entries) != len(current) or set(entries) != set(current):
+            positions = self._ordered_positions(db, parent_id)
+            if len(entries) != len(positions) or set(entries) != positions.keys():
                 raise ValueError("Order must contain each direct content entry exactly once")
-            # A permutation changes positions only. Keep membership rows and
-            # update the affected span instead of deleting/reinserting a large
-            # Library on every one-card move.
-            positions={('resource' if row['resource_id'] else 'node',row['resource_id'] or row['node_id']):row['position']
-                       for row in db.execute('SELECT resource_id,node_id,position FROM content WHERE parent_id=?',(parent_id,))}
-            slots=sorted(positions.values())
-            if len(set(slots)) != len(slots):
-                # Repair legacy tied keys before relying on them to express
-                # a complete permutation.
-                slots=[i*_POSITION_GAP for i in range(len(entries))]
-            for kind,column in [('resource','resource_id'),('node','node_id')]:
-                updates=[(slot,parent_id,item) for slot,(entry_kind,item) in zip(slots,entries)
-                         if entry_kind==kind and positions[(entry_kind,item)]!=slot]
-                db.executemany('UPDATE content SET position=? WHERE parent_id=? AND '+column+'=?',updates)
-            return entries!=current
+            self._write_permutation(db, parent_id, positions, entries)
+            return entries != list(positions)
+
+    def move_resource_block(self, parent, resource_ids, *, anchor=None, after=False, fallback=None):
+        """Resolve an existing mixed-stream drop and commit under the same write lock."""
+        wanted = {('resource', identity) for identity in resource_ids}
+        if not wanted:
+            return False
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            positions = self._ordered_positions(db, parent)
+            if not wanted <= positions.keys():
+                return False  # An occurrence disappeared since the gesture began.
+            current = list(positions)
+            moving = [key for key in current if key in wanted]
+            remaining = [key for key in current if key not in wanted]
+            ordinal = next((i + int(after) for i, key in enumerate(current) if key[1] == anchor),
+                           len(current) if fallback is None else fallback)
+            slot = sum(key not in wanted for key in current[:max(0, ordinal)])
+            updated = remaining[:slot] + moving + remaining[slot:]
+            if updated == current:
+                return False
+            self._write_permutation(db, parent, positions, updated)
+            return True
 
     def reorder_resources(self, parent_id, resource_ids):
         """Reorder only the resource slots, leaving interleaved child nodes in place."""
