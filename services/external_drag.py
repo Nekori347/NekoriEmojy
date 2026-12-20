@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -32,6 +33,13 @@ def execute_resource_drag(drag):
     return False
 
 
+def _file_stamp(path):
+    value = os.stat(path)
+    if not stat.S_ISREG(value.st_mode):
+        return None
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
 class ResourceDragMimeData(QMimeData):
     """Materialize only when a target requests file URLs/text, not for internal moves.
 
@@ -41,14 +49,26 @@ class ResourceDragMimeData(QMimeData):
     """
     _cleaned_roots = set()
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, validate_sources=None):
         super().__init__()
         from fluent_ui.components.drop_contract import RESOURCE_MIME
         paths = tuple(paths)
         self.setData(RESOURCE_MIME, json.dumps(paths).encode('utf-8'))
-        self._sources = tuple(path for path in paths if os.path.isfile(path))
+        self._source_stamps = {}
+        for path in paths:
+            try:
+                stamp = _file_stamp(path)
+            except OSError:
+                continue
+            if stamp is not None:
+                self._source_stamps[path] = stamp
+        self._sources = tuple(path for path in paths if path in self._source_stamps)
+        self._validate_sources = validate_sources
         self._exports = None
         self.error = None
+        self.complete_file_delivery = False
+        self.external_usage_accepted = False
+        self._resource_count = len(paths)
         from fluent_ui.components.drop_contract import prepare_drag,DRAG_SESSION_MIME
         operation=prepare_drag(self)
         self.setData(DRAG_SESSION_MIME,operation.id.encode())
@@ -62,12 +82,20 @@ class ResourceDragMimeData(QMimeData):
             return bool(self._sources)
         return super().hasFormat(mime_type)
 
+    def _require_current_sources(self):
+        if self._validate_sources is not None and not self._validate_sources():
+            raise OSError('Resource binding changed during drag')
+        if any(_file_stamp(path) != stamp for path, stamp in self._source_stamps.items()):
+            raise OSError('Source file changed during drag')
+
     def _files(self):
         if self._exports is not None:
             return self._exports
         self._exports = []
         started=time.perf_counter()
+        folder = None
         try:
+            self._require_current_sources()
             root = app_data_dir() / 'cache' / 'external_drag'
             root.mkdir(parents=True, exist_ok=True)
             if root not in self._cleaned_roots:
@@ -86,9 +114,17 @@ class ResourceDragMimeData(QMimeData):
                 destination.parent.mkdir()
                 shutil.copyfile(source, destination)
                 exports.append(str(destination))
+            # Only publish the disposable filenames once every copied
+            # source and its catalog binding still match the gesture.
+            self._require_current_sources()
             self._exports = exports
+            self.complete_file_delivery = len(exports) == self._resource_count
         except OSError as error:
             self.error = error
+            if folder is not None:
+                shutil.rmtree(folder, ignore_errors=True)
+        finally:
+            self._validate_sources = None
         from fluent_ui.components.drop_contract import prepare_drag
         operation=prepare_drag(self)
         from services import crash_evidence as evidence

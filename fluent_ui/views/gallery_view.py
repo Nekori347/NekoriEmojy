@@ -2461,6 +2461,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             card.drag_payload_provider = lambda path, w=card: self._drag_from_entry(w.content_entry, path)
             card.drag_sources_provider = self._resource_sources
             card.drag_identity_provider = self._resource_drag_snapshot
+            card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths, snapshot)
             card.recycle_requested.connect(self._recycle_drag_completed)
             card.customContextMenuRequested.connect(lambda pos, w=card: self.show_context_menu(w, pos))
             card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(w.content_entry, mods, index=w.entry_index))
@@ -2970,6 +2971,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not resource_ids or any(key is None for key in resource_ids):
             return None
         return (str(self.storage.index.root), tuple(dict.fromkeys(resource_ids)))
+
+    def _capture_drag_usage(self, card, paths, snapshot):
+        from services.resource_usage import capture_drag_completion
+        if card.entry_id not in snapshot[1]:
+            return None
+        return capture_drag_completion(self.storage, self.send_target_service, snapshot[1],
+                                       self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
     def _recycle_drag_completed(self, snapshot):
         library, resource_ids = snapshot

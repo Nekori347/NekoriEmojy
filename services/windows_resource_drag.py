@@ -245,6 +245,13 @@ def execute(drag):
             'released':source.released,'cancelled':source.cancelled,'data_requested':data.delivered_files}
         if operation.state=='dragging':
             if source.released and not source.cancelled and effect and data.delivered_files:
+                mime = drag.mimeData()
+                # The receiver accepted resource files, not just an internal
+                # placement or a hover-time GetData. Do not count any recycle
+                # destination, even if its logical completion is ambiguous.
+                mime.external_usage_accepted = (
+                    bool(int(effect) & 3) and mime.complete_file_delivery
+                    and mime.error is None and data.target != RECYCLE_BIN)
                 operation.state='handed_off'
             else:operation.cancel('ole_no_drop')
         return (source.released and not source.cancelled

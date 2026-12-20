@@ -776,20 +776,35 @@ class StorageService:
         return [self.index.absolute_path(row) for row in self.frequent_records(limit, now=now)]
 
     def add_recent_image(self, filepath, limit=None, *, resource_id=None, used_at=None):
+        # Existing Recent-only callers are supported without creating usage.
         count_use = resource_id is not None and used_at is not None
         if resource_id is None:
             resource_id = self._resource_id(filepath)
+        self._record_recent_activity((resource_id,), limit,
+                                     used_at=used_at if count_use else time.time_ns(),
+                                     count_use=count_use)
+
+    def record_resource_usage(self, resource_ids, limit=None, *, used_at):
+        """Persist one accepted gesture against stable IDs and signal only after commit."""
+        self._record_recent_activity(tuple(dict.fromkeys(resource_ids)), limit,
+                                     used_at=used_at, count_use=True)
+
+    def _record_recent_activity(self, resource_ids, limit, *, used_at, count_use):
+        changed = False
         with self.index.connect(change='history') as db:
-            # An already prepared image may have been deleted while it was sent.
-            # Write against its captured stable ID, never the new owner of the path.
-            written = db.execute(
-                'INSERT INTO recent SELECT id,? FROM resources WHERE id=? '
-                'ON CONFLICT(resource_id) DO UPDATE SET used_at=MAX(recent.used_at,excluded.used_at)',
-                (used_at if count_use else time.time_ns(), resource_id)).rowcount
-            if not written:
+            for resource_id in resource_ids:
+                # Never resolve again by path: deletion/replacement while the
+                # usage worker waits must not add usage for a new path owner.
+                written = db.execute(
+                    'INSERT INTO recent SELECT id,? FROM resources WHERE id=? '
+                    'ON CONFLICT(resource_id) DO UPDATE SET used_at=MAX(recent.used_at,excluded.used_at)',
+                    (used_at, resource_id)).rowcount
+                if written:
+                    changed = True
+                    if count_use:
+                        self.index.increment_usage(db, resource_id, used_at)
+            if not changed:
                 return
-            if count_use:
-                self.index.increment_usage(db, resource_id, used_at)
             db.execute('DELETE FROM recent WHERE resource_id NOT IN (SELECT resource_id FROM recent ORDER BY used_at DESC LIMIT ?)',
                        (limit if limit is not None else self._get_recent_limit(),))
         self.recent_changed.emit()

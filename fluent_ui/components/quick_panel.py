@@ -337,6 +337,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                                  animated=animated, library_id=os.path.normcase(str(index.root)),
                                  availability=self.storage.availability, status=record['status'], load_image=False)
                 card.entry_id, card.entry_index = record['id'], index
+                card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths)
                 card.installEventFilter(self)
                 def send_card(path, _modifiers=None, *, w=card):
                     if w in self._all_card_widgets and self._sync_result_scope():
@@ -547,6 +548,11 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                     
                 return True
         return super().eventFilter(obj, event)
+
+    def _capture_drag_usage(self, card, paths):
+        from services.resource_usage import capture_drag_completion
+        return capture_drag_completion(self.storage, self.send_target_service, (card.entry_id,),
+                                       self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
     def _on_card_clicked(self, path, modifiers=None, *, expected=None):
         if getattr(self.storage, '_library_switching', False):

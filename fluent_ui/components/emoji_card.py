@@ -197,6 +197,7 @@ class EmojiCard(QLabel):
         self.drag_payload_provider = None
         self.drag_sources_provider = None
         self.drag_identity_provider = None
+        self.drag_usage_provider = None
         self._loaded_size = 0  # 记录当前实际加载的图片尺寸
         self._is_loaded = False
         self._is_loading = False
@@ -479,9 +480,15 @@ class EmojiCard(QLabel):
         if self.drag_identity_provider and snapshot is None:
             self._is_dragging = False
             return
+        complete_usage = (self.drag_usage_provider(payload, snapshot)
+                          if self.drag_usage_provider is not None else None)
+        if self.drag_usage_provider is not None and complete_usage is None:
+            self._is_dragging = False
+            return
         from services.external_drag import ResourceDragMimeData, execute_resource_drag
         drag = QDrag(self)
-        mime_data = ResourceDragMimeData(payload)
+        mime_data = ResourceDragMimeData(payload, validate_sources=(
+            complete_usage.is_current if complete_usage is not None else None))
         if self.drag_sources_provider is not None:
             import json
             from fluent_ui.components.drop_contract import RESOURCE_SOURCES_MIME
@@ -503,7 +510,7 @@ class EmojiCard(QLabel):
             self.drag_started.emit()
             # MOVE remains available to our internal placement contract. Shell
             # receives disposable files, regardless of the reported action.
-            if snapshot is not None:
+            if snapshot is not None or complete_usage is not None:
                 recycled = execute_resource_drag(drag)
             else:
                 drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
@@ -516,8 +523,10 @@ class EmojiCard(QLabel):
                 self.setCursor(QCursor(Qt.PointingHandCursor))
                 self.drag_finished.emit()
             if isValid(drag):drag.deleteLater()
-        if recycled and isValid(self):
+        if recycled and snapshot is not None and isValid(self):
             self.recycle_requested.emit(snapshot)
+        elif complete_usage is not None and mime_data.external_usage_accepted:
+            complete_usage()
         if mime_data.error and isValid(self):
             from fluent_ui.components import dialogs
             from services.i18n import t
