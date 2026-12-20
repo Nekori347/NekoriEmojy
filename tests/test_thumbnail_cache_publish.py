@@ -25,7 +25,7 @@ def test_decode_result_arrives_while_optional_disk_cache_write_is_blocked(tmp_pa
     monkeypatch.setattr(_ThumbnailWriteTask, 'run', gated)
     results = []
     job = _ThumbnailLoadTask(str(source), 128, 1, cache_file=str(destination))
-    job.signals.finished.connect(lambda _, frame, *_: results.append(frame))
+    job.signals.finished.connect(lambda _path, frame, *_request: results.append(frame))
     _thumbnail_pool.start(job)
     try:
         assert wait_until(entered.is_set)
