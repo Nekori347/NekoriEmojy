@@ -557,19 +557,24 @@ class StorageService:
         path = resolve_icon_path(self.data_dir, value)
         return str(path) if Path(path).is_file() else None
 
-    def move_resources_to(self, filepaths, target_node, copy=True, source_node=None, position=None, sources=None):
+    def move_resources_to(self, filepaths, target_node, copy=True, source_node=None,
+                          position=None, sources=None, *, detailed=False):
         """Copy adds the target relation; Move also drops the source relation."""
+        filepaths = tuple(filepaths)
         with self.lock:
             ids = self.index.resource_ids(filepaths)
             source_ids = dict(zip(ids, (sources.get(path) for path in filepaths))) if sources else None
-            added=self.index.assign_memberships(ids, target_node or ROOT, copy=copy,
-                                                   source=source_node, position=position, sources=source_ids)
-        if filepaths:self.ensure_category_icon(target_node or ROOT,filepaths[0])
+            added, handled, parents = self.index.assign_memberships(
+                ids, target_node or ROOT, copy=copy, source=source_node, position=position,
+                sources=source_ids, detailed=True)
+        handled_ids = set(handled)
+        completed = [path for path, rid in zip(filepaths, ids) if rid in handled_ids]
+        icon_changed = bool(completed and self.ensure_category_icon(target_node or ROOT, completed[0]))
         from services.send_sound import completed_sound
         # This API represents an explicit existing-resource Copy/Move. Import
         # uses ResourceImporter/index directly and owns its own batch result.
         completed_sound(self.config,'category',copy and target_node not in (None,ROOT) and added>0)
-        return added
+        return (added, completed, parents, icon_changed) if detailed else added
 
     def representative_crop(self, resource):
         return self.index.representative_crop(resource)

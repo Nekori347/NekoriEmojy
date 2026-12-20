@@ -788,49 +788,54 @@ class LibraryIndex:
             self._insert(db, target, "resource", resource_id, position)
             db.execute("DELETE FROM content WHERE parent_id=? AND resource_id=?", (source, resource_id))
 
-    def assign_memberships(self, resource_ids, target, *, copy=True, source=None, position=None, sources=None):
-        """Apply a batch to the existing mixed content streams in one transaction."""
+    def assign_memberships(self, resource_ids, target, *, copy=True, source=None,
+                           position=None, sources=None, detailed=False):
+        """Return new target memberships; optionally report the exact committed streams."""
+        resource_ids = tuple(dict.fromkeys(rid for rid in resource_ids if rid is not None))
+        added, changed_parents = 0, set()
+        if not resource_ids:
+            return (0, resource_ids, frozenset()) if detailed else 0
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            target_entries = self._entries(db, target)
-            origins = {rid: (sources.get(rid) if sources else source) for rid in resource_ids}
-            source_streams = {parent:self._entries(db, parent) for parent in set(origins.values())
-                              if not copy and parent not in (None, ROOT, target)}
-            changed_sources = set()
-            target_changed = False
-            resource_ids = list(dict.fromkeys(rid for rid in resource_ids if rid is not None))
-            block = [('resource', rid) for rid in resource_ids]
-            # A numeric slot is measured in the original mixed stream. Remove
-            # the entire block once, then adjust that slot once.
-            if position is not None:
-                slot = max(0, min(position, len(target_entries)))
-                slot -= sum(entry in block for entry in target_entries[:slot])
-                added = sum(entry not in target_entries for entry in block)
-                target_entries = [entry for entry in target_entries if entry not in block]
-                target_entries[slot:slot] = block
-                target_changed = bool(block)
-            else:
-                added = 0
-            for offset, resource_id in enumerate(resource_ids):
-                if resource_id is None:
-                    continue
-                entry = ('resource', resource_id)
-                exists = entry in target_entries
-                if not exists and position is None:
+            if position is None:
+                # Existing rows and mixed child slots never move for append.
+                next_slot = None
+                for rid in resource_ids:
+                    if db.execute('SELECT 1 FROM content WHERE parent_id=? AND resource_id=?',
+                                  (target, rid)).fetchone():
+                        continue
+                    if next_slot is None:
+                        next_slot = db.execute(
+                            'SELECT COALESCE(MAX(position)+?,0) FROM content WHERE parent_id=?',
+                            (_POSITION_GAP, target)).fetchone()[0]
+                    db.execute('INSERT INTO content VALUES (?,?,NULL,?)', (target, rid, next_slot))
+                    next_slot += _POSITION_GAP
                     added += 1
-                if not exists:
-                    target_entries.append(entry)
-                    target_changed = True
-                parent = origins[resource_id]
-                source_entries = source_streams.get(parent)
-                if source_entries is not None and entry in source_entries:
-                    source_entries.remove(entry)
-                    changed_sources.add(parent)
-            if target_changed:
-                self._write_order(db, target, target_entries)
-            for parent in changed_sources:
-                self._write_order(db, parent, source_streams[parent])
-            return added
+                if added:
+                    changed_parents.add(target)
+            else:
+                current = self._entries(db, target)
+                block = [('resource', rid) for rid in resource_ids]
+                moving = set(block)
+                slot = max(0, min(position, len(current)))
+                slot -= sum(entry in moving for entry in current[:slot])
+                added = len(moving.difference(current))
+                order = [entry for entry in current if entry not in moving]
+                order[slot:slot] = block
+                if order != current:
+                    self._write_order(db, target, order)
+                    changed_parents.add(target)
+
+            # Dropping a source is independent of adding the target: a Move
+            # to an existing membership still removes the original relation.
+            if not copy:
+                for rid in resource_ids:
+                    parent = sources.get(rid) if sources else source
+                    if parent not in (None, ROOT, target) and db.execute(
+                            'DELETE FROM content WHERE parent_id=? AND resource_id=?',
+                            (parent, rid)).rowcount:
+                        changed_parents.add(parent)
+        return (added, resource_ids, frozenset(changed_parents)) if detailed else added
 
     def rebind(self, resource_id, path, *, connection=None):
         if connection is None:

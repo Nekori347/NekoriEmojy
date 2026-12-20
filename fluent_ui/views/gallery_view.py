@@ -2847,25 +2847,18 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     # Assignment and batch operations
     # ==================================================================
     def assign_resources(self, paths, node_id, copy=True, position=None, source_node=None, sources=None):
-        groups = {}
+        paths = tuple(paths)
         visible_sources = {e['path']: e['_parent'] for e in self._selected_entries() if e['kind'] == 'resource'}
+        origins = {}
         for path in paths:
-            parent = (sources.get(path) if sources else source_node) or visible_sources.get(path, self._selection_parents.get(path, self.content_scope_node()))
-            groups.setdefault(parent, []).append(path)
-        added = 0
-        completed, errors = set(), []
+            origins[path] = (sources.get(path) if sources else source_node) or visible_sources.get(
+                path, self._selection_parents.get(path, self.content_scope_node()))
         try:
-            with self.storage.lock:
-                origins = {path:parent for parent,subset in groups.items() for path in subset}
-                added = self.storage.move_resources_to(paths, node_id, copy=copy,
-                    sources=origins, position=position)
-                # Confirm handled paths from one stream read, including
-                # memberships already present before this atomic block move.
-                target_paths = {e['path'] for e in self.storage.entries_of(node_id)
-                                if e['kind'] == 'resource'}
-                completed.update(set(paths) & target_paths)
+            added, completed, changed_parents, icon_changed = self.storage.move_resources_to(
+                paths, node_id, copy=copy, sources=origins, position=position, detailed=True)
         except Exception as error:
-            errors.append(str(error))
+            self.show_error(t('分类调整未完成'), str(error))
+            return
         self.selected_keys.difference_update(completed)
         self._shift_touched.difference_update(completed)
         if hasattr(self, '_shift_base'):
@@ -2874,13 +2867,18 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._shift_anchor = None
         if self._last_clicked_key in completed:
             self._last_clicked_key = None
-        self.sidebar.refresh_list(self.current_node)
-        self.refresh_content_incremental(reason='assign_resources', parents=set(groups)|{node_id})
+        if changed_parents or icon_changed:
+            nodes = self.storage.index.nodes()
+            counts = self.storage.node_counts() if changed_parents else None
+            if counts is not None:
+                self.sidebar.sync_nodes(nodes, counts)
+            else:
+                self.sidebar.refresh_list(node_id=self.current_node)
+            self.refresh_content_incremental(reason='assign_resources', parents=changed_parents,
+                                             nodes=nodes, counts=counts)
         self._commit_selection_visuals()
-        if errors:
-            self.show_error(t('分类操作未完成'), '\n'.join(dict.fromkeys(errors)))
-        elif completed:
-            self.show_success(t('分类已更新'), t('{value_0} 项').format(value_0=added), quiet=True)
+        if completed:
+            self.show_success(t('分类已更新'), t('{value_0} 张').format(value_0=added), quiet=True)
 
     def _drag_from_entry(self, entry, path):
         self._selection_parents[path]=entry['_parent']
