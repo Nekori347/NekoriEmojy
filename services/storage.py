@@ -642,47 +642,60 @@ class StorageService:
                 counts[tag] = counts.get(tag, 0) + 1
         return counts
 
-    def rename_tag(self, old, new):
+    def rename_tag(self, old, new, *, order=None):
         """Rename one tag on every resource that carries it; files untouched."""
         new = (new or '').strip()
         if not old or not new or old == new or any(ch.isspace() for ch in new):
-            return 0
-        changed = 0
-        for record in self.index.resources():
-            tags = self.parse_tags(record['tags'])
-            if old not in tags:
-                continue
-            renamed = list(dict.fromkeys(new if tag == old else tag for tag in tags))
-            self.index.set_search_fields(record['id'], tags=self.serialize_tags(renamed))
-            changed += 1
-        return changed
+            return ()
 
-    def delete_tags(self, names):
+        def rename(current):
+            tags = self.parse_tags(current)
+            if old not in tags:
+                return current
+            return self.serialize_tags(dict.fromkeys(new if tag == old else tag for tag in tags))
+
+        return self.index.edit_tags(rename, order=order)
+
+    def delete_tags(self, names, *, order=None):
         """Drop the tag relation everywhere; no resource is removed."""
         wanted = {str(name) for name in names}
         if not wanted:
-            return 0
-        changed = 0
-        for record in self.index.resources():
-            tags = self.parse_tags(record['tags'])
+            return ()
+
+        def remove(current):
+            tags = self.parse_tags(current)
             if not wanted.intersection(tags):
-                continue
-            kept = [tag for tag in tags if tag not in wanted]
-            self.index.set_search_fields(record['id'], tags=self.serialize_tags(kept))
-            changed += 1
-        return changed
+                return current
+            return self.serialize_tags(tag for tag in tags if tag not in wanted)
+
+        return self.index.edit_tags(remove, order=order)
+
+    def edit_resource_tags(self, resources, *, add=(), remove=(), replace=None):
+        """One commit for the whole selection, including mixed dialog edits."""
+        resources = tuple(dict.fromkeys(resources))
+        additions = self.parse_tags(self.serialize_tags(add))
+        removals = set(self.parse_tags(self.serialize_tags(remove)))
+        if not resources or (not additions and not removals and replace is None):
+            return ()
+        replacement = self.serialize_tags(replace) if replace is not None else None
+
+        def apply(current):
+            if replacement is not None:
+                return replacement
+            before = self.parse_tags(current)
+            after = [tag for tag in before if tag not in removals]
+            after.extend(tag for tag in additions if tag not in before and tag not in removals)
+            return current if after == before else self.serialize_tags(after)
+
+        return self.index.edit_tags(apply, resources=resources)
 
     def apply_tags(self, filepaths, tags, mode="add"):
-        """mode: add appends, remove deletes, replace overwrites."""
-        for path in filepaths:
-            existing = self.get_image_keywords(path)
-            if mode == "add":
-                result = self.merge_tags(existing, self.serialize_tags(tags))
-            elif mode == "remove":
-                result = self.remove_tags(existing, self.serialize_tags(tags))
-            else:
-                result = self.serialize_tags(tags)
-            self.set_image_keywords(path, result)
+        """Accept resource IDs or legacy paths; return only changed resource IDs."""
+        if mode == "add":
+            return self.edit_resource_tags(filepaths, add=tags)
+        if mode == "remove":
+            return self.edit_resource_tags(filepaths, remove=tags)
+        return self.edit_resource_tags(filepaths, replace=tags)
 
     def get_all_category_icons(self):
         nodes = {n['id']: n for n in self.index.nodes()}

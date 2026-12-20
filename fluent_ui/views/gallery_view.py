@@ -7,6 +7,7 @@ manual order; the left tree is a projection of the same node tree.
 from services.i18n import t, bind_text, translated
 import json
 import os
+import sqlite3
 from bisect import bisect_right
 from time import time_ns
 
@@ -2156,10 +2157,24 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.tag_panel.set_items(items, self.tag_panel.selected())
         self.tag_panel.set_active_filters(self.active_tags)
 
-    def _on_tags_changed(self):
-        """Tag identity or order changed: the gallery data did not."""
+    def _on_tags_changed(self, changed_ids):
+        """Update affected rows, or just the tag panel for order-only changes."""
+        previous_filters = self.active_tags.copy()
         self.active_tags.intersection_update(self.tag_model.names())
-        self.refresh_content_incremental(reason='tag_panel', parents=set())
+        if changed_ids or previous_filters != self.active_tags:
+            self.refresh_content_incremental(reason='tag_panel', paths=changed_ids, parents=set())
+        else:
+            self._rebuild_tag_panel()
+
+    def _apply_resource_tags(self, resources, tags, reason):
+        try:
+            changed_ids = self.storage.apply_tags(resources, tags, 'add')
+        except (KeyError, OSError, sqlite3.Error) as error:
+            self.show_error(t('操作未完成'), str(error))
+            return ()
+        if changed_ids:
+            self.refresh_content_incremental(reason=reason, paths=changed_ids, parents=set())
+        return changed_ids
 
     def _on_tag_panel_message(self, title, content, is_error):
         if is_error:
@@ -2169,25 +2184,18 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def apply_tag_to_paths(self, paths, tag):
         """A resource dropped onto a tag: add the relation, then refresh."""
-        paths = self.apply_tags(paths, [tag])
-        if not paths:
+        changed_ids = self.apply_tags(paths, [tag])
+        if not changed_ids:
             return
         self.show_success(t('标签已更新'),
                           t('已为 {value_0} 项表情添加标签「{value_1}」').format(
-                              value_0=len(paths), value_1=tag), quiet=True)
+                              value_0=len(changed_ids), value_1=tag), quiet=True)
 
     def apply_tags(self, resource_ids, tag_ids):
         """One relation commit for either drag direction and selection blocks."""
-        tags = [name for name in dict.fromkeys(tag_ids) if name in self.tag_model.names()]
-        paths = []
-        for value in dict.fromkeys(resource_ids):
-            path = self.storage.resource_path(value) or value
-            if self.storage.resource_of(path):
-                paths.append(path)
-        if paths and tags:
-            self.storage.apply_tags(paths, tags, 'add')
-            self.refresh_content_incremental(reason='apply_tag', paths=paths, parents=set())
-        return paths if tags else []
+        names = set(self.tag_model.names())
+        tags = [name for name in dict.fromkeys(tag_ids) if name in names]
+        return self._apply_resource_tags(resource_ids, tags, 'apply_tag')
 
     def apply_tags_to_category(self, node_id, tags):
         tags = list(dict.fromkeys(tag for tag in tags if tag in self.tag_model.names()))
@@ -2201,9 +2209,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not dialogs.confirm(self.window(), t('添加标签到分类'), question,
                                hint=t('已存在的标签关系会跳过，不会修改或删除任何表情文件。')):
             return
-        paths = [self.storage.index.absolute_path(record) for record in records]
-        self.storage.apply_tags(paths, tags, 'add')
-        self.refresh_content_incremental(reason='category_tags', paths=paths, parents=set())
+        self._apply_resource_tags([record['id'] for record in records], tags, 'category_tags')
 
     def _commit_tag_drop(self, target, tags):
         if target.effect == APPLY_TAG_TO_SUBTREE:
@@ -2213,8 +2219,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if entry is None:
             return
         paths = self.get_selected_paths() if self._entry_key(entry) in self.selected_keys else [entry['path']]
-        self.apply_tags([resource['id'] for resource in
-                         (self.storage.resource_of(path) for path in paths) if resource], tags)
+        self.apply_tags(paths, tags)
 
     def _rebuild_category_tabs(self, title, *, nodes=None):
         self.tab_row.setVisible(True)
@@ -2974,8 +2979,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self.show_error(t("无法执行"), t("请先选择表情"))
             return
         dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
-        if dialog.exec():
-            self.refresh_content_incremental(reason="batch_tags", paths=paths, parents=set())
+        if dialog.exec() and dialog.changed_resource_ids:
+            self.refresh_content_incremental(
+                reason="batch_tags", paths=dialog.changed_resource_ids, parents=set())
             self.show_success(t("标签已更新"), quiet=True)
 
     def _batch_delete(self):
@@ -3304,15 +3310,16 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self.feedback_host.toast(t('已复制文件路径'))
 
     def _quick_tag(self, path, tag):
-        self.storage.apply_tags([path], [tag], "add")
-        self.refresh_content_incremental(reason='quick_tag', paths=[path], parents=set())
-        self.show_success(t("标签已更新"), tag, quiet=True)
+        if self._apply_resource_tags([path], [tag], 'quick_tag'):
+            self.show_success(t("标签已更新"), tag, quiet=True)
 
     def _open_tag_editor(self, paths):
         if not ActionPolicy.enabled('tag_edit', self._action_context(paths)):
             return
-        if dialogs.TagEditorDialog(self.window(), self.storage, paths).exec():
-            self.refresh_content_incremental(reason='tag_editor', paths=paths, parents=set())
+        dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
+        if dialog.exec() and dialog.changed_resource_ids:
+            self.refresh_content_incremental(
+                reason='tag_editor', paths=dialog.changed_resource_ids, parents=set())
 
     def _reload_resource_thumbnail(self, path):
         self.renderer.loader.invalidate([path])
@@ -4586,8 +4593,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         return True
 
     def _apply_quick_tags(self, paths, tag):
-        self.storage.apply_tags(paths, [tag], 'add')
-        self.refresh_content_incremental(reason='apply_tags', paths=paths, parents=set())
+        self._apply_resource_tags(paths, [tag], 'apply_tags')
 
 
     def navigate_up(self):

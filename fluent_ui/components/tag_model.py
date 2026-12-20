@@ -127,27 +127,27 @@ class TagModel:
     def rename(self, old, new):
         reason = self.validate(new)
         if reason:
-            return reason
+            return reason, ()
         new = new.strip()
         if new == old:
-            return None
+            return None, ()
         if new in self._order:
-            return EXISTS
-        self.storage.rename_tag(old, new)
+            return EXISTS, ()
         renamed = [new if name == old else name for name in self._order]
         if new not in renamed:
             renamed.append(new)
-        self._order = list(dict.fromkeys(renamed))
-        self._persist()
-        return None
+        order = list(dict.fromkeys(renamed))
+        changed = self.storage.rename_tag(old, new, order=order)
+        self._order = order
+        return None, changed
 
     def delete(self, names):
         """Remove the tag relation from every resource; files stay untouched."""
-        names = [name for name in names if name]
-        removed = self.storage.delete_tags(names)
-        self._order = [name for name in self._order if name not in set(names)]
-        self._persist()
-        return removed
+        names = {name for name in names if name}
+        order = [name for name in self._order if name not in names]
+        changed = self.storage.delete_tags(names, order=order)
+        self._order = order
+        return changed
 
     def reorder(self, moving, target=None, placement=INSERT_BEFORE):
         """Move a whole block inside the single global order.
@@ -165,6 +165,9 @@ class TagModel:
             return False
         rest = [name for name in self._order if name not in set(moving)]
         index = insertion_position(self._order, moving, target, placement == INSERT_AFTER, self._visible)
-        self._order = insert_block(rest, moving, index)
+        order = insert_block(rest, moving, index)
+        if order == self._order:
+            return False
+        self._order = order
         self._persist()
         return True

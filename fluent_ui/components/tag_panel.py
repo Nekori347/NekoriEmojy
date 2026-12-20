@@ -11,6 +11,7 @@ list the user mostly reads.
 """
 import json
 
+import sqlite3
 from PySide6.QtCore import QMimeData, QPoint, QRect, QRectF, QSize, Qt, Signal, QEvent
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QCursor
 from PySide6.QtWidgets import (
@@ -408,7 +409,7 @@ class TagPanel(QWidget):
     """Tag presentation; placement, extent and collapsed state are the host's."""
 
     message_requested = Signal(str, str, bool)      # title, content, is_error
-    tags_changed = Signal()
+    tags_changed = Signal(object)                   # tuple of committed resource IDs
     filter_requested = Signal(str)
     apply_requested = Signal(list, str)             # resource paths, tag
     toggle_collapse_requested = Signal()            # the host owns the state
@@ -773,7 +774,7 @@ class TagPanel(QWidget):
         if reason:
             self._report(reason)
             return
-        self.tags_changed.emit()
+        self.tags_changed.emit(())
         self.message_requested.emit(t('标签已创建'), name.strip(), False)
 
     def _rename(self, name):
@@ -781,11 +782,17 @@ class TagPanel(QWidget):
                                         code='TAG/RENAME')
         if not ok:
             return
-        reason = self.model.rename(name, value)
+        if value.strip() == name:
+            return
+        try:
+            reason, changed = self.model.rename(name, value)
+        except (OSError, sqlite3.Error) as error:
+            self.message_requested.emit(t('操作未完成'), str(error), True)
+            return
         if reason:
             self._report(reason)
             return
-        self.tags_changed.emit()
+        self.tags_changed.emit(changed)
         self.message_requested.emit(t('标签已重命名'), value.strip(), False)
 
     def _delete(self, names):
@@ -800,8 +807,12 @@ class TagPanel(QWidget):
                                danger=True, code='TAG/DELETE',
                                hint=t('只删除标签本身以及它与表情的关联，不会删除任何表情文件。')):
             return
-        self.model.delete(names)
-        self.tags_changed.emit()
+        try:
+            changed = self.model.delete(names)
+        except (OSError, sqlite3.Error) as error:
+            self.message_requested.emit(t('操作未完成'), str(error), True)
+            return
+        self.tags_changed.emit(changed)
         self.message_requested.emit(t('标签已删除'), ' / '.join(names), False)
 
     def _report(self, reason):
@@ -811,7 +822,7 @@ class TagPanel(QWidget):
 
     def _reorder(self, moving, target, placement):
         if self.model.reorder(moving, target, placement):
-            self.tags_changed.emit()
+            self.tags_changed.emit(())
 
     def _apply_to_resources(self, paths, tag):
         self.apply_requested.emit(paths, tag)

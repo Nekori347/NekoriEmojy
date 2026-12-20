@@ -185,16 +185,19 @@ class LibraryIndex:
             with db:
                 yield db
             if search and db.total_changes:
-                with self._revision_lock:
-                    if change == 'catalog':
-                        self.catalog_revision += 1
-                    if change != 'history':
-                        self.search_revision += 1
-                    if change != 'text':
-                        self.recent_revision += 1
+                self._advance_revisions(change)
         finally:
             db.close()
             if writing:activity.writer(False)
+
+    def _advance_revisions(self, change):
+        with self._revision_lock:
+            if change == 'catalog':
+                self.catalog_revision += 1
+            if change != 'history':
+                self.search_revision += 1
+            if change != 'text':
+                self.recent_revision += 1
 
     def watch_resource_binding(self, resource_id):
         # Entries exist only while a sender or writer holds a strong reference.
@@ -1006,15 +1009,52 @@ class LibraryIndex:
             try:before=json.loads(row[0]) if row else []
             except (ValueError,TypeError):before=[]
             before=[str(name) for name in before] if isinstance(before,list) else []
-            db.execute("INSERT INTO library_meta(key,value) VALUES ('tag_order',?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (json.dumps(ordered,ensure_ascii=False),))
-            return before!=ordered
+            if before == ordered:
+                return False
+            self._store_tag_order(db, ordered)
+            return True
+
+    @staticmethod
+    def _store_tag_order(db, names):
+        db.execute("INSERT INTO library_meta(key,value) VALUES ('tag_order',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                   "WHERE value!=excluded.value",
+                   (json.dumps(names, ensure_ascii=False),))
+
+    def edit_tags(self, transform, *, resources=None, order=None):
+        """Commit a tag edit and optional manual order together; return actual resource IDs."""
+        changed = []
+        with self.connect(search=False) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if resources is None:
+                rows = db.execute("SELECT id,tags FROM resources WHERE tags!=''").fetchall()
+            else:
+                rows = []
+                seen = set()
+                for value in resources:
+                    row = self._resource_row(db, value)
+                    if row is None:
+                        raise KeyError(value)
+                    if row['id'] not in seen:
+                        seen.add(row['id'])
+                        rows.append(row)
+            for row in rows:
+                current = row['tags'] or ''
+                updated = transform(current)
+                if updated != current:
+                    db.execute("UPDATE resources SET tags=? WHERE id=?", (updated, row['id']))
+                    changed.append(row['id'])
+            if order is not None:
+                self._store_tag_order(db, order)
+        if changed:
+            self._advance_revisions('catalog')
+        return tuple(changed)
 
     def set_search_fields(self, resource_id, *, tags=None, ocr_text=None):
         with self.connect(change='text' if tags is None else 'catalog') as db:
             if tags is not None:
-                db.execute("UPDATE resources SET tags=? WHERE id=?", (tags, resource_id))
+                db.execute("UPDATE resources SET tags=? WHERE id=? AND tags IS NOT ?",
+                           (tags, resource_id, tags))
             if ocr_text is not None:
                 db.execute("UPDATE resources SET ocr_text=? WHERE id=?", (ocr_text, resource_id))
 

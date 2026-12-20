@@ -432,6 +432,7 @@ class TagEditorDialog(NekoriDialog):
         super().__init__(parent, "编辑标签")
         self.storage = storage
         self.paths = list(paths)
+        self.changed_resource_ids = ()
         self.add_hint(t('编辑选中的 {value_0} 个表情的标签。').format(value_0=len(paths)))
         self.add_hint(t('勾选表示全部已有，短线表示部分已有；未操作的标签保持原样。'))
         entry=QWidget(self);entry_row=QHBoxLayout(entry);entry_row.setContentsMargins(0,0,0,0)
@@ -449,8 +450,10 @@ class TagEditorDialog(NekoriDialog):
         self.flow.setHorizontalSpacing(6);self.flow.setVerticalSpacing(6)
         self.chips={}
         from collections import Counter
-        counts=Counter(tag for path in self.paths for tag in set(storage.parse_tags(storage.get_image_keywords(path))))
-        for tag in sorted(set(storage.all_tags())|set(storage.tag_order())|set(counts),key=lambda x:(not bool(counts[x]),x.casefold())):
+        records = storage.index.resource_records(self.paths)
+        self.resource_ids = tuple(record['id'] for record in records)
+        counts = Counter(tag for record in records for tag in storage.parse_tags(record['tags']))
+        for tag in sorted(set(storage.tag_usage())|set(storage.tag_order())|set(counts),key=lambda x:(not bool(counts[x]),x.casefold())):
             self._add_chip(tag,counts[tag])
         self.add_widget(self.scroll)
         self.add_button('取消',on_click=self.reject)
@@ -472,8 +475,15 @@ class TagEditorDialog(NekoriDialog):
         if self.editor.text().strip():self._add_entered()
         additions=[tag for tag,chip in self.chips.items() if chip.state==Qt.Checked and chip.initial!=Qt.Checked]
         removals=[tag for tag,chip in self.chips.items() if chip.state==Qt.Unchecked and chip.initial!=Qt.Unchecked]
-        if additions:self.storage.apply_tags(self.paths,additions,'add')
-        if removals:self.storage.apply_tags(self.paths,removals,'remove')
+        import sqlite3
+        try:
+            if (additions or removals) and len(self.resource_ids) != len(self.paths):
+                raise KeyError(t('找不到资源记录。'))
+            self.changed_resource_ids = self.storage.edit_resource_tags(
+                self.resource_ids, add=additions, remove=removals)
+        except (KeyError, OSError, sqlite3.Error) as error:
+            message(self, t('操作未完成'), str(error))
+            return
         self.accept()
 
 
