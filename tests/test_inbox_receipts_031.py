@@ -108,4 +108,3 @@ def test_replacement_arrival_is_never_discarded_by_older_receipt(surface,monkeyp
     wait_terminal(queue,second)
     assert queue.requests[second].saved==1 and not source.exists()
     assert queue.requests[second].paths[0] != queue.requests[rid].paths[0]
-

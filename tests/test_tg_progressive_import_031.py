@@ -85,4 +85,3 @@ def test_actual_tg_import_first_category_card_usable_before_tail(surface, after_
     else:
         assert storage.index.content(replacement) == []
         assert queue.requests[rid].saved == 1 and queue.requests[rid].result['target_lost']
-

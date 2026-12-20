@@ -36,12 +36,13 @@ class LibraryTree(QTreeWidget):
     node_menu_requested = Signal(str, QPoint, str)   # node_id, global pos, 'into' / 'before' / 'after'
     blank_menu_requested = Signal(QPoint)
     tags_dropped = Signal(str, list)
-    nodes_dropped = Signal(list, str, object)
+
 
     def __init__(self, storage, parent=None):
         super().__init__(parent)
         self.storage = storage
         self.sidebar = parent
+        self.commit_node_drop = None
         self.setColumnCount(3)
         from fluent_ui.components.navigation import NavigationItem
         self.setItemDelegate(NavigationItem(self))
@@ -729,8 +730,9 @@ class LibraryTree(QTreeWidget):
             self.tags_dropped.emit(target.container_id, parse_list_payload(mime.data(TAG_MIME)))
             return
         if mime.hasFormat(NODE_MIME):
-            self.nodes_dropped.emit(block, target.container_id, target.index)
-            return
+            if self.commit_node_drop is None:
+                return False
+            return self.commit_node_drop(block, target.container_id, target.index)
         if mime.hasFormat(RESOURCE_MIME):
             paths = parse_list_payload(mime.data(RESOURCE_MIME))
             if paths:

@@ -139,3 +139,34 @@ def test_arranged_category_sidebar_uses_its_existing_sort_mode(surface, display_
     expected = [sibling, surface.child] if display_sort == 'manual' else [surface.child, sibling]
     assert [row.child(i).data(0, Qt.UserRole) for i in range(row.childCount())] == expected
     assert not row.isExpanded() and gallery.selected_keys == {sibling}
+
+
+def test_sidebar_node_drop_uses_shared_commit_result(surface, monkeypatch):
+    from PySide6.QtCore import QPoint
+    from fluent_ui.components.drop_contract import NODE_MIME
+    tree = surface.g.sidebar.tree
+    feedback = Mock()
+    monkeypatch.setattr(surface.g, 'show_error', feedback)
+
+    def drop():
+        mime = QMimeData()
+        mime.setData(NODE_MIME, json.dumps([surface.child]).encode())
+        session = DragSession(mime)
+        tree._drag_session = session
+        try:
+            accepted = tree.commit_target(
+                DropTarget(INTO, MOVE, surface.other, surface.other), mime, QPoint())
+            return accepted, session.operation.state
+        finally:
+            tree._drag_session = None
+
+    move = surface.storage.move_nodes
+    def reject(*_args):
+        raise ValueError('target was removed')
+    monkeypatch.setattr(surface.storage, 'move_nodes', reject)
+    assert drop() == (False, 'rejected')
+    assert ('node', surface.child) in stream(surface.storage.index, surface.parent)
+    feedback.assert_called_once()
+    monkeypatch.setattr(surface.storage, 'move_nodes', move)
+    assert drop() == (True, 'committed')
+    assert ('node', surface.child) in stream(surface.storage.index, surface.other)

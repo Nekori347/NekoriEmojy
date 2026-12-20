@@ -42,8 +42,9 @@ def build_sidebar(s):
         ('node_selected',s._on_node_selected),('node_reparented',s._on_node_reparented),
         ('resources_dropped',s._on_resources_dropped),('files_dropped',s._on_files_dropped),
         ('node_menu_requested',s._show_node_menu),('blank_menu_requested',s._show_root_menu),
-        ('tags_dropped',s.gallery_view.apply_tags_to_category),('nodes_dropped',s._on_nodes_dropped)]:
+        ('tags_dropped',s.gallery_view.apply_tags_to_category)]:
         getattr(s.tree,signal).connect(callback)
+    s.tree.commit_node_drop=s._on_nodes_dropped
     s.tree.set_icon_size(s.config.get('sidebar_icon_size',20))
     s.tree.setColumnHidden(1,True);s.tree.setColumnHidden(2,True)
     s.icons=SidebarIcons(s.tree,s.config,s)

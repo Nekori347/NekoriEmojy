@@ -122,4 +122,3 @@ def test_unmatched_import_event_does_not_refresh_recent(surface,monkeypatch):
         reads.assert_not_called()
     finally:
         q.shutdown(); q.close(); q.deleteLater()
-
