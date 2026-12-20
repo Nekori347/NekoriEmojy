@@ -289,7 +289,9 @@ def test_projection_intersection_sort_preservation_and_manual_guard(surface):
     g.select_all_cards()
     g._toggle_tag('Cat')
     assert wait_until(lambda: g._location_future is None)
-    assert g.selected_keys == {s.paths[0]} and set(g._selection_parents) == {s.paths[0]}
+    # Tag filtering narrows resources but retains the mixed view's chapter nodes.
+    assert g.selected_keys == {s.paths[0], s.child}
+    assert set(g._selection_parents) == g.selected_keys
     assert not g.context_strip.isVisible()
     assert g.tag_panel.flow.active_filters == {'Cat'}
 

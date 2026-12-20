@@ -124,7 +124,7 @@ def test_search_filters_sort_and_content_actions(hierarchy, monkeypatch):
     assert wait_until(lambda: g._location_future is None)
     assert g.search_box.text() == '猫' and g.search_keyword == '猫'
     assert g.active_tags == {'猫'} and g.filter_state.is_static
-    assert g.content_sort == 'recent_added'
+    assert g.content_sort == 'manual' and g._sort_for_node(b1) == 'recent_added'
     assert {e['path'] for e in g._entries} == set(paths[3:6])
     assert g.current_node == b and g.content_scope_node() == b2
     assert g.context_strip.isVisible()
@@ -141,6 +141,7 @@ def test_search_filters_sort_and_content_actions(hierarchy, monkeypatch):
     assert g.placement_at(QPoint()).parent == b2
     assert g._resource_sources([paths[3]])[paths[3]] == b2
     g.set_node(b1)
+    assert wait_until(lambda: g._location_future is None)
     assert not g.search_keyword and not g.active_tags and not g.filter_state.is_active()
     assert not g.context_strip.isVisible()
     assert g.content_sort == 'recent_added'  # Formal navigation preserves presentation sort.
