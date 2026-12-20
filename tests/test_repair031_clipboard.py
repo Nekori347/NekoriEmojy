@@ -78,9 +78,12 @@ def test_copy_only_url_remains_usable_after_edit_delete_and_subsequent_send(tran
     assert offered.read_bytes() == original_bytes
 
 
-def test_snapshot_retention_pins_live_offer_and_does_not_accumulate_old_versions(transaction):
+def test_snapshot_retention_pins_live_offer_and_does_not_accumulate_old_versions(transaction, monkeypatch):
     from time import time
+    from services.send_payload_cache import EXPORT_GRACE_SECONDS
     t = transaction
+    clock = [1.0]
+    monkeypatch.setattr('services.clipboard.monotonic', lambda: clock[0])
     paths = [t.path(n) for n in ('a', 'b', 'c')]
     prepared = [t.clipboard.prepare_image(path, False) for path in paths[:2]]
     assert t.clipboard.publish_prepared(prepared[0])
@@ -91,6 +94,7 @@ def test_snapshot_retention_pins_live_offer_and_does_not_accumulate_old_versions
     # The second prepared payload is deliberately released before sweeping;
     # an in-flight worker result is pinned until no request can publish it.
     prepared.pop()
+    clock[0] += EXPORT_GRACE_SECONDS + 1
     t.clipboard.prepare_image(paths[2], False)
     assert Path(prepared[0][0]).read_bytes() == Path(paths[0]).read_bytes()
     assert not folders[1].exists()
