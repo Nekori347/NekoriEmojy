@@ -374,7 +374,11 @@ class LibraryTree(QTreeWidget):
             self.setCurrentItem(None)
             self.blockSignals(False)
         self.sidebar.sync_root()
-        if item is not None:
+        # A real tree click has already selected the row. The gallery also
+        # reasserts it after applying its cached projection. Neither call
+        # should force a tree layout or reset its scrollbar unless Qt changed
+        # the selection or an explicit reveal was requested.
+        if item is not None and (reveal or self.currentItem() is not item):
             self.blockSignals(True)
             ancestors = []
             ancestor = item.parent()
