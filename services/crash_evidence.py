@@ -226,7 +226,8 @@ def _previous_evidence(directory, previous):
                     try:recorded=calendar.timegm(time.strptime(line[:19],'%Y-%m-%dT%H:%M:%S'))
                     except ValueError:recorded=0
                     include=(previous['started_at']-2 <= recorded <= time.time()+2
-                             and bool(re.search(r'\bpid='+str(previous['pid'])+r'\b',line)))
+                             and f"pid={previous['pid']}" in line.split()
+                             and f"session={previous['id']}" in line.split())
                 if include:selected.append(line)
             raw='\n'.join(selected)
         if not raw.strip():continue
@@ -297,19 +298,53 @@ GUI_STALL_SECONDS = 20
 _gui_watch = None
 
 
+def _gui_active_clock():
+    """Resolve the Windows clock once; unlike perf_counter it excludes sleep."""
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            query = ctypes.WinDLL('kernel32').QueryUnbiasedInterruptTime
+            query.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+            query.restype = ctypes.c_int
+
+            def active_seconds():
+                ticks = ctypes.c_ulonglong()
+                if not query(ctypes.byref(ticks)):
+                    raise OSError("QueryUnbiasedInterruptTime failed")
+                return ticks.value / 10_000_000
+
+            active_seconds()
+            return active_seconds
+        except (OSError, AttributeError):
+            pass
+    return time.monotonic
+
+
 class GuiHeartbeat:
     """One sleeping observer. The Qt thread only updates the heartbeat in memory."""
-    def __init__(self, session_id):
+    def __init__(self, session_id, *, clock=None):
         self.session_id = session_id
         self.gui_ident = threading.get_ident()
-        self.last = time.monotonic()
+        self._clock = clock if clock is not None else _gui_active_clock()
+        self.last = self._clock()
         self.stopped = threading.Event()
+        self._recovery = threading.Condition()
+
+    def beat(self):
+        with self._recovery:
+            self.last = self._clock()
+            self._recovery.notify()
+
+    def stop(self):
+        self.stopped.set()
+        with self._recovery:
+            self._recovery.notify()
 
     def observe(self):
         try:
             while not self.stopped.is_set():
                 last = self.last
-                remaining = GUI_STALL_SECONDS - (time.monotonic() - last)
+                remaining = GUI_STALL_SECONDS - (self._clock() - last)
                 if remaining > 0:
                     self.stopped.wait(remaining)
                     continue
@@ -327,9 +362,12 @@ class GuiHeartbeat:
                 if stack and not self.stopped.is_set():
                     logging.getLogger('nekori.crash_evidence').warning(
                         'gui_unresponsive_sample pid=%d session=%s missed_ms=%d frames=%s',
-                        os.getpid(), self.session_id, int((time.monotonic()-last)*1000),
+                        os.getpid(), self.session_id, int((self._clock()-last)*1000),
                         json.dumps(stack,separators=(',',':')))
-                return
+                # One sample per uninterrupted stall. Stay armed to capture
+                # a later stall after the Qt event loop has recovered.
+                with self._recovery:
+                    self._recovery.wait_for(lambda: self.stopped.is_set() or self.last != last)
         except Exception:
             # The optional observer must not invoke the application's exception hook.
             return
@@ -342,10 +380,10 @@ def start_gui_watch():
     if (not _installed or not _session or _session['state'] != 'running'
             or _gui_watch is not None or threading.current_thread() is not threading.main_thread()):
         return None
-    watch = GuiHeartbeat(_session['id'])
     try:
+        watch = GuiHeartbeat(_session['id'])
         threading.Thread(target=watch.observe, name='GUI heartbeat', daemon=True).start()
-    except RuntimeError:
+    except (RuntimeError, OSError):
         return None
     _gui_watch = watch
     return watch
@@ -353,7 +391,7 @@ def start_gui_watch():
 
 def stop_gui_watch():
     if _gui_watch is not None:
-        _gui_watch.stopped.set()
+        _gui_watch.stop()
 
 
 def complete_session(reason='event_loop_returned'):
@@ -605,7 +643,8 @@ def record_task_failure(key, kind, previous=None, *, exc_info=None):
     if phase not in {'waiting','decision','finalizing','running','recognizing',
                      '恢复分类关系','整理资源顺序','完成迁移收尾'}:
         phase = 'running' if previous.get('state')=='running' else 'result'
-    logger.error('pid=%s task=%s kind=%s stage=%s current=%s total=%s%s',os.getpid(),task,safe_kind,
+    logger.error('pid=%s session=%s task=%s kind=%s stage=%s current=%s total=%s%s',
+                 os.getpid(),_session['id'] if _session else 'none',task,safe_kind,
                  phase,
                  previous.get('current',0),previous.get('total',0),
                  '\nexception='+exc_info[0].__qualname__+'\n'+_frames(exc_info[2]) if exc_info else '')

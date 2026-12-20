@@ -1,7 +1,6 @@
 """Passive application evidence, using the existing T-07 storage and export."""
 from importlib.metadata import version, PackageNotFoundError
 import platform
-import time
 import weakref
 from pathlib import Path
 
@@ -89,7 +88,7 @@ class RuntimeDiagnostics(QObject):
         if self.watch.stopped.is_set():
             self.heartbeat.stop()
         else:
-            self.watch.last = time.monotonic()
+            self.watch.beat()
 
     def role(self, window):
         if window is self.main:return 'main'

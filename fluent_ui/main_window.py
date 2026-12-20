@@ -916,6 +916,33 @@ class MainWindow(NekoriWindow):
         super().moveEvent(event)
         self._remember_normal_geometry()
 
+    def _handle_power_message(self, event):
+        cycle = getattr(self, '_power_cycle', 0)
+        if event == 0x0004:  # PBT_APMSUSPEND
+            self._power_cycle = cycle + 1
+            self._power_ui_scheduled = False
+            self._power_update_woken = False
+            return
+        if event not in (0x0012, 0x0007):  # Automatic, then optional interactive resume
+            return
+        if event == 0x0012 and not getattr(self, '_power_update_woken', False):
+            self._power_update_woken = True
+            center = getattr(QApplication.instance(), '_nekori_update_center', None)
+            if center is not None:
+                center.wake()
+        if getattr(self, '_power_ui_scheduled', False):
+            return
+        self._power_ui_scheduled = True
+
+        def if_current(callback):
+            def run():
+                if getattr(self, '_power_cycle', 0) == cycle:
+                    callback()
+            return run
+
+        QTimer.singleShot(500, self, if_current(self._reapply_window_flags_after_show))
+        QTimer.singleShot(2000, self, if_current(self.bind_global_hotkey))
+
     def nativeEvent(self, eventType, message):
         """监听 Windows 底层消息，处理睡眠唤醒后快捷键失效的问题，以及系统主题切换"""
         activation = browse_focus.native_input(self, message)
@@ -936,18 +963,8 @@ class MainWindow(NekoriWindow):
                     # WindowState. Never mistake those rectangles for a user
                     # resize. Restore completes through changeEvent below.
                     self._geometry_transition=True
-            # WM_POWERBROADCAST = 0x0218
-            if msg.message == 0x0218:
-                # PBT_APMRESUMEAUTOMATIC = 0x0012 (系统自动唤醒)
-                # PBT_APMRESUMESUSPEND = 0x0007 (系统唤醒并恢复交互)
-                if msg.wParam == 0x0012:
-                    center = getattr(QApplication.instance(), '_nekori_update_center', None)
-                    if center is not None:
-                        center.wake()
-                if msg.wParam == 0x0012 or msg.wParam == 0x0007:
-                    # 延迟重新绑定快捷键，确保系统钩子机制已完全恢复
-                    QTimer.singleShot(2000, self.bind_global_hotkey)
-                    QTimer.singleShot(500, self._reapply_window_flags_after_show)
+            if msg.message == 0x0218:  # WM_POWERBROADCAST
+                self._handle_power_message(int(msg.wParam))
             # WM_DWMCOMPOSITIONCHANGED = 0x031E
             elif msg.message == 0x031E:
                 QTimer.singleShot(50, self.apply_rounded_corners)

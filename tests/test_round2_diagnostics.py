@@ -172,7 +172,7 @@ with zipfile.ZipFile(archive_path) as archive:
     assert meta['gui_hang_python_sample'] and meta['assessment']=='possible_abnormal_exit'
     assert not meta['fatal_python_stack_available']
     text=archive.read('evidence/0.txt').decode()
-    assert text.count('gui_unresponsive_sample')==1 and 'blocked_gui_callback' in text
+    assert text.count('gui_unresponsive_sample')==2 and 'blocked_gui_callback' in text
     assert 'MY_PRIVATE_QUERY' not in text and str(directory) not in text
 assert c.complete_session()
 assert c.session_snapshot()['current']['state']=='completed' and not c.session_snapshot()['pending']
