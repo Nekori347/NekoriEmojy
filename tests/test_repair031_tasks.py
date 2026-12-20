@@ -169,3 +169,41 @@ def test_rejected_stop_releases_open_duplicate_decision_and_can_retry(lab,tmp_pa
     queue.cancel(job)
     wait(app,lambda:req.state=='cancelled')
     assert not checkpoint_rows(st,job) and Path(image).is_file()
+
+
+def test_cancel_during_manifest_enumeration_leaves_no_orphan_units(lab,tmp_path,app,monkeypatch):
+    from services import task_recovery
+    st,queue,svc,_=lab
+    entered,release=Event(),Event()
+    identity=task_recovery.source_identity
+    def held(path):
+        entered.set()
+        assert release.wait(8)
+        return identity(path)
+    monkeypatch.setattr(task_recovery,'source_identity',held)
+    job=queue.submit(sources(tmp_path,2),ImportTarget(),QWidget())
+    try:
+        wait(app,entered.is_set)
+        queue.cancel(job)
+        wait(app,lambda:not checkpoint_rows(st,job))
+    finally:release.set()
+    wait(app,lambda:queue.worker is None)
+    assert queue.requests[job].state=='cancelled' and not checkpoint_rows(st,job)
+    assert not st.index.resources() and job not in svc.jobs
+
+
+def test_durable_stop_rollback_and_retry(lab,tmp_path,app):
+    st,queue,_,_=lab
+    sources_=sources(tmp_path,1);key='retirement-rollback'
+    ImportCheckpoint(st,key).create(sources_,ImportTarget(),None,False)
+    queue.restore(QWidget())
+    with st.index.connect(search=False) as db:
+        db.execute("CREATE TRIGGER reject_retirement BEFORE DELETE ON task_checkpoints WHEN OLD.kind='import' BEGIN SELECT RAISE(ABORT,'fixture refused retirement'); END")
+    queue.abandon(key)
+    wait(app,lambda:queue.requests[key].state=='stop_failed')
+    assert [k for k,_ in ImportCheckpoint.discover(st.index)]==[key]
+    assert 'fixture refused retirement' in queue.requests[key].errors[-1]
+    with st.index.connect(search=False) as db:db.execute('DROP TRIGGER reject_retirement')
+    queue.cancel(key)
+    wait(app,lambda:queue.requests[key].state=='cancelled')
+    assert not checkpoint_rows(st,key) and Path(sources_[0]).is_file()
