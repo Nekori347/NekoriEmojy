@@ -28,6 +28,7 @@ class GalleryEntryModel:
         self.storage = storage
         self.direct = {}
         self.snapshots = {}
+        self._view_epochs = {}
         self._search_snapshot_epoch = None
         self.projected = {}
         self.animation = {}
@@ -117,31 +118,34 @@ class GalleryEntryModel:
         if scope is not None and scope != ROOT:
             self._statistics_scopes[scope] = statistics.scope_tags
 
-    def remember_view(self, signature, entries, position, epoch):
+    def remember_view(self, signature, entries, position, epoch=None):
         self.snapshots.pop(signature, None)
-        self.snapshots[signature] = (list(entries), position, epoch)
+        self.snapshots[signature] = (list(entries), position)
+        self._view_epochs[signature] = epoch
         if len(self.snapshots) > 24:
-            del self.snapshots[next(iter(self.snapshots))]
+            oldest = next(iter(self.snapshots))
+            del self.snapshots[oldest]
+            self._view_epochs.pop(oldest, None)
 
     def location_snapshot(self, signature, epoch):
         saved = self.snapshots.get(signature)
         if saved is None:
             return None
-        entries, position, saved_epoch = saved
-        return (entries if epoch == saved_epoch else None), position
+        entries, position = saved
+        return (entries if epoch == self._view_epochs.get(signature) else None), position
 
     def validate_search_snapshots(self, index):
         epoch = index, index.search_revision
         if epoch != self._search_snapshot_epoch:
             self._search_snapshot_epoch = epoch
-            for signature, (_, position, saved_epoch) in self.snapshots.items():
+            for signature, (_, position) in self.snapshots.items():
                 if signature[1]:
-                    self.snapshots[signature] = (None, position, saved_epoch)
+                    self.snapshots[signature] = (None, position)
 
     def invalidate_projections(self, *, lens=None):
-        for signature, (_, position, saved_epoch) in self.snapshots.items():
+        for signature, (_, position) in self.snapshots.items():
             if lens is None or (signature[-1] == lens and not signature[1]):
-                self.snapshots[signature] = (None, position, saved_epoch)
+                self.snapshots[signature] = (None, position)
 
     def invalidate(self):
         self.direct.clear()
