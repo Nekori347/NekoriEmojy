@@ -29,6 +29,12 @@ class TrayAction(str, Enum):
     @classmethod
     def parse(cls, value, default=None):
         default = default if default is not None else cls.NONE
+        action = cls.try_parse(value)
+        return action if action is not None else default
+
+    @classmethod
+    def try_parse(cls, value):
+        """Retain legacy action aliases, but expose unknown values to validators."""
         if isinstance(value, cls):
             return value
         text = str(value).strip().lower()
@@ -38,7 +44,7 @@ class TrayAction(str, Enum):
         try:
             return cls(text)
         except ValueError:
-            return default
+            return None
 
 
 # Values stored by the earlier two-setting tray model.
