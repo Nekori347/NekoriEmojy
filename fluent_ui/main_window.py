@@ -14,7 +14,6 @@ from fluent_ui.window_shell import NekoriWindow
 from ctypes import wintypes
 
 from fluent_ui.views.gallery_view import GalleryInterface
-from fluent_ui.views.exchange_view import ExchangeInterface
 from fluent_ui.views.qq_scan_view import QQScanInterface
 from fluent_ui.views.tg_sticker_view import TGStickerInterface
 
@@ -303,21 +302,6 @@ class MainWindow(NekoriWindow):
         self.setting_interface = self.settings_window.center
         self.setting_interface.settings_changed.connect(self.on_settings_changed)
         self.destroyed.connect(self.settings_window.deleteLater)
-
-        # 导出导入页面
-        self.exchange_interface = ExchangeInterface(self)
-        self.exchange_interface.hide()
-        self.exchange_interface.back_requested.connect(self.show_gallery)
-        self.exchange_interface.import_requested.connect(lambda *args: self.gallery_interface._import_exchange_package(*args))
-        self.exchange_interface.export_all_requested.connect(lambda *args: self.gallery_interface._export_all_exchange_package(*args))
-        self.exchange_interface.export_selected_requested.connect(lambda *args: self.gallery_interface._export_selected_categories_exchange_package(*args))
-        self.exchange_interface.qq_scan_requested.connect(self.show_qq_scan)
-        self.exchange_interface.tg_sticker_requested.connect(self.show_tg_sticker)
-        self.exchange_interface.nekori_export_requested.connect(lambda *args: self.setting_interface.export_nekori_package(*args))
-        self.exchange_interface.nekori_import_requested.connect(lambda *args: self.setting_interface.import_nekori_package(*args))
-        self.exchange_interface.suzu_data_migration_requested.connect(lambda *args: self.setting_interface.migrate_from_suzu_data(*args))
-        self.exchange_interface.suzu_package_migration_requested.connect(lambda *args: self.setting_interface.migrate_from_suzu_package(*args))
-
 
         # QQ / TG 是低频工具窗，按需创建：它们的界面构造在冷启动路径上要花
         # 数秒，而多数会话根本不会打开。相似图片窗口一直是这样做的。

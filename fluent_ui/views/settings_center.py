@@ -1464,4 +1464,5 @@ class SettingsCenter(QWidget):
         elif action == 'categories':
             owner.gallery_interface._export_selected_categories_exchange_package(owner=self.window())
         else:
-            owner.exchange_interface._split_package(owner=self.window())
+            from fluent_ui.views.exchange_view import split_selected_package
+            split_selected_package(self.window())

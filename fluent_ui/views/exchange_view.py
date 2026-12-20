@@ -84,31 +84,35 @@ class ExchangeInterface(QWidget):
         apply_row_theme(self)
 
     def _split_package(self, owner=None):
-        owner = owner or self.window()
-        from fluent_ui.components.feedback import feedback_for
-        from services.exchange_split import split_package
-        from fluent_ui.components.exchange_task_dialog import run_exchange_task
+        split_selected_package(owner or self.window())
 
-        source, _ = QFileDialog.getOpenFileName(
-            owner, t("表情合集切割分卷"), "", "ZIP (*.zip)"
+
+def split_selected_package(owner):
+    """Run the existing split command from its actual dialog owner."""
+    from fluent_ui.components.feedback import feedback_for
+    from services.exchange_split import split_package
+    from fluent_ui.components.exchange_task_dialog import run_exchange_task
+
+    source, _ = QFileDialog.getOpenFileName(
+        owner, t("表情合集切割分卷"), "", "ZIP (*.zip)"
+    )
+    if not source:
+        return
+    output = QFileDialog.getExistingDirectory(
+        owner, t("选择分卷保存文件夹"), os.path.dirname(source)
+    )
+    if not output:
+        return
+    try:
+        destination, paths = run_exchange_task(
+            owner, t("正在切割表情合集"),
+            lambda progress: split_package(source, output, progress),
         )
-        if not source:
-            return
-        output = QFileDialog.getExistingDirectory(
-            owner, t("选择分卷保存文件夹"), os.path.dirname(source)
+        feedback_for(owner).toast( t("分卷完成"),
+            t("已生成 {count} 个分卷，每卷不超过 100 MB，表情内容保持不变。\n保存位置：{path}\n请通过“导入表情合集”逐卷导入，分类会自动合并。").format(
+                count=len(paths), path=destination,
+            ),
         )
-        if not output:
-            return
-        try:
-            destination, paths = run_exchange_task(
-                owner, t("正在切割表情合集"),
-                lambda progress: split_package(source, output, progress),
-            )
-            feedback_for(owner).toast( t("分卷完成"),
-                t("已生成 {count} 个分卷，每卷不超过 100 MB，表情内容保持不变。\n保存位置：{path}\n请通过“导入表情合集”逐卷导入，分类会自动合并。").format(
-                    count=len(paths), path=destination,
-                ),
-            )
-        except Exception as exc:
-            feedback_for(owner).notice(t("分卷失败"), str(exc), error=True)
+    except Exception as exc:
+        feedback_for(owner).notice(t("分卷失败"), str(exc), error=True)
 
