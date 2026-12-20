@@ -153,7 +153,7 @@ class GalleryEntryModel:
         self.animation.clear()
         self.invalidate_projections()
 
-    def sync(self, parents=None, paths=(), *, nodes=None, counts=None):
+    def sync(self, parents=None, paths=(), *, nodes=None, counts=None, partial_counts=False):
         """Read ordered identities, fetching resource records only when changed.
 
         Existing records survive insertion/removal/order changes. A Tag edit
@@ -169,6 +169,9 @@ class GalleryEntryModel:
             counts = self.storage.node_counts()
         nodes = self.storage.index.nodes() if nodes is None else nodes
         node_records = {node['id']: node for node in nodes}
+        for parent in self.direct.keys() - node_records.keys() - {ROOT}:
+            self.direct.pop(parent)
+            self._location_stamps.pop(parent, None)
         for parent in list(self.direct):
             old = self.direct[parent]
             records = {entry_id(e): e for e in old}
@@ -193,10 +196,13 @@ class GalleryEntryModel:
                     record = node_records.get(item['id'])
                     if record is None:
                         continue
-                    if counts is None:
+                    if previous is not None and (counts is None or
+                            (partial_counts and record['id'] not in counts)):
                         children, total = previous['children'], previous['total']
                     else:
-                        stats = counts.get(record['id'], {})
+                        stats = (counts or {}).get(record['id'], {})
+                        if previous is None and partial_counts and not stats:
+                            stats = self.storage.node_counts((record['id'],))[record['id']]
                         children, total = stats.get('children', 0), stats.get('resources', 0)
                     value = dict(kind='node', id=record['id'], name=record['name'], icon=record['icon'],
                                  children=children, total=total,

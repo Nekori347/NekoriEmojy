@@ -46,7 +46,7 @@ from fluent_ui.components.section_index import SectionIndexModel, SectionNavigat
 from services.i18n import t, i18n_engine, bind_text, translated
 from fluent_ui import visual
 from fluent_ui.components.navigation import TabStrip, ContentPane, HierarchyLocationHeader, SortCycleButton, AttachedTabRow
-from services.library_index import ROOT
+from services.library_index import ROOT, CategoryPromotionConflict
 from services.action_policy import ActionContext, ActionPolicy
 from services.resource_sort import ResourceSort
 from services.send_target import SendTargetService, SendResult
@@ -609,16 +609,25 @@ class CategorySidebar(Surface):
         self._on_nodes_dropped([node_id], parent_id, position)
 
     def _on_nodes_dropped(self, node_ids, parent_id, position):
-        old_parents = {self.tree._parent_of(node_id) for node_id in node_ids}
         try:
-            self.storage.move_nodes(node_ids, parent_id, position)
+            changed_parents = self.storage.move_nodes(node_ids, parent_id, position)
         except (KeyError, ValueError) as exc:
             self._error(t('无法移动分类'), str(exc))
             return False
+        if not changed_parents:
+            return True
         self.tree.patch_nodes(node_ids, parent_id)
+        counts = self.storage.node_counts(changed_parents)
+        self.tree.patch_direct_counts(counts)
         self.icons.refresh()
         self._update_section_index()
-        self.gallery_view.refresh_content_incremental(reason='structure', parents=old_parents | {parent_id})
+        gallery = self.gallery_view
+        scope = getattr(gallery, 'active_view_node', gallery.current_node)
+        if scope != gallery.content_scope_node():
+            gallery.set_node(gallery.current_node, force=True)
+        else:
+            gallery.refresh_content_incremental(reason='structure', parents=changed_parents,
+                                                counts=counts, partial_counts=True)
         return True
 
     def _on_resources_dropped(self, node_id, paths, global_pos, sources=None):
@@ -738,23 +747,44 @@ class CategorySidebar(Surface):
             self.gallery_view.import_paths_to([directory], parent_id or ALL_RESOURCES)
 
     def delete_node(self, node_id):
-        node = self.storage.node(node_id)
-        if not node:
+        index = self.storage.index
+        node = index.node(node_id)
+        if not node or node_id == ROOT:
             return
-        stats = self.storage.node_counts().get(node_id, {"resources": 0, "children": 0})
+        stats = self.storage.node_counts((node_id,))[node_id]
+        gallery = self.gallery_view
+        old_scope = gallery.content_scope_node() if gallery else None
         confirmed = dialogs.confirm(
             self.window(), t("删除分类"),
             t('删除分类“{value_0}”？').format(value_0=node['name']),
             ok_text=t("删除"), danger=True, code="NODE/DELETE",
             hint=(t('分类本身将被删除，表情文件不会删除。\n其下 {child_count} 个子分类将提升到上一级。\n直接属于该分类的 {emote_count} 张表情将移出分类。').format(child_count=stats['children'], emote_count=stats['resources'])))
-        if not confirmed:
+        if (not confirmed or index is not self.storage.index
+                or getattr(self.storage, '_library_switching', False)):
             return
-        self.storage.delete_node(node_id)
-        if self.gallery_view and self.gallery_view.current_node == node_id:
-            self.gallery_view.set_node(ALL_RESOURCES)
-        self.refresh_list(self.tree.current_node_id)
-        if self.gallery_view:
-            self.gallery_view.show_success(t("分类已删除"), quiet=True)
+        import sqlite3
+        try:
+            parent = self.storage.delete_node(node_id, report_parent=True)
+        except CategoryPromotionConflict as exc:
+            self._error(t("无法删除分类"), t("上一级已存在同名分类“{name}”，子分类无法提升。原分类和表情均未改动。").format(name=str(exc)))
+            return
+        except sqlite3.Error as exc:
+            self._error(t("无法删除分类"), str(exc))
+            return
+        if not parent:
+            return
+        nodes = index.nodes()
+        counts = self.storage.node_counts()
+        self.sync_nodes(nodes, counts)
+        if gallery:
+            if gallery.current_node == node_id:
+                gallery.set_node(ALL_RESOURCES)
+            elif old_scope == node_id:
+                gallery.set_node(gallery.current_node, force=True)
+            else:
+                gallery.refresh_content_incremental(reason='delete_node', parents={parent},
+                                                    nodes=nodes, counts=counts)
+            gallery.show_success(t("分类已删除"), quiet=True)
 
     def export_node(self, node_id):
         from PySide6.QtCore import QUrl
@@ -1650,8 +1680,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not self.search_keyword.strip():
             self.refresh_content(reason='frequent')
 
-    def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None, counts=None):
-        self._request_frequent_read()
+    def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None,
+                                    counts=None, partial_counts=False):
+        if reason not in {'remove_membership', 'delete_node'}:
+            self._request_frequent_read()
         if self._requires_projection():
             # Import/OCR cannot run a second synchronous projection while a
             # find/filter request already owns the latest-view read token.
@@ -1662,7 +1694,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         anchors = tuple(self.renderer.visible_anchors())
         old_scroll = self.scroll_area.verticalScrollBar().value()
-        node_records=self.entry_model.sync(parents=parents, paths=paths, nodes=nodes, counts=counts)
+        node_records=self.entry_model.sync(parents=parents, paths=paths, nodes=nodes, counts=counts,
+                                          partial_counts=partial_counts)
         plain = not self._resource_lens and not self.search_keyword.strip() and not self.filter_state.is_active() and not self.active_tags and self.content_sort == 'manual'
         if plain:
             first = self.entry_model.patch_normal(self._entries, self.content_scope_node(), self._expanded_nodes)
@@ -2904,19 +2937,34 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self.assign_resources([e['path'] for e in entries],node_id,copy=copy)
 
     def _batch_remove_membership(self):
-        if self._resource_command_entries() is None:return
-        paths = self.get_selected_paths()
-        if not ActionPolicy.enabled('remove_from_category', self._action_context(paths)):
+        entries = self._resource_command_entries()
+        scope = self.content_scope_node()
+        if not entries or scope == ROOT:
+            return
+        index = self.storage.index
+        ids = tuple(entry['id'] for entry in entries)
+        if not index.has_memberships(ids, scope):
             return
         if not dialogs.confirm(self.window(), t('移出分类'), t('移出选中表情的当前分类关系？'),
             ok_text=t('移出'), hint=t('只删除分类关系，表情文件仍保留在表情库中。')):
             return
-        if not ActionPolicy.enabled('remove_from_category', self._action_context(paths)):
+        # A modal confirmation can run a nested event loop: never retarget a
+        # confirmed operation to a newer view or library.
+        if (index is not self.storage.index or self.content_scope_node() != scope
+                or getattr(self.storage, '_library_switching', False)):
             return
-        for path in paths:
-            self.storage.remove_image_from_category(path, self.content_scope_node())
-        self.sidebar.refresh_list(self.current_node)
-        self.refresh_content_incremental(reason='remove_membership')
+        import sqlite3
+        try:
+            changed = self.storage.remove_resource_memberships(ids, scope)
+        except sqlite3.Error as exc:
+            self.show_error(t('无法执行'), str(exc))
+            return
+        if not changed:
+            return
+        counts = self.storage.node_counts((scope,))
+        self.sidebar.tree.patch_direct_counts(counts)
+        self.refresh_content_incremental(reason='remove_membership', parents={scope},
+                                         counts=counts, partial_counts=True)
 
     def _batch_tags(self):
         if self._resource_command_entries() is None:return

@@ -37,6 +37,10 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
     ELSE 1 END"""
 
 
+class CategoryPromotionConflict(ValueError):
+    """A promoted child name is already occupied by a surviving sibling."""
+
+
 class ResourceBinding:
     """In-flight consumers can observe media changes without opening the database."""
     def __init__(self):
@@ -566,12 +570,12 @@ class LibraryIndex:
             self._insert(db, parent_id, "node", node_id, position)
             if report_order:return before is not None and before!=self._entries(db,parent_id)
 
-    def move_nodes(self, node_ids, parent_id=ROOT, position=None):
+    def move_nodes(self, node_ids, parent_id=ROOT, position=None, *, report_parents=False):
         """Commit an ordered category block in one transaction and one order write per parent."""
         moving = list(dict.fromkeys(node_ids))
         parent_id = parent_id or ROOT
         if not moving or ROOT in moving:
-            return
+            return (False, frozenset()) if report_parents else None
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             parents = {row['id']: row['parent_id'] or ROOT for row in
@@ -587,9 +591,9 @@ class LibraryIndex:
                         raise ValueError('A node cannot be moved into its own subtree')
                     ancestor = parents[ancestor]
             affected = {parents[node_id] for node_id in moving} | {parent_id}
-            streams = {key: self._entries(db, key) for key in affected}
-            before_target=list(streams[parent_id])
-            same_parent=all(parents[node_id]==parent_id for node_id in moving)
+            before = {key: self._entries(db, key) for key in affected}
+            streams = dict(before)
+            same_parent = all(parents[node_id] == parent_id for node_id in moving)
             selected = set(moving)
             for key in affected:
                 streams[key] = [entry for entry in streams[key]
@@ -597,35 +601,56 @@ class LibraryIndex:
             from services.manual_order import insert_block
             streams[parent_id] = insert_block(streams[parent_id],
                                                [('node', node_id) for node_id in moving], position)
+            changed_parents = frozenset(key for key in affected if streams[key] != before[key])
+            if not changed_parents:
+                return (False, changed_parents) if report_parents else False
             for node_id in moving:
+                if parents[node_id] == parent_id:
+                    continue
                 try:
                     db.execute('UPDATE nodes SET parent_id=? WHERE id=?', (parent_id, node_id))
                 except sqlite3.IntegrityError as exc:
                     raise ValueError('Same-level node already exists at the destination') from exc
-            for key in affected:
+            # Clear all changed parents before inserting: moved node IDs are
+            # globally unique, regardless of iteration order.
+            for key in changed_parents:
                 db.execute('DELETE FROM content WHERE parent_id=?', (key,))
-            for key, entries in streams.items():
+            for key in changed_parents:
                 db.executemany('INSERT INTO content VALUES (?,?,?,?)',
                                [(key, item if kind == 'resource' else None,
                                  item if kind == 'node' else None, index)
-                                for index, (kind, item) in enumerate(entries)])
-            return same_parent and before_target!=streams[parent_id]
+                                for index, (kind, item) in enumerate(streams[key])])
+            order_changed = same_parent and parent_id in changed_parents
+            return (order_changed, changed_parents) if report_parents else order_changed
 
-    def delete_node(self, node_id):
-        """Remove this node's relations; promote children without touching files."""
+    def delete_node(self, node_id, *, report_parent=False):
+        """Remove a category and promote its children in one transaction."""
         if node_id == ROOT:
             raise ValueError("Cannot delete the library root")
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT parent_id FROM nodes WHERE id=?", (node_id,)).fetchone()
             if not row:
                 return False
             parent = row[0]
-            for child in db.execute("SELECT id FROM nodes WHERE parent_id=?", (node_id,)).fetchall():
+            children = db.execute(
+                "SELECT n.id,n.name FROM content c JOIN nodes n ON c.node_id=n.id "
+                "WHERE c.parent_id=? ORDER BY c.position", (node_id,)).fetchall()
+            # A child with the deleted node's own name is valid: free that
+            # sibling name inside this transaction before promoting children.
+            collision = db.execute(
+                "SELECT child.name FROM nodes child JOIN nodes peer ON peer.parent_id=? "
+                "AND peer.name=child.name AND peer.id<>? WHERE child.parent_id=? LIMIT 1",
+                (parent, node_id, node_id)).fetchone()
+            if collision:
+                raise CategoryPromotionConflict(collision[0])
+            db.execute("UPDATE nodes SET parent_id=NULL WHERE id=?", (node_id,))
+            for child in children:
                 db.execute("UPDATE nodes SET parent_id=? WHERE id=?", (parent, child[0]))
                 db.execute("DELETE FROM content WHERE node_id=?", (child[0],))
                 self._insert(db, parent, "node", child[0])
             db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
-            return True
+            return parent if report_parent else True
 
     def content(self, parent_id=ROOT):
         with self.connect() as db:
@@ -691,12 +716,41 @@ class LibraryIndex:
                 self._insert(db, node_id, "resource", resource_id, position)
             return not bool(exists)
 
-    def remove_membership(self, resource_id, node_id):
+    @staticmethod
+    def _membership_batches(resource_ids):
+        keys = tuple(dict.fromkeys(key for key in resource_ids if key is not None))
+        for offset in range(0, len(keys), 500):
+            batch = keys[offset:offset + 500]
+            yield batch, ",".join("?" for _ in batch)
+
+    def has_memberships(self, resource_ids, node_id):
+        if node_id == ROOT:
+            return False
+        batches = tuple(self._membership_batches(resource_ids))
+        if not batches:
+            return False
+        with self.connect() as db:
+            return all(db.execute(
+                f"SELECT COUNT(*) FROM content WHERE parent_id=? AND resource_id IN ({slots})",
+                (node_id, *batch)).fetchone()[0] == len(batch) for batch, slots in batches)
+
+    def remove_memberships(self, resource_ids, node_id):
+        """Return the actual removed stable IDs only after the whole batch commits."""
         if node_id == ROOT:
             raise ValueError("Use forget_resource to remove a library record")
+        batches = tuple(self._membership_batches(resource_ids))
+        if not batches:
+            return frozenset()
+        removed = set()
         with self.connect() as db:
-            return bool(db.execute("DELETE FROM content WHERE parent_id=? AND resource_id=?",
-                                   (node_id, resource_id)).rowcount)
+            for batch, slots in batches:
+                removed.update(row[0] for row in db.execute(
+                    f"DELETE FROM content WHERE parent_id=? AND resource_id IN ({slots}) "
+                    "RETURNING resource_id", (node_id, *batch)))
+        return frozenset(removed)
+
+    def remove_membership(self, resource_id, node_id):
+        return bool(self.remove_memberships((resource_id,), node_id))
 
     def move_membership(self, resource_id, source, target, position=None):
         if source == ROOT or source == target:

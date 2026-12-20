@@ -326,6 +326,21 @@ class LibraryTree(QTreeWidget):
             item.setFlags(flags)
         return item
 
+    def patch_direct_counts(self, counts):
+        """Refresh touched rows only; these are direct rather than subtree totals."""
+        for node_id in counts:
+            if node_id == ROOT:
+                self.sidebar.sync_root(counts[ROOT]['resources'])
+                continue
+            record = self._node_records.get(node_id)
+            item = self._find_item(node_id)
+            if record is not None and item is not None:
+                self._set_item_counts(item, record, counts)
+        width = max((self.fontMetrics().horizontalAdvance(str(c['resources']))
+                     for c in counts.values()), default=0) + 14
+        if width > self.header().sectionSize(1):
+            self.header().resizeSection(1, width)
+
     def _set_item_counts(self, item, node, counts):
         stats = counts.get(node['id'], {'resources': 0, 'children': 0})
         item.setText(1, str(stats['resources']))

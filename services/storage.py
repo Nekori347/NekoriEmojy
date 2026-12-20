@@ -299,7 +299,11 @@ class StorageService:
         return sum(self.add_image_to_category(p, category_name) == 'success' for p in filepaths)
 
     def remove_images_from_category(self, filepaths, category_name):
-        return sum(self.remove_image_from_category(p, category_name) for p in filepaths)
+        return len(self.remove_resource_memberships(
+            (self._resource_id(path) for path in filepaths), self.resolve_category(category_name)))
+
+    def remove_resource_memberships(self, resource_ids, node_id):
+        return self.index.remove_memberships(resource_ids, node_id)
 
     # ------------------------------------------------------------------
     # Node-level navigation: the UI works with stable node IDs and the real
@@ -365,13 +369,20 @@ class StorageService:
         visit(ROOT, 0, [])
         return result
 
-    def node_counts(self):
+    def node_counts(self, node_ids=None):
         """resource / child totals per node, computed in one pass."""
         stats = {}
         with self.index.connect() as db:
-            for parent_id, resource_count, child_count in db.execute(
+            if node_ids is None:
+                rows = db.execute(
                     "SELECT parent_id, SUM(resource_id IS NOT NULL), SUM(node_id IS NOT NULL) "
-                    "FROM content GROUP BY parent_id"):
+                    "FROM content GROUP BY parent_id")
+            else:
+                rows = ((node_id, *db.execute(
+                    "SELECT SUM(resource_id IS NOT NULL), SUM(node_id IS NOT NULL) "
+                    "FROM content WHERE parent_id=?", (node_id,)).fetchone())
+                        for node_id in dict.fromkeys(node_ids))
+            for parent_id, resource_count, child_count in rows:
                 stats[parent_id] = {"resources": resource_count or 0, "children": child_count or 0}
         return stats
 
@@ -381,8 +392,8 @@ class StorageService:
     def rename_node(self, node_id, name):
         self.index.update_node(node_id, name=name)
 
-    def delete_node(self, node_id):
-        return self.index.delete_node(node_id)
+    def delete_node(self, node_id, *, report_parent=False):
+        return self.index.delete_node(node_id, report_parent=report_parent)
 
     def move_node(self, node_id, parent_id, position=None):
         if self._drag_order_active('node'):
@@ -392,8 +403,10 @@ class StorageService:
 
     def move_nodes(self, node_ids, parent_id, position=None):
         node_ids=list(node_ids)
-        changed=self.index.move_nodes(node_ids, parent_id, position)
-        self._drag_order_completed(changed,'node')
+        reordered, changed_parents = self.index.move_nodes(
+            node_ids, parent_id, position, report_parents=True)
+        self._drag_order_completed(reordered, 'node')
+        return changed_parents
 
     def set_content_order(self, node_id, entries):
         """entries: [{'kind': 'resource'|'node', 'id': ...}] in the wanted order."""
