@@ -1723,17 +1723,17 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
         self._update_back_top()
 
+    def library_read_executors(self):
+        """All serial reads owned by this view, for both draining and disposal."""
+        return tuple(executor for executor in (getattr(self, '_location_executor', None),
+                     getattr(self, '_statistics_executor', None)) if executor is not None)
+
     def stop_location_reads(self):
-        executor, self._location_executor = self._location_executor, None
-        self._location_future = None
-        self._frequent_future = None
-        self._recent_future = None
-        statistics, self._statistics_executor = self._statistics_executor, None
-        self._statistics_future = None
-        if executor is not None:
+        executors = self.library_read_executors()
+        self._location_executor = self._statistics_executor = None
+        self._location_future = self._frequent_future = self._recent_future = self._statistics_future = None
+        for executor in executors:
             executor.shutdown(wait=True, cancel_futures=True)
-        if statistics is not None:
-            statistics.shutdown(wait=True, cancel_futures=True)
 
     def resume_library_reads(self):
         if getattr(self, '_deferred_statistics_read', False):

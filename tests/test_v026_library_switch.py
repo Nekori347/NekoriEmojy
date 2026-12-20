@@ -263,6 +263,20 @@ def test_target_ocr_recovery_belongs_to_commit(case, monkeypatch, boundary):
                 "SELECT * FROM task_checkpoints WHERE kind='ocr' ORDER BY task_id")]
         return new.index.meta('ocr_task_summary'), new.index.meta('ocr_task_jobs'), checkpoints
 
+    # A committed switch dispatches the target's OCR reconciliation off the UI
+    # thread. Hold its real worker to prove exactly when disk changes are legal.
+    from threading import Event
+    from services.ocr_service import OcrService
+    from test_phase2_interaction import wait_until
+    entered, release = Event(), Event()
+    recover = OcrService._recover
+    def controlled_recover(self, state_changed):
+        if self.storage.library_root == new.library_root:
+            entered.set()
+            if not release.wait(4):
+                raise RuntimeError('target OCR recovery blocked the GUI')
+        return recover(self, state_changed)
+    monkeypatch.setattr(OcrService, '_recover', controlled_recover)
     before = read_ocr()
     original = cfg._save_config
     def persist(values):
@@ -276,11 +290,18 @@ def test_target_ocr_recovery_belongs_to_commit(case, monkeypatch, boundary):
             assert read_ocr() == before
             raise RuntimeError('controlled candidate failure')
         monkeypatch.setattr(quick_panel, 'QuickPanel', fail)
-    assert save_to(w, new) is (boundary == 'commit')
-    app.sendPostedEvents(None, QEvent.DeferredDelete)
-    if boundary != 'commit':
-        assert read_ocr() == before and w.storage is old
-    else:
+    try:
+        assert save_to(w, new) is (boundary == 'commit')
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        if boundary == 'commit':
+            assert wait_until(entered.is_set)
+        else:
+            assert not entered.is_set() and w.storage is old
+        assert read_ocr() == before
+    finally:
+        release.set()
+    if boundary == 'commit':
+        assert wait_until(lambda: not w.storage.ocr.busy)
         summary, jobs, checkpoints = read_ocr()
         assert json.loads(summary)['state'] == 'interrupted'
         assert [job['state'] for job in json.loads(jobs)] == ['interrupted', 'completed']

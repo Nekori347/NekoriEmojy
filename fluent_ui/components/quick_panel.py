@@ -495,9 +495,14 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         if request.owner is self:
             self._perform_search(force=True);self._activation_guard_timer.start(180)
 
+    def library_read_executors(self):
+        executor = getattr(self, '_search_executor', None)
+        return () if executor is None else (executor,)
+
     def shutdown(self):
-        executor, self._search_executor = self._search_executor, None
-        if executor is not None:
+        executors = self.library_read_executors()
+        self._search_executor = None
+        for executor in executors:
             executor.shutdown(wait=True, cancel_futures=True)
         self.search_timer.stop()
         self._ocr_search_timer.stop()
