@@ -493,8 +493,10 @@ class CategorySidebar(Surface):
         build_sidebar(self)
 
     # -- compatibility surface ----------------------------------------
-    def refresh_list(self, select_category=None):
-        node_id = self._as_node_id(select_category)
+    def refresh_list(self, select_category=None, *, node_id=None):
+        """A verified ID need not go through the legacy display-path adapter."""
+        if node_id is None:
+            node_id = self._as_node_id(select_category)
         self.tree.set_icon_size(self.config.get("sidebar_icon_size", 20) if self.config else 20)
         self.tree.refresh(select=node_id)
         if hasattr(self, 'icons'):
@@ -997,8 +999,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         # Tracked in memory: writing the session file on every wheel tick would
         # turn scrolling the sidebar into a stream of disk writes.
         self.sidebar.tree.verticalScrollBar().valueChanged.connect(self._remember_sidebar_scroll)
-        # Loading belongs to startup/mutations, never to palette refresh.
-        self.sidebar.refresh_list(self.current_node)
+        # The restored ID was already resolved by index.node. The cold tree
+        # has no cached nodes yet; treating this ID as a legacy label would
+        # scan every category just to pass exactly the same ID downstream.
+        self.sidebar.refresh_list(node_id=self.current_node)
         self._load_location()
         self.storage.availability.changed.connect(self._availability_changed)
         self.storage.availability.scan_failed.connect(self._availability_scan_failed)
