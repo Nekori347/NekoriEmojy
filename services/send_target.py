@@ -228,6 +228,12 @@ class _SendAvailability:
                 if current is None or current['id'] != expected:
                     request.preparation_failure = 'resource_changed'
             return False
+        if expected is None and resource_id is not None and request.resource_binding is None:
+            watch = getattr(request.expected_library, 'watch_resource_binding', None)
+            if callable(watch):
+                binding = watch(resource_id)
+                request.resource_binding = binding, binding.state
+                request.expected_resource_id = resource_id
         request.resource_id = resource_id
         return resource_id is not None
 
@@ -238,6 +244,7 @@ class _SendAvailability:
         if not _binding_current(request) or not data.still_current(path):
             request.preparation_failure = 'resource_changed'
             return False
+        data.resource_binding = request.resource_binding
         return True
 
 
@@ -448,6 +455,9 @@ class SendTargetService(QObject):
                     self._copied(request, ticket)
                     return
             if error or not request.clipboard.publish_prepared(data):
+                if not _binding_current(request):
+                    self._finish(request, SendResult.CANCELLED, 'resource_changed')
+                    return
                 self._finish(request,SendResult.COPY_FAILED,'clipboard_failed',error);return
             self._copied(request)
         except (OSError,RuntimeError,ValueError,TypeError) as exception:

@@ -102,8 +102,18 @@ def transaction(tmp_path, monkeypatch):
 
     def until(expectation):
         end = time.monotonic() + 5
-        while not expectation() and time.monotonic() < end:
-            QTest.qWait(2)
+        if expectation():
+            return
+        # Let Qt own an actual event loop, as in the application. Repeated
+        # short qWait calls can starve Python QRunnables on Windows and turn
+        # a nominal 100ms click into a post-window action.
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.setInterval(2)
+        poll.timeout.connect(lambda: loop.quit() if expectation() or time.monotonic() >= end else None)
+        poll.start()
+        loop.exec()
+        poll.stop()
         assert expectation()
 
     yield SimpleNamespace(app=app, clipboard=clipboard, port=port, service=service,
@@ -111,6 +121,13 @@ def transaction(tmp_path, monkeypatch):
                           outcomes=outcomes, storage=storage)
     service.cancel_requests()
     clipboard._prepare_pool.waitForDone()
+
+
+def assert_payloads(paths, sources):
+    assert len(paths) == len(sources)
+    for path, source in zip(map(Path, paths), map(Path, sources)):
+        assert path != source and path.name == source.name
+        assert path.read_bytes() == source.read_bytes()
 
 
 def test_void_publication_refusal_cannot_inject_stale_payload_or_record_recent(transaction):
@@ -122,7 +139,7 @@ def test_void_publication_refusal_cannot_inject_stale_payload_or_record_recent(t
     t.until(lambda: len(t.outcomes) == 1 and not t.service.busy)
 
     assert t.outcomes == [(SendResult.COPY_FAILED, 'clipboard_failed')]
-    assert Path(t.port.mimeData().urls()[0].toLocalFile()) == Path(a)
+    assert_payloads([t.port.mimeData().urls()[0].toLocalFile()], [a])
     assert t.seen == []
     assert t.kept == []
 
@@ -147,7 +164,7 @@ def test_owned_delayed_render_does_not_cancel_third_same_image(transaction):
     t.until(lambda: len(t.outcomes) == 3 and not t.service.busy)
 
     assert t.outcomes == [(SendResult.SENT, 'input_submitted')] * 3
-    assert list(map(Path, t.seen)) == [Path(a)] * 3
+    assert_payloads(t.seen, [a] * 3)
     assert t.kept == [a] * 3
 
 
@@ -174,9 +191,9 @@ def test_slow_receiving_client_reads_its_image_before_successor_replaces_it(tran
     t.send(b)
     t.until(lambda: len(t.outcomes) == 2 and len(received) == 2 and not t.service.busy)
 
-    assert received == [
-        (Path(a), '#21a6b8', '#21a6b8'),
-        (Path(b), '#e133df', '#e133df'),
+    assert_payloads([path for path, *_ in received], [a, b])
+    assert [colors for _, *colors in received] == [
+        ['#21a6b8', '#21a6b8'], ['#e133df', '#e133df'],
     ]
     assert t.outcomes == [(SendResult.SENT, 'input_submitted')] * 2
 
@@ -205,7 +222,8 @@ def test_early_other_reader_is_not_ack_and_late_recipient_keeps_first_image(tran
     t.send(b)
     t.until(lambda: len(t.outcomes) == 2 and received and not t.service.busy)
 
-    assert hints == received == [Path(a)]
+    assert hints == received
+    assert_payloads(received, [a])
     assert t.outcomes == [(SendResult.SENT, 'input_submitted'),
                           (SendResult.CANCELLED, 'previous_paste_unconfirmed')]
     assert t.kept == [a]
@@ -235,7 +253,7 @@ def test_external_copy_is_never_replaced_by_an_already_queued_send(transaction):
     t.until(lambda: len(t.outcomes) == 2 and not t.service.busy)
 
     assert t.port.mimeData().text() == 'independent-copy'
-    assert list(map(Path, t.seen)) == [Path(a)]
+    assert_payloads(t.seen, [a])
     assert t.outcomes[-1] == (SendResult.CANCELLED, 'clipboard_changed')
     assert t.kept == [a]
 
@@ -249,7 +267,7 @@ def test_ordinary_paced_different_images_do_not_require_an_ack(transaction):
     t.send(b)
     t.until(lambda: len(t.outcomes) == 2 and not t.service.busy)
 
-    assert list(map(Path, t.seen)) == [Path(a), Path(b)]
+    assert_payloads(t.seen, [a, b])
     assert t.outcomes == [(SendResult.SENT, 'input_submitted')] * 2
 
 
@@ -275,7 +293,7 @@ def test_completion_callback_does_not_hold_the_active_queue_slot(transaction):
     t.until(lambda: bool(t.outcomes) and not t.service.busy)
 
     assert t.outcomes == [(SendResult.SENT,)]
-    assert list(map(Path, t.seen)) == [Path(a), Path(a)]
+    assert_payloads(t.seen, [a, a])
 
 
 def test_captured_resource_id_does_not_accept_its_replacement(transaction):
@@ -429,7 +447,7 @@ def test_path_rebound_during_handoff_is_rechecked_before_the_next_publish(transa
     t.until(lambda: len(t.outcomes) == 2 and mutated and payloads and not t.service.busy)
 
     assert mutated != [second]
-    assert payloads == [Path(a)]
+    assert_payloads(payloads, [a])
     assert t.outcomes == [(SendResult.SENT, 'input_submitted'),
                           (SendResult.CANCELLED, 'resource_changed')]
     assert t.kept == [a]
@@ -458,9 +476,9 @@ def test_default_known_safety_keeps_normal_early_mixed_receiving(transaction):
     t.send(a)
     t.until(lambda: len(received) == len(t.outcomes) == 2 and not t.service.busy)
 
-    assert received == [
-        (Path(a), '#21a6b8', '#21a6b8'),
-        (Path(b), '#e133df', '#e133df'),
+    assert_payloads([path for path, *_ in received], [a, b])
+    assert [colors for _, *colors in received] == [
+        ['#21a6b8', '#21a6b8'], ['#e133df', '#e133df'],
     ]
     assert t.outcomes == [(SendResult.SENT, 'input_submitted')] * 2
 

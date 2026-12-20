@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import uuid
-from threading import Lock
+from threading import Lock, RLock
 import math
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,7 +40,28 @@ _ANIMATION_UNKNOWN = """status='normal' AND CASE WHEN json_valid(metadata_json)
 class ResourceBinding:
     """In-flight consumers can observe media changes without opening the database."""
     def __init__(self):
+        self._publication_gate = RLock()
         self.state = (0, 0)  # attempt number, writes in progress
+
+    @contextmanager
+    def publication(self, captured):
+        # Never hold this across storage IO or database work. A writer which
+        # began first invalidates the offer; a writer which begins second
+        # cannot change the immutable file already offered to the receiver.
+        with self._publication_gate:
+            yield self.unchanged(captured)
+
+    @contextmanager
+    def changing(self):
+        with self._publication_gate:
+            generation, writers = self.state
+            self.state = generation + 1, writers + 1
+        try:
+            yield
+        finally:
+            with self._publication_gate:
+                generation, writers = self.state
+                self.state = generation, writers - 1
 
     def unchanged(self, captured):
         return captured[1] == 0 and self.state == captured
@@ -180,15 +201,8 @@ class LibraryIndex:
     def changing_resource_binding(self, resource_id):
         """Cover a delete, rebind or replacement, including storage commit/rollback."""
         binding = self.watch_resource_binding(resource_id)
-        with self._binding_lock:
-            generation, writers = binding.state
-            binding.state = generation + 1, writers + 1
-        try:
+        with binding.changing():
             yield
-        finally:
-            with self._binding_lock:
-                generation, writers = binding.state
-                binding.state = generation, writers - 1
 
     @staticmethod
     def increment_usage(db, resource_id, used_at):
