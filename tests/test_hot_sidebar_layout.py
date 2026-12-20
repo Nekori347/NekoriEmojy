@@ -71,4 +71,3 @@ def test_tree_click_keeps_warm_scroll_without_forcing_sidebar_layout(session, mo
     assert g.renderer.anchor() == original_anchor
     assert gallery_scroll.value() == 318
     assert tree._find_item(folder).isExpanded()
-
