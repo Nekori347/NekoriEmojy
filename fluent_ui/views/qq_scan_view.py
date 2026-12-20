@@ -138,38 +138,7 @@ class QQPreviewWorker(QThread):
             self.ready.emit(self.generation,self.start_index,self.start_index+len(self.paths),records)
 
 from services.library_index import ROOT
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class QQImportDestination:
-    name: str
-    library_id: str
-    node_id: str | None
-
-    @classmethod
-    def capture(cls,index,name):
-        with index.connect(search=False) as db:
-            row=db.execute("""SELECT value,(SELECT id FROM nodes WHERE parent_id=? AND name=?)
-                              FROM library_meta WHERE key='library_id'""",(ROOT,name)).fetchone()
-        if not row:
-            raise ValueError(t('目标图库已改变，无法安全继续'))
-        return cls(name,row[0],row[1])
-
-    def still_present(self,index,node_id):
-        with index.connect(search=False) as db:
-            return bool(db.execute("""SELECT 1 FROM nodes,library_meta
-                                    WHERE id=? AND key='library_id' AND value=?""",
-                                    (node_id,self.library_id)).fetchone())
-
-    def bind(self,index):
-        if self.node_id is not None:
-            if not self.still_present(index,self.node_id):
-                raise ValueError(t('目标分类已改变，无法安全继续'))
-            return self.node_id
-        # Absent when the user submitted: create at execution, never adopt a
-        # same-name category which appeared while this import was waiting.
-        return index.create_node(self.name,expected_library=self.library_id)
+from services.resource_import import StableImportDestination as QQImportDestination
 
 
 class QQImportWorker(QThread):
