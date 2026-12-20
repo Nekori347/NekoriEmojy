@@ -7,7 +7,7 @@ from PIL import Image
 
 from fluent_ui.views.gallery_view import GalleryInterface, ImportThread
 from test_storage_single_frame_gif import _make_storage
-from test_phase2_interaction import surface
+from test_phase2_interaction import surface, wait_until
 
 
 def make_view(current_node="__library__"):
@@ -48,7 +48,8 @@ def test_drop_multiple_folders_and_file_as_one_batch(surface, tmp_path, monkeypa
     from services.library_index import ROOT
     view=surface.g
     view.set_node(ROOT)
-    surface.app.processEvents()
+    assert wait_until(lambda: view._location_future is None and view.scroll_area.isEnabled()
+                      and view._view_signature_at_build == view._view_signature())
     monkeypatch.setattr(view,'import_paths_to',Mock())
     viewport=view.scroll_area.viewport()
     point=QPoint(viewport.width()//2,viewport.height()-5)
@@ -62,6 +63,58 @@ def test_drop_multiple_folders_and_file_as_one_batch(surface, tmp_path, monkeypa
     args, kwargs = view.import_paths_to.call_args
     assert [os.path.normpath(p) for p in args[0]] == [*map(str, folders), str(loose)]
     assert args[1] == '__library__'
+
+
+def test_folder_drop_does_not_use_previous_category_while_new_scope_is_loading(surface, tmp_path, monkeypatch):
+    from threading import Event
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QApplication
+    from services.library_index import ROOT
+
+    view = surface.g
+    assert view.current_node == surface.parent
+    assert view._entries and any(e['_parent'] == surface.parent for e in view._entries)
+    before = view._view_signature_at_build
+    entered, release = Event(), Event()
+    read = view.entry_model.read_location
+
+    def hold(location, scope, expanded, cached):
+        entered.set()
+        assert release.wait(8)
+        return read(location, scope, expanded, cached)
+
+    monkeypatch.setattr(view.entry_model, 'read_location', hold)
+    submit = Mock()
+    monkeypatch.setattr(view, 'import_paths_to', submit)
+    folder = tmp_path / 'A folder to import'
+    folder.mkdir()
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(folder))])
+
+    def deliver():
+        vp = view.scroll_area.viewport()
+        point = QPoint(vp.width() // 2, vp.height() - 5)
+        enter = QDragEnterEvent(point, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(vp, enter)
+        drop = QDropEvent(QPointF(point), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(vp, drop)
+        return drop.isAccepted()
+
+    try:
+        view.set_node(ROOT, force=True)
+        assert entered.wait(3)
+        assert view.current_node == ROOT and view._view_signature_at_build == before
+        assert not view.scroll_area.isEnabled()
+        assert not deliver()
+        submit.assert_not_called()
+    finally:
+        release.set()
+    assert wait_until(lambda: view._location_future is None and view.scroll_area.isEnabled()
+                      and view._view_signature_at_build == view._view_signature())
+    assert deliver()
+    submit.assert_called_once()
+    assert submit.call_args.args[1] == ROOT
 
 
 def test_folder_drop_queues_without_creating_categories_in_gui(surface,tmp_path,monkeypatch):

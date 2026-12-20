@@ -3838,7 +3838,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         this widget: a drag that none of them accepts must not silently become
         a gallery drop measured from a point in another panel.
         """
-        return viewport_rect(self.scroll_area, self).contains(position)
+        # A cold location change deliberately leaves the old projection
+        # visible but inert. Drag events can still reach its viewport or
+        # bubble to this widget; the old rows must not name a drop target.
+        return (self.scroll_area.isEnabled()
+                and viewport_rect(self.scroll_area, self).contains(position))
 
     def _dragged_kind(self, mime):
         """What is travelling, in the contract's terms."""
@@ -4108,8 +4112,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _complete_drop(self, event, position):
         session=getattr(self, '_gallery_drag_session', None)
         try:
+            if not session or not self._over_content(position):
+                event.ignore()
+                return
             target,_rect,_vertical=self._resolve_drop(position,event.mimeData())
-            if session and self._over_content(position) and session.commit(target,
+            if session.commit(target,
                     lambda resolved,block:self._commit_drop_payload(
                         resolved,event.mimeData(),block,self.mapToGlobal(position), sources=session.sources)):
                 event.acceptProposedAction()
