@@ -100,4 +100,3 @@ def test_existing_target_ui_duplicate_skips_refresh_move_updates_source(surface,
     assert not s.g.get_selected_paths()
     assert all(entry.get('path') != path for entry in s.g._entries)
     assert any(entry['id'] == info['id'] for entry in s.storage.index.content(s.other))
-
