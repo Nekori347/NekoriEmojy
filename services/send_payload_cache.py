@@ -7,6 +7,7 @@ from services.resource_identity import file_stamp
 from pathlib import Path
 import re
 import shutil
+import stat
 from threading import RLock
 from time import monotonic, time
 import uuid
@@ -17,6 +18,7 @@ from PySide6.QtGui import QImage, QImageReader
 
 
 EXPORT_GRACE_SECONDS = 600
+_YIELD_RETIREMENT = object()
 
 
 # Bump recipe ids only when output behavior changes. WebP adds no dependency.
@@ -70,7 +72,7 @@ class PayloadCache:
 
     The private derivative is never an offered URL. Exports are independent
     copies, version-checked before reuse, and never overwritten in place.
-    Only finite incremental sweeps are done on the preparation/idle worker.
+    Idle maintenance scans and deletes outside the foreground preparation lock.
     """
 
     def __init__(self, root, *, ttl=7 * 86400, export_grace=EXPORT_GRACE_SECONDS,
@@ -86,10 +88,12 @@ class PayloadCache:
         self._pins = WeakSet()
         self._offers = OrderedDict()
         self._scans = {}
+        self._pending_entries = {}
         self._next_scan = {}
         self._estimate = {}
         self._scanned_size = {}
         self._added_during_scan = {}
+        self._sweeping = False
 
     def _account(self, root, delta):
         self._estimate[root] = max(0, self._estimate.get(root, 0) + delta)
@@ -169,7 +173,7 @@ class PayloadCache:
         image = QImage(str(final)) if pixels is None else pixels
         return offer, pin, image
 
-    def prepare(self, source, mode, encode_gif, *, allow_export_sweep=False):
+    def prepare(self, source, mode, encode_gif):
         source = Path(source)
         version = file_stamp(source)
         if version is None:
@@ -195,72 +199,164 @@ class PayloadCache:
             offer, pin, pixels = self._offer((version, effective), payload, name, pixels)
             if file_stamp(source) != version or file_stamp(offer.path) != offer.stamp:
                 return None
-            self.sweep(allow_exports=allow_export_sweep)
             return offer, pin, pixels, version, effective, fallback
 
-    def sweep(self, *, allow_exports):
-        with self._lock:
-            self._sweep_root(self.derivatives)
-            if allow_exports:
-                self._sweep_root(self.exports)
+    def sweep(self, *, allow_exports, should_yield=lambda: False):
+        """Run one finite, interruptible idle slice; return whether more is due.
 
-    def _sweep_root(self, root):
-        if monotonic() < self._next_scan.get(root, 0):
-            return
+        Only the maintenance worker advances the cursor. Foreground work can
+        update accounting, prepare a derivative, or pin an export while the
+        scanner performs file I/O. No directory traversal or deletion holds
+        the preparation lock.
+        """
+        with self._lock:
+            if self._sweeping:
+                return True
+            self._sweeping = True
         try:
+            more = self._sweep_root(self.derivatives, should_yield)
+            if allow_exports:
+                # Do not short circuit: each owned root gets a bounded slice.
+                more = self._sweep_root(self.exports, should_yield) or more
+            return more
+        finally:
+            with self._lock:
+                self._sweeping = False
+
+    def _claim(self, root, path, stamp, should_yield):
+        """Detach one expired object from the reusable namespace.
+
+        This is the only file-operation boundary shared with preparation.
+        An export's UUID directory is never recreated. Remove its cached offer
+        before releasing the lock so a later sender cannot pin that directory.
+        Derivatives have deterministic names: atomically retire the old file
+        under a unique temporary name before permitting a replacement.
+        """
+        if should_yield():
+            return _YIELD_RETIREMENT
+        with self._lock:
+            if should_yield():
+                return _YIELD_RETIREMENT
+            try:
+                current = path.stat(follow_symlinks=False)
+                if file_stamp(path, current) != stamp:
+                    return None
+                age = time() - current.st_mtime
+                grace = self._grace if root == self.exports else 60
+                over = self._estimate.get(root, 0) > self._budgets[root]
+                if not (age > self._ttl or (age > grace and over)):
+                    return None
+                if root == self.exports:
+                    if any(pin.folder == path for pin in list(self._pins)):
+                        return None
+                    for key, offer in list(self._offers.items()):
+                        if offer.path.parent == path:
+                            del self._offers[key]
+                    return path
+                retired = root / ('.' + uuid.uuid4().hex + '.part')
+                os.rename(path, retired)
+                return retired
+            except OSError:
+                return None
+
+    def _sweep_root(self, root, should_yield):
+        with self._lock:
+            if monotonic() < self._next_scan.get(root, 0):
+                return False
             scan = self._scans.get(root)
+        if should_yield():
+            return True
+        try:
             if scan is None:
-                scan = self._scans[root] = os.scandir(root)
-                self._scanned_size[root] = self._added_during_scan[root] = 0
-            now = time()
+                scan = os.scandir(root)
+                with self._lock:
+                    self._scans[root] = scan
+                    self._scanned_size[root] = self._added_during_scan[root] = 0
             for _ in range(self._scan_batch):
-                entry = next(scan, None)
+                if should_yield():
+                    return True
+                entry = self._pending_entries.pop(root, None)
+                if entry is None:
+                    entry = next(scan, None)
                 if entry is None:
                     scan.close()
-                    self._scans.pop(root)
-                    # New paths might have been created during this cursor. A
-                    # conservative budget estimate may double count until the next sweep.
-                    self._estimate[root] = self._scanned_size.pop(root) + self._added_during_scan.pop(root)
-                    self._next_scan[root] = monotonic() + 60
-                    break
+                    with self._lock:
+                        self._scans.pop(root)
+                        # Additions during a cursor can conservatively double
+                        # count until the next scan, as before.
+                        self._estimate[root] = self._scanned_size.pop(root) + self._added_during_scan.pop(root)
+                        self._next_scan[root] = monotonic() + 60
+                    return False
                 path = Path(entry.path)
                 if root == self.exports:
-                    if not _TOKEN.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+                    if not _TOKEN.fullmatch(entry.name):
                         continue
-                    if getattr(path, 'is_junction', lambda: False)():
+                    # Use fresh Path.stat, not cached Windows DirEntry.stat
+                    # (which leaves device/inode zero), including a resumed
+                    # entry. Never follow a symlink/junction into another tree.
+                    snapshot = path.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(snapshot.st_mode) or getattr(path, 'is_junction', lambda: False)():
                         continue
-                    # Own export directories contain a single file plus at most
-                    # one staged file. Never scan/delete an arbitrary tree.
+                    # Never traverse arbitrary directories; at most one owned
+                    # file and one staged file are allowed here.
                     with os.scandir(path) as children:
                         files = [next(children, None) for _ in range(3)]
                     if files[2] or any(f and not f.is_file(follow_symlinks=False) for f in files):
                         continue
-                    files = [f for f in files if f]
+                    files = [Path(f.path) for f in files if f]
                     size = sum(f.stat(follow_symlinks=False).st_size for f in files)
-                    pinned = any(pin.folder == path for pin in list(self._pins))
                 else:
                     if not (_DERIVATIVE.fullmatch(entry.name) or _TEMPORARY.fullmatch(entry.name)):
                         continue
-                    if not entry.is_file(follow_symlinks=False):
+                    snapshot = path.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(snapshot.st_mode):
                         continue
-                    files, pinned = [entry], False
-                    size = entry.stat(follow_symlinks=False).st_size
-                age = now - entry.stat(follow_symlinks=False).st_mtime
-                over = self._estimate.get(root, 0) > self._budgets[root]
+                    files, size = [path], snapshot.st_size
+                stamp = file_stamp(path, snapshot)
+                age = time() - snapshot.st_mtime
                 grace = self._grace if root == self.exports else 60
-                if not pinned and (age > self._ttl or (age > grace and over)):
+                # Most scan entries are live. Only possible evictions need
+                # the short guarded revalidation; recheck the exact policy
+                # inside _claim before retiring anything.
+                may_expire = age > self._ttl or (age > grace and
+                    self._estimate.get(root, 0) > self._budgets[root])
+                # Do deletion outside the reusable namespace gate.
+                # A foreground preparation that began during the scan wins.
+                claimed = self._claim(root, path, stamp, should_yield) if may_expire else None
+                if claimed is _YIELD_RETIREMENT:
+                    # The scanner already consumed an expired entry. Keep
+                    # exactly this one until the next idle slice instead of
+                    # omitting it from the scan or waiting another minute.
+                    self._pending_entries[root] = entry
+                    return True
+                removed = False
+                if claimed is not None:
                     try:
-                        for file in files:
-                            Path(file.path).unlink(missing_ok=True)
                         if root == self.exports:
-                            path.rmdir()
-                        self._estimate[root] = max(0, self._estimate.get(root, 0) - size)
-                        continue
+                            # No new offer can reference the detached directory.
+                            # Refuse a changed directory rather than deleting its
+                            # now-unrelated contents.
+                            if file_stamp(path) == stamp:
+                                for file in files:
+                                    file.unlink(missing_ok=True)
+                                path.rmdir()
+                                removed = True
+                        else:
+                            claimed.unlink(missing_ok=True)
+                            removed = True
                     except OSError:
-                        pass  # Receiver can still be holding a file.
-                self._scanned_size[root] += size
+                        pass  # A receiver/external process may still hold a file.
+                with self._lock:
+                    if removed:
+                        self._estimate[root] = max(0, self._estimate.get(root, 0) - size)
+                    else:
+                        self._scanned_size[root] += size
+            return True
         except OSError:
-            scan = self._scans.pop(root, None)
             if scan is not None:
                 scan.close()
-            self._next_scan[root] = monotonic() + 60
+            with self._lock:
+                self._scans.pop(root, None)
+                self._pending_entries.pop(root, None)
+                self._next_scan[root] = monotonic() + 60
+            return False

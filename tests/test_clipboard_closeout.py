@@ -69,7 +69,7 @@ def test_previous_process_offer_survives_first_new_publication_then_expires(
 
     def maintain():
         restarted._maintain_payload_cache()
-        t.until(lambda: not restarted._preparations)
+        t.until(lambda: restarted._maintenance_task is None)
 
     try:
         maintain()
@@ -91,4 +91,6 @@ def test_previous_process_offer_survives_first_new_publication_then_expires(
         maintain()
         assert not inherited.exists() and active.exists() and Path(successor[0]).exists()
     finally:
+        restarted._stop_payload_maintenance()
+        restarted._maintenance_pool.waitForDone()
         restarted._prepare_pool.waitForDone()
