@@ -698,7 +698,9 @@ class CategorySidebar(Surface):
         node = self.storage.node(node_id)
         if not node or node_id == ROOT:
             return
-        name, ok = dialogs.prompt_text(self.window(), t("重命名分类"), t("分类名称"), node["name"], ok_text=t('重命名'),code="NODE/RENAME")
+        from fluent_ui.components import browse_focus
+        with browse_focus.modal_edit(self.window()):
+            name, ok = dialogs.prompt_text(self.window(), t("重命名分类"), t("分类名称"), node["name"], ok_text=t('重命名'),code="NODE/RENAME")
         if not ok or not name.strip() or name.strip() == node["name"]:
             return
         try:
@@ -2499,7 +2501,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         editing=isinstance(focus,(QLineEdit,QTextEdit,QPlainTextEdit,QAbstractSpinBox,
                                    QComboBox,QKeySequenceEdit,QAbstractSlider))
         in_content=focus is self or (focus is not None and self.scroll_area.isAncestorOf(focus))
-        can_send=(in_content and self.mode=='normal' and self.config.get('gallery_click_action','select')=='select'
+        can_send=(in_content and self.mode=='normal'
                   and len(self.selected_keys)==1 and len(self.get_selected_paths())==1)
         for key,shortcut in self._view_shortcuts.items():
             shortcut.setEnabled(not editing and (key not in (Qt.Key_Return,Qt.Key_Enter)
@@ -2509,7 +2511,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         bar=self.scroll_area.verticalScrollBar()
         if key==Qt.Key_Home:bar.setValue(bar.minimum())
         elif key==Qt.Key_End:bar.setValue(bar.maximum())
-        elif self.mode=='normal' and self.config.get('gallery_click_action','select')=='select' and len(self.selected_keys)==1:
+        elif self.mode=='normal' and len(self.selected_keys)==1:
             entries = self._selected_entries()
             if len(entries) == 1 and entries[0]['kind'] == 'resource':
                 self._activate_resource_entry(entries[0])
@@ -2901,7 +2903,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.setFocus(Qt.MouseFocusReason)
         if (self.mode != 'manage' and len(self.selected_keys) <= 1
                 and modifiers == Qt.NoModifier
-                and self.config.get('gallery_click_action', 'select') == 'send'):
+                and self._quick_click_mode()):
             # A resource context menu selects its target. A leftover single
             # selection must not silently disable the configured send action.
             # Modifiers, management and multiple selections still select only.
@@ -2911,6 +2913,12 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self.use_resource(image_path, expected=expected)
             return
         self._select_key(image_path,modifiers)
+
+    def _quick_click_mode(self):
+        from services.send_intent import SendIntent, configured_intent
+        intent = configured_intent(self.config)
+        return (intent is SendIntent.QUICK_SEND if intent is not None
+                else self.config.get('gallery_click_action', 'select') == 'send')
 
     def _activate_resource_entry(self, entry, *, index=None, pointer_target=None, expected_binding=None):
         if len(self.selected_keys) <= 1:
@@ -2922,7 +2930,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _resource_double_clicked(self, entry, modifiers, index, *, pointer_target=None, expected_binding=None):
         if self.mode == 'manage':
             return
-        if self.config.get('gallery_click_action', 'select') == 'send' or modifiers:
+        if self._quick_click_mode() or modifiers:
             self._entry_clicked(entry, modifiers, index=index, pointer_target=pointer_target,
                                 expected_binding=expected_binding)
         else:
@@ -2945,7 +2953,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._select_single(key)
         self._last_clicked_key=key
 
-    def _send_to_clipboard(self, image_path, *, expected=None):
+    def _send_to_clipboard(self, image_path, *, expected=None, intent=None):
         def completed(result):
             outcome = getattr(self.send_target_service, 'last_outcome', None)
             if result == SendResult.COPY_FAILED and getattr(outcome, 'reason', None) == 'resource_missing':
@@ -2957,6 +2965,9 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             guard['pointer_target'] = expected[2]
         if expected is not None and len(expected) > 3 and expected[3] is not None:
             guard['expected_binding'] = expected[3]
+        if intent is not None:
+            guard['intent'] = intent
+            guard['source_hwnd'] = int(self.window().winId())
         self.send_target_service.send(image_path, self.clipboard, self.storage,
                                       completed, self.config.get('recent_limit', 30), **guard)
 
@@ -3142,8 +3153,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if not ActionPolicy.enabled('tag_edit', self._action_context(paths)):
             self.show_error(t("无法执行"), t("请先选择表情"))
             return
-        dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
-        if dialog.exec() and dialog.changed_resource_ids:
+        from fluent_ui.components import browse_focus
+        with browse_focus.modal_edit(self.window()):
+            dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
+            accepted = dialog.exec()
+        if accepted and dialog.changed_resource_ids:
             self.refresh_content_incremental(
                 reason="batch_tags", paths=dialog.changed_resource_ids, parents=set())
             self.show_success(t("标签已更新"), quiet=True)
@@ -3380,7 +3394,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         if entry['path'] not in self.selected_keys or mixed:
             self._select_single(entry['path'])
             if mixed:self.feedback_host.toast(t('右键菜单仅操作当前表情。'))
-        self._build_resource_menu(widget).exec(widget.mapToGlobal(position))
+        from fluent_ui.components import browse_focus
+        menu = self._build_resource_menu(widget)
+        browse_focus.prepare_pointer_menu(menu, self.window())
+        menu.exec(widget.mapToGlobal(position))
 
     def show_node_context_menu(self, widget, position):
         self._build_node_context_menu(widget).exec(widget.mapToGlobal(position))
@@ -3424,8 +3441,23 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         single = len(paths) == 1
         context = self._action_context(paths, revalidate=True)
         if self.mode == 'normal' and ActionPolicy.enabled('send', context):
-            expected = widget.entry_id, self.storage.index
-            action(FIF.SEND, '发送表情', lambda: self.use_resource(path, expected=expected))
+            from services.send_intent import SendIntent, configured_intent
+            mode = configured_intent(self.config)
+            index = self.storage.index
+            resource_id = widget.entry_id
+            watch = index.watch_resource_binding(resource_id)
+            binding = (watch, watch.state)
+            # Only quick browsing observes the pointer target before opening this
+            # menu. Copy-only mode never proactively inspects an input target.
+            target = (self.send_target_service.capture_quick_gesture(int(self.window().winId()))
+                      if mode is SendIntent.QUICK_SEND else None)
+            expected = (resource_id, index, target, binding)
+            action(FIF.COPY, '复制表情',
+                   lambda: self.use_resource(path, expected=(resource_id,index,None,binding),
+                                             intent=SendIntent.COPY_ONLY))
+            action(FIF.SEND, '发送表情',
+                   lambda: self.use_resource(path, expected=expected,
+                                             intent=SendIntent.QUICK_SEND))
             menu.addSeparator()
         from fluent_ui.components.category_menu import CategoryTargetMenu
         nodes = self.storage.index.nodes()
@@ -3491,8 +3523,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _open_tag_editor(self, paths):
         if not ActionPolicy.enabled('tag_edit', self._action_context(paths)):
             return
-        dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
-        if dialog.exec() and dialog.changed_resource_ids:
+        from fluent_ui.components import browse_focus
+        with browse_focus.modal_edit(self.window()):
+            dialog = dialogs.TagEditorDialog(self.window(), self.storage, paths)
+            accepted = dialog.exec()
+        if accepted and dialog.changed_resource_ids:
             self.refresh_content_incremental(
                 reason='tag_editor', paths=dialog.changed_resource_ids, parents=set())
 
@@ -4538,7 +4573,6 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.preview_popup.apply_presentation(self.workspace if fixed else None)
 
     def track_active_window(self):
-        self.send_target_service.capture_foreground()
         self._check_inbox()
 
     def _check_inbox(self):
@@ -4714,13 +4748,22 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._last_clicked_key=key
         self._commit_selection_visuals(changed)
 
-    def use_resource(self, path, *, expected=None):
+    def use_resource(self, path, *, expected=None, intent=None):
         if (self.mode == 'manage' or getattr(self.storage, '_library_switching', False)
                 or expected is not None and (expected[1] is not self.storage.index
                                               or self._view_signature_at_build != self._view_signature())):
             return
-        # The sender rechecks the gesture's identity on the preparation worker.
-        if expected is None:
+        # The first ambiguous legacy gesture only opens the mode selector.
+        if self.config.get('send_mode_needs_choice', False):
+            from fluent_ui.components.send_mode_prompt import ensure_send_mode
+            if not ensure_send_mode(self.window()):
+                return
+        from services.send_intent import configured_intent
+        intent = configured_intent(self.config) if intent is None else intent
+        # Preserve the resource identity and press-time binding across the worker.
+        if intent is not None:
+            self._send_to_clipboard(path, expected=expected, intent=intent)
+        elif expected is None:
             self._send_to_clipboard(path)
         else:
             self._send_to_clipboard(path, expected=expected)

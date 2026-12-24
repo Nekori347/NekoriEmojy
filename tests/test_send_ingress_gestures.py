@@ -35,14 +35,27 @@ class ReceiptSender:
     def __init__(self):
         self.calls=[]
         self.bindings=[]
+        self.intents=[]
+        self.target_observations=0
         self.last_outcome=None
     def capture_foreground(self):
         return False
 
+    def capture_quick_gesture(self, hwnd):
+        self.target_observations += 1
+        return None
+    def retire_edit(self, *_):
+        pass
     def send(self,path, unused, storage, complete, limit, **guard):
+        from services.send_intent import SendIntent
         self.bindings.append(guard.pop('expected_binding',None))
+        intent=guard.pop('intent',None)
+        guard.pop('source_hwnd',None)
+        self.intents.append(intent)
         self.calls.append((path, guard))
-        complete(SendResult.SENT)
+        result = SendResult.COPIED_ONLY if intent is SendIntent.COPY_ONLY else SendResult.SENT
+        self.last_outcome = SimpleNamespace(reason='copy_only' if result is SendResult.COPIED_ONLY else 'input_submitted')
+        complete(result)
 
 
 class DeferredRead:
@@ -74,8 +87,9 @@ def session(tmp_path, monkeypatch):
     monkeypatch.setenv('NEKORI_APP_DATA',str(tmp_path/'app'))
     monkeypatch.setenv('NEKORI_LIBRARY',str(tmp_path/'library'))
     config=ConfigService()
-    config.config.update(ocr_auto=False, gallery_click_action='send',
-                         nonactivating_browse=True, preview_delay=60_000, thumbnail_size=145)
+    config.config.update(ocr_auto=False, delivery_mode='quick_send',
+                         send_mode_needs_choice=False, quick_panel_presentation='persistent',
+                         preview_delay=60_000, thumbnail_size=145)
     visual.theme.configure(config)
     i18n_engine.init(config)
     storage=StorageService(config=config)
@@ -166,11 +180,14 @@ def test_gallery_press_cannot_follow_recycled_card(session):
     assert s.sender.calls==[expected]
     qt_second_click(gallery, selected)
     assert s.sender.calls==[expected, expected]
-    s.config.config['gallery_click_action']='select'
+    observations=s.sender.target_observations
+    s.config.config['delivery_mode']='copy_only'
     qt_click(gallery,selected)
     assert len(s.sender.calls)==2 and gallery.get_selected_paths()==[selected.image_path]
     qt_second_click(gallery,selected)
     assert s.sender.calls==[expected, expected, expected]
+    assert [x.value for x in s.sender.intents]==['quick_send','quick_send','copy_only']
+    assert s.sender.target_observations==observations
 
 
 @pytest.mark.parametrize('recent_limit',[30,60])
@@ -363,3 +380,46 @@ def test_plain_scroll_cancels_press_even_without_recycling(session):
     assert card._pressed_resource is None
     QTest.mouseRelease(gallery.windowHandle(),Qt.LeftButton,pos=point)
     assert not s.sender.calls
+
+
+def test_quick_only_copy_entry_never_observes_target(session):
+    s=session
+    s.config.config['delivery_mode']='copy_only'
+    for path in s.paths[:3]:
+        s.storage.add_recent_image(path,30)
+    panel=QuickPanel(s.storage,object(),s.config,send_target_service=s.sender)
+    s.windows.append(panel)
+    panel._search_executor.shutdown(wait=True)
+    reads=panel._search_executor=DeferredRead()
+    panel.show();panel._perform_search();reads.finish()
+    card=viewport_card(panel,panel.scroll_area,panel._all_card_widgets)
+    qt_click(panel,card)
+    assert [x.value for x in s.sender.intents]==['copy_only']
+    assert s.sender.target_observations==0
+    assert panel.isVisible()
+
+
+def test_temporary_quick_panel_waits_for_batch_and_retains_failures(session):
+    from services.send_intent import SendIntent
+    s=session
+    s.config.config['quick_panel_presentation']='temporary'
+    callbacks=[]
+    def send(path,unused,storage,complete,limit,**guard):
+        callbacks.append(complete)
+    s.sender.send=send
+    panel=QuickPanel(s.storage,object(),s.config,send_target_service=s.sender)
+    s.windows.append(panel)
+    panel.show()
+    panel._on_card_clicked(s.paths[0])
+    panel._on_card_clicked(s.paths[1])
+    s.sender.last_outcome=SimpleNamespace(reason='input_submitted')
+    callbacks[0](SendResult.SENT)
+    assert panel.isVisible()
+    callbacks[1](SendResult.SENT)
+    assert not panel.isVisible()
+    panel.show()
+    panel._on_card_clicked(s.paths[0])
+    s.sender.last_outcome=SimpleNamespace(reason='no_target')
+    callbacks[2](SendResult.COPIED_ONLY)
+    assert panel.isVisible()
+    # A real outside press is tested independently with an injected watcher.

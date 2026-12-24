@@ -57,6 +57,12 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             
         self._all_card_widgets = []
         self._pointer_projection = PointerProjectionGate(self)
+        self._presentation_generation = 0
+        self._pending_use_count = 0
+        self._use_batch_failed = False
+        from fluent_ui.components.external_click import ExternalClickWatcher
+        self._external_click = ExternalClickWatcher(self)
+        self._external_click.clicked.connect(self._outside_click, Qt.QueuedConnection)
         self._current_columns = 0
         self._painted_scope = None
         self._cached_query = None
@@ -76,6 +82,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.LAYOUT_SPACING = 8
         
         self._init_ui()
+        browse_focus.watch_editor_exit(self, self.search_box)
         from fluent_ui.components.feedback import FeedbackHost
         from fluent_ui.components.drop_contract import DropFeedback
         self.feedback_host = FeedbackHost(self.bg_widget, self.bg_layout, before=self.scroll_area,
@@ -422,6 +429,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                 card.clicked.connect(send_pointer)
                 card.double_clicked.connect(send_pointer)
                 card.activated.connect(send_card)
+                card.customContextMenuRequested.connect(lambda pos, w=card: self._show_resource_menu(w, pos))
                 card.hover_started.connect(lambda path, w=card: self._on_card_hover_started(w, path))
                 card.hover_ended.connect(lambda w=card: self._on_card_hover_ended(w))
             if n < len(stamps):
@@ -657,11 +665,47 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return capture_drag_completion(self.storage, self.send_target_service, (card.entry_id,),
                                        self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
-    def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None, expected_binding=None):
+    def _show_resource_menu(self, card, pos):
+        if card not in self._all_card_widgets or not self._sync_result_scope():
+            return
+        from services.send_intent import SendIntent, configured_intent
+        from fluent_ui.components.safe_round_menu import SafeRoundMenu
+        from qfluentwidgets import Action
+        from fluent_ui.icons import Icon
+        from services.i18n import translated
+        path, resource_id, index = card.image_path, card.entry_id, card.entry_index
+        watch = index.watch_resource_binding(resource_id)
+        binding = (watch, watch.state)
+        target = (self.send_target_service.capture_quick_gesture(int(self.winId()))
+                  if configured_intent(self.config) is SendIntent.QUICK_SEND else None)
+        menu = SafeRoundMenu(parent=self)
+        for icon, label, intent in ((Icon.COPY,'复制表情',SendIntent.COPY_ONLY),
+                                    (Icon.SEND,'发送表情',SendIntent.QUICK_SEND)):
+            action = translated(Action, icon, label, parent=menu)
+            action.triggered.connect(lambda checked=False, mode=intent:
+                self._on_card_clicked(path, expected=(resource_id,index),
+                    pointer_target=target if mode is SendIntent.QUICK_SEND else None,
+                    expected_binding=binding, intent=mode))
+            menu.addAction(action)
+        browse_focus.prepare_pointer_menu(menu, self)
+        menu_hwnd = int(menu.winId())
+        self._external_click.include(menu_hwnd)
+        menu.aboutToHide.connect(lambda: self._external_click.exclude(menu_hwnd))
+        menu.destroyed.connect(lambda *_: self._external_click.exclude(menu_hwnd))
+        menu.exec(card.mapToGlobal(pos))
+
+    def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None,
+                         expected_binding=None, intent=None):
         if getattr(self.storage, '_library_switching', False):
             return
         if expected is not None and expected[1] is not self.storage.index:
             return
+        from services.send_intent import configured_intent
+        if self.config.get('send_mode_needs_choice', False):
+            from fluent_ui.components.send_mode_prompt import ensure_send_mode
+            if not ensure_send_mode(self):
+                return
+        intent = configured_intent(self.config) if intent is None else intent
         # Ignore acquisition-induced focus loss until the send result is known.
         self._activation_guard = True
         self._activation_guard_timer.stop()
@@ -670,10 +714,20 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             guard['pointer_target'] = pointer_target
         if expected_binding is not None:
             guard['expected_binding'] = expected_binding
+        if intent is not None:
+            guard['intent'] = intent
+            guard['source_hwnd'] = int(self.winId())
+            if not self._pending_use_count:
+                self._use_batch_failed = False
+            self._pending_use_count += 1
+            generation = self._presentation_generation
+            completed = lambda result: self._on_send_finished(result, intent=intent, generation=generation)
+        else:
+            completed = self._on_send_finished
         self.send_target_service.send(path, self.clipboard, self.storage,
-                                      self._on_send_finished, self.config.get('recent_limit', 30), **guard)
+                                      completed, self.config.get('recent_limit', 30), **guard)
 
-    def _on_send_finished(self, result):
+    def _on_send_finished(self, result, *, intent=None, generation=None):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)
         from fluent_ui.components.feedback import feedback_for
         local = feedback_for(self.bg_widget)
@@ -682,6 +736,29 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.send_finished.emit(result)
         if result in (SendResult.SENT, SendResult.COPIED_ONLY):
             self._cached_query = self._cached_results = None
+        if intent is not None:
+            from services.send_intent import SendIntent
+            from fluent_ui.components.send_feedback import show_send_feedback
+            if generation != self._presentation_generation:
+                return  # result belongs to a previous opening, not this panel
+            self._pending_use_count = max(0, self._pending_use_count - 1)
+            successful = (result == SendResult.SENT or
+                          (intent is SendIntent.COPY_ONLY and result == SendResult.COPIED_ONLY
+                           and getattr(self.last_send_outcome, 'reason', None) == 'copy_only'))
+            self._use_batch_failed |= not successful
+            can_hide = (successful and not self._use_batch_failed and not self._pending_use_count
+                        and self._temporary_panel() and self._pointer_projection.active is None
+                        and self.isVisible() and QApplication.activePopupWidget() is None)
+            self._end_activation_guard()
+            if can_hide:
+                local.dismiss()
+                primary = getattr(self, 'feedback_owner', None)
+                show_send_feedback(primary if primary is not None else local,
+                                   result, self.last_send_outcome)
+                self.hide_panel()
+            else:
+                show_send_feedback(local, result, self.last_send_outcome)
+            return
         if result == SendResult.SENT:
             local.dismiss()
             from fluent_ui.components.send_feedback import show_send_feedback
@@ -715,8 +792,28 @@ class QuickPanel(QWidget, CatalogPreviewSource):
     def _end_activation_guard(self):
         self._activation_guard = False
 
+    def _temporary_panel(self):
+        return self.config.get('quick_panel_presentation', 'temporary') == 'temporary'
+
+    def sync_presentation(self):
+        if browse_focus.uses_explicit_intent(self) and self.isVisible() and self._temporary_panel():
+            self._external_click.start(int(self.winId()))
+        else:
+            self._external_click.stop()
+
+    def _outside_click(self, generation):
+        if (generation == self._external_click.generation and self.isVisible()
+                and self._temporary_panel()):
+            self.hide_panel(auto=True)
+
     def show_at_cursor(self, *, search_text=None):
-        if search_text is not None and self.config.get(browse_focus.KEY, False):
+        if browse_focus.uses_explicit_intent(self):
+            self._presentation_generation += 1
+            self._pending_use_count = 0
+            self._use_batch_failed = False
+            if search_text is not None and browse_focus.is_nonactivating(self):
+                browse_focus.start_text_edit(self)
+        elif search_text is not None and self.config.get(browse_focus.KEY, False):
             self.send_target_service.capture_before_edit()
         else:
             self.send_target_service.capture_foreground()
@@ -761,6 +858,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self._activation_guard = True
         self._activation_guard_timer.start(180)
         self.show()
+        self.sync_presentation()
         
         # 延迟触发布局计算，确保窗口已经显示且 viewport 宽度准确
         QTimer.singleShot(0, lambda: self._trigger_responsive_layout(force=True))
@@ -778,6 +876,16 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         if activation is not None:
             return activation
         return super().nativeEvent(kind, message)
+
+    def hideEvent(self, event):
+        if hasattr(self, '_external_click'):
+            self._external_click.stop()
+        if browse_focus.uses_explicit_intent(self):
+            self._presentation_generation += 1
+            self._pending_use_count = 0
+            self._use_batch_failed = False
+            self.send_target_service.retire_edit(int(self.winId()))
+        super().hideEvent(event)
 
     def hide_panel(self, auto=False):
         self._pointer_projection.cancel()
@@ -802,7 +910,9 @@ class QuickPanel(QWidget, CatalogPreviewSource):
 
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange:
-            if self.config.get(browse_focus.KEY, False):
+            if browse_focus.uses_explicit_intent(self):
+                browse_focus.resume_after_edit(self)
+            elif self.config.get(browse_focus.KEY, False):
                 browse_focus.resume_after_edit(self)
             elif not self.isActiveWindow() and not self._activation_guard:
                 self.hide_panel(auto=True)

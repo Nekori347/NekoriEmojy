@@ -24,6 +24,8 @@ def show_send_feedback(host,result,outcome=None):
         else:
             message = t('未执行粘贴，请重新选择。')
         host.notice(t('发送已停止'),message,error=True,details=details)
+    elif outcome and outcome.reason=='copy_only':
+        host.toast(t('表情已复制'), kind='success')
     elif outcome and outcome.reason=='clipboard_changed':
         host.notice(t('发送已停止'),t('剪贴板内容已变化，未向目标窗口粘贴。'),error=True,details=details)
     elif outcome and outcome.reason=='input_maybe_submitted':

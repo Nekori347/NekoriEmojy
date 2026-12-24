@@ -8,6 +8,7 @@ from math import ceil
 from collections import deque
 import uuid, time, logging, sqlite3
 from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from services.send_intent import SendIntent, EditTargetLease
 
 
 class SendResult(str, Enum):
@@ -206,6 +207,10 @@ class _SendRequest:
     preparation_failure: str = ''
     enqueued_at: float = 0
     resource_binding: tuple | None = None
+    intent: SendIntent | None = None
+    edit_lease: EditTargetLease | None = None
+    focus_deadline: float | None = None
+    focus_wait_reason: str = 'activation_timeout'
     held_for_previous: bool = False
     held_payload_checked: bool = False
     payload_identity: tuple | None = None
@@ -298,12 +303,19 @@ class SendTargetService(QObject):
         'Shell_SecondaryTrayWnd', 'CabinetWClass', 'ExploreWClass', 'Windows.UI.Core.CoreWindow'))
 
     def __init__(self, parent=None, *, api=None, injector=None, schedule=None,
-                 experimental_publish_hold_ms=0):
+                 experimental_publish_hold_ms=0, monotonic=None,
+                 edit_lease_seconds=60.0, focus_wait_seconds=1.5):
         super().__init__(parent)
         self.api = api or WindowsTargetAPI()
         self.injector = injector or PasteInjector(self.api)
         self.schedule = schedule or (lambda callback: QTimer.singleShot(10, self, callback))
         self.last_external_hwnd = None
+        self._clock = monotonic or time.monotonic
+        self._edit_lease_seconds = max(0.0, edit_lease_seconds)
+        self._focus_wait_seconds = max(0.0, focus_wait_seconds)
+        self._edit_generation = 0
+        self._edit_lease = None
+        self._claimed_edit = None
         self._target_pid = None
         self._target_focus = None
         self.last_outcome = None
@@ -376,6 +388,126 @@ class SendTargetService(QObject):
             pass
         return PointerTarget(None)
 
+    def _strict_current_target(self):
+        target = self.capture_pointer_target()
+        return target if target.hwnd and target.focus else PointerTarget(None)
+
+    def capture_quick_target(self):
+        """A new direct gesture retires old recovery authority at press time."""
+        self.retire_edit()
+        return self._strict_current_target()
+
+    def capture_quick_gesture(self, source_hwnd):
+        lease = self._edit_lease
+        if (lease is not None and lease.source_hwnd == source_hwnd
+                and self._clock() < lease.expires_at
+                and self.api.foreground() == source_hwnd):
+            return lease
+        return self.capture_quick_target()
+
+    def begin_edit(self, source_hwnd):
+        """Capture one explicit edit session, never the periodic history."""
+        self.retire_edit()
+        try:
+            if not self._own(source_hwnd):
+                return False
+            target = self._strict_current_target()
+            if not target.hwnd:
+                return False
+            self._edit_lease = EditTargetLease(
+                self._edit_generation, source_hwnd, target,
+                self._clock() + self._edit_lease_seconds)
+            return True
+        except (OSError, RuntimeError):
+            return False
+
+    def retire_edit(self, source_hwnd=None):
+        """Revoke the edit authority, not a different surface's authority."""
+        if source_hwnd is not None:
+            lease = self._edit_lease or self._claimed_edit
+            if lease is None or lease.source_hwnd != source_hwnd:
+                return
+            # Our successful foreground handoff can itself cause deactivation.
+            # It is not permission for a later gesture to restore again.
+            active = self._active
+            if (active is not None and active.edit_lease is lease
+                    and active.activation_attempted):
+                try:
+                    if self.api.foreground() in (None, 0, lease.target.hwnd):
+                        self._edit_lease = None
+                        return
+                except (OSError, RuntimeError):
+                    pass
+        self._edit_generation += 1
+        self._edit_lease = self._claimed_edit = None
+
+    def finish_edit(self, source_hwnd):
+        """Explicit end of editing; restore only the original, still-authorized target.
+
+        Never inject and never retry here. A queued claimed send owns its own
+        recovery transaction, so ending the editor cannot steal that handoff.
+        """
+        lease = self._claim_edit(source_hwnd)
+        if lease is None:
+            return False
+        target = lease.target
+        try:
+            if (self.api.foreground() != source_hwnd or
+                    not self.valid(target.hwnd, target.pid)):
+                return False
+            modifiers = getattr(type(self.api), 'modifiers_pressed', None)
+            if modifiers and modifiers(self.api):
+                return False
+            self.api.acquire_foreground(target.hwnd)
+            return self.api.foreground() == target.hwnd
+        except (OSError, RuntimeError):
+            return False
+        finally:
+            self.retire_edit()
+
+    def _claim_edit(self, source_hwnd):
+        lease = self._edit_lease
+        if (lease is not None and source_hwnd == lease.source_hwnd
+                and self._clock() < lease.expires_at
+                and self._own(source_hwnd)
+                and self.api.foreground() == source_hwnd):
+            self._edit_lease = None
+            self._claimed_edit = lease
+            return lease
+        return None
+
+    def _edit_is_current(self, request):
+        lease = request.edit_lease
+        return (lease is None or
+                (lease.generation == self._edit_generation
+                 and (request.restore_from is None or
+                      self._clock() < lease.expires_at)))
+
+    def _bind_explicit_target(self, request, pointer_target, source_hwnd):
+        # COPY_ONLY does not inspect the foreground or a target at all.
+        if request.intent is SendIntent.COPY_ONLY:
+            return
+        if isinstance(pointer_target, EditTargetLease):
+            if self._edit_lease is not pointer_target or self._claim_edit(source_hwnd) is not pointer_target:
+                raise RuntimeError('Edit authority changed during gesture')
+            request.edit_lease = pointer_target
+            request.restore_from = pointer_target.source_hwnd
+            pointer_target = pointer_target.target
+        elif pointer_target is None:
+            lease = self._claim_edit(source_hwnd)
+            if lease is not None:
+                request.edit_lease = lease
+                request.restore_from = lease.source_hwnd
+                pointer_target = lease.target
+            else:
+                pointer_target = self.capture_quick_target()
+        # Direct pointer snapshots have already revoked old edit authority
+        # at press time. Do not revoke a distinct, newer editing session here.
+        # An unknown input at the gesture remains an intentional copy fallback.
+        if pointer_target.hwnd and pointer_target.focus:
+            request.hwnd, request.pid, request.focus = (
+                pointer_target.hwnd, pointer_target.pid, pointer_target.focus)
+
     def capture_before_activation(self):
         """WM_MOUSEACTIVATE runs before Qt takes the foreground from the other app."""
         try:
@@ -415,7 +547,7 @@ class SendTargetService(QObject):
 
     def send(self, path, clipboard, storage, completed, recent_limit=30, *,
              expected_resource_id=None, expected_library=None, pointer_target=None,
-             expected_binding=None):
+             intent=None, source_hwnd=None, expected_binding=None):
         # Freeze the intended external window before file conversion can yield.
         if self._closed:
             completed(SendResult.COPY_FAILED)
@@ -425,7 +557,8 @@ class SendTargetService(QObject):
                                expected_resource_id=expected_resource_id,
                                expected_library=expected_library,
                                availability=getattr(storage, 'availability', None),
-                               used_at=time.time_ns(), enqueued_at=time.monotonic())
+                               used_at=time.time_ns(), enqueued_at=time.monotonic(),
+                               intent=SendIntent(intent) if intent is not None else None)
         if request.expected_library is None and isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
             request.expected_library = storage.index
         if not _library_current(request):
@@ -449,18 +582,21 @@ class SendTargetService(QObject):
             watch = binding(request.expected_library, request.expected_resource_id)
             request.resource_binding = watch, watch.state
         try:
-            if pointer_target is None:
+            if request.intent is not None:
+                self._bind_explicit_target(request, pointer_target, source_hwnd)
+            elif pointer_target is None:
                 self._bind_target(request)
             else:
                 request.hwnd, request.pid, request.focus = (
                     pointer_target.hwnd, pointer_target.pid, pointer_target.focus)
+            if request.intent is not None or pointer_target is not None:
                 target_change = self._prepublication_target_change(request)
                 if target_change:
                     self._finish(request, SendResult.CANCELLED, target_change)
                     return request.identity
         except (OSError, RuntimeError):
             self._forget()
-            if pointer_target is not None:
+            if pointer_target is not None or request.intent is not None:
                 self._finish(request, SendResult.CANCELLED, 'target_changed')
                 return request.identity
         if isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
@@ -600,6 +736,8 @@ class SendTargetService(QObject):
         # never let whether we happened to wait change what we put on clipboard.
         if not request.hwnd:
             return ''
+        if not self._edit_is_current(request):
+            return 'edit_lease_expired'
         if not self.valid(request.hwnd, request.pid):
             return 'target_changed'
         foreground = self.api.foreground()
@@ -609,6 +747,8 @@ class SendTargetService(QObject):
                 if request.focus is not None and request.focus != focus:
                     return 'focus_changed'
                 request.focus = focus
+            elif request.intent is SendIntent.QUICK_SEND and request.edit_lease is None:
+                return 'focus_unavailable'
         elif foreground != request.restore_from or not self._own(foreground):
             return 'foreground_changed'
         return ''
@@ -718,7 +858,7 @@ class SendTargetService(QObject):
                 request.payload_identity, now + self._publish_hold_seconds,
                 request.published_at if request.published_at is not None else now, True)
 
-    def _attempt(self, request, remaining=150):
+    def _attempt(self, request):
         if request.done or self._closed:
             return
         if self._drag_interrupted(request):
@@ -728,11 +868,28 @@ class SendTargetService(QObject):
         def fallback(reason):
             self._finish(request, SendResult.COPIED_ONLY, reason)
 
+        def can_wait(reason='activation_timeout'):
+            # Direct quick sends and copy-only never hold the focus path.
+            if request.intent is SendIntent.QUICK_SEND and request.edit_lease is None:
+                return False
+            request.focus_wait_reason = reason
+            if request.focus_deadline is None:
+                request.focus_deadline = self._clock() + self._focus_wait_seconds
+            return self._clock() < request.focus_deadline
+
         try:
             if not _library_current(request):
                 return fallback('library_changed')
             if not self._still_owned(request):
                 return fallback('clipboard_changed')
+            if request.intent is SendIntent.COPY_ONLY:
+                return fallback('copy_only')
+            if not request.hwnd:
+                return fallback('no_target')
+            if not self._edit_is_current(request):
+                return fallback('edit_lease_expired')
+            if request.focus_deadline is not None and self._clock() >= request.focus_deadline:
+                return fallback(request.focus_wait_reason)
             if not self.valid(request.hwnd, request.pid):
                 if (self.last_external_hwnd, self._target_pid) == (request.hwnd, request.pid):
                     self._forget()
@@ -744,9 +901,9 @@ class SendTargetService(QObject):
             if current == request.hwnd:
                 # Once the target is foreground, this request cannot pull it back.
                 request.restore_from = None
-            elif not current and request.activation_attempted and request.restore_from and remaining:
+            elif not current and request.activation_attempted and request.restore_from and can_wait():
                 # Windows can report no foreground briefly during SetForegroundWindow.
-                self.schedule(lambda: self._attempt(request, remaining - 1))
+                self.schedule(lambda: self._attempt(request))
                 return
             elif not request.restore_from or current != request.restore_from or not self._own(current):
                 return fallback('foreground_changed')
@@ -754,6 +911,11 @@ class SendTargetService(QObject):
             modifiers = getattr(type(self.api), 'modifiers_pressed', None)
             held = bool(modifiers and modifiers(self.api))
             if current != request.hwnd and not held and not request.activation_attempted:
+                # Explicit quick recovery requires the claimed source lease.
+                if request.intent is SendIntent.QUICK_SEND and request.edit_lease is None:
+                    return fallback('foreground_changed')
+                if not can_wait():
+                    return fallback('activation_timeout')
                 request.activation_attempted = True
                 if self.api.foreground() != request.restore_from or not self._own(request.restore_from):
                     return fallback('foreground_changed')
@@ -770,19 +932,20 @@ class SendTargetService(QObject):
                     return fallback('focus_changed')
                 request.focus = focus
             if held or not focus:
-                if remaining:
-                    self.schedule(lambda: self._attempt(request, remaining - 1))
+                reason = ('modifiers_held' if held else
+                          'focus_unavailable' if current == request.hwnd else 'activation_timeout')
+                if can_wait(reason):
+                    self.schedule(lambda: self._attempt(request))
                     return
-                return fallback('modifiers_held' if held else
-                                'focus_unavailable' if current == request.hwnd else 'activation_timeout')
+                return fallback(reason)
 
             if not self._still_owned(request):
                 return fallback('clipboard_changed')
             if not self.valid(request.hwnd, request.pid) or self.api.foreground() != request.hwnd:
                 return fallback('foreground_changed')
             final_focus = self._input_focus(request.hwnd)
-            if not final_focus and remaining:
-                self.schedule(lambda: self._attempt(request, remaining - 1))
+            if not final_focus and can_wait('focus_unavailable'):
+                self.schedule(lambda: self._attempt(request))
                 return
             if final_focus != request.focus:
                 return fallback('focus_changed' if final_focus else 'focus_unavailable')
@@ -900,6 +1063,8 @@ class SendTargetService(QObject):
     def _finish(self,request,result,reason,details=''):
         if request.done:return
         request.done=True
+        if request.edit_lease is not None and self._claimed_edit is request.edit_lease:
+            self._claimed_edit = None
         self._record_usage(request, result, reason)
         request.resource_binding = None
         if self._active is request:

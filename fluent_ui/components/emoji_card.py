@@ -536,9 +536,17 @@ class EmojiCard(QLabel):
         self._double_press = double
         top = self.window()
         service = getattr(top, 'send_target_service', None)
-        capture = getattr(service, 'capture_pointer_target', None)
-        self._pressed_pointer_target = (capture() if getattr(top, '_mouse_browsing', False)
-                                        and callable(capture) else None)
+        from services.send_intent import SendIntent, configured_intent
+        config = getattr(top, 'config', None)
+        intent = configured_intent(config) if config is not None else None
+        if intent is SendIntent.QUICK_SEND:
+            capture = getattr(service, 'capture_quick_gesture', None)
+            self._pressed_pointer_target = capture(int(top.winId())) if callable(capture) else None
+        else:
+            capture = getattr(service, 'capture_pointer_target', None)
+            self._pressed_pointer_target = (
+                capture() if intent is None and getattr(top, '_mouse_browsing', False)
+                and callable(capture) else None)
         self.pointer_held_changed.emit(True)
 
     def mousePressEvent(self, event):
