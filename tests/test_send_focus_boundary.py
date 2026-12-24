@@ -278,21 +278,26 @@ def test_isolated_qt_image_receivers(app, tmp_path, monkeypatch, mode):
         window.deleteLater()
 
 
-def test_mouse_activation_supersedes_timer_before_qt_takes_focus(boundary):
+def test_ordinary_window_activation_does_not_bind_history(boundary):
     import ctypes
     from types import SimpleNamespace
     from fluent_ui.components import browse_focus
-    service, api, clip, _, inject, _, results, send = boundary
+    from services.send_intent import SendIntent
+    service, api, clip, _, inject, _, results, _send = boundary
     msg = browse_focus.wintypes.MSG()
     msg.message = 0x21
     window = SimpleNamespace(send_target_service=service, _mouse_browsing=False)
     api.current, api.focus = 102, 27
     assert browse_focus.native_input(window, ctypes.addressof(msg)) is None
+    # The prior external history remains legacy data, not explicit authority.
+    assert service.last_external_hwnd == 101
     api.current = 201
-    send()
+    storage=Mock();storage.config=None
+    service.send('synthetic.gif',clip,storage,results.append,
+                 intent=SendIntent.QUICK_SEND,source_hwnd=201)
     clip.callback('image', '')
-    assert api.restored == [102] and results == [SendResult.SENT]
-    inject.paste.assert_called_once()
+    assert not api.restored and results == [SendResult.COPIED_ONLY]
+    inject.paste.assert_not_called()
 
 
 @pytest.mark.parametrize('current', [0, 301, 999])

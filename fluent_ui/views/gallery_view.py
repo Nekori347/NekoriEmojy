@@ -2917,8 +2917,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
     def _quick_click_mode(self):
         from services.send_intent import SendIntent, configured_intent
         intent = configured_intent(self.config)
-        return (intent is SendIntent.QUICK_SEND if intent is not None
-                else self.config.get('gallery_click_action', 'select') == 'send')
+        return intent is SendIntent.QUICK_SEND
 
     def _activate_resource_entry(self, entry, *, index=None, pointer_target=None, expected_binding=None):
         if len(self.selected_keys) <= 1:
@@ -4758,15 +4757,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             from fluent_ui.components.send_mode_prompt import ensure_send_mode
             if not ensure_send_mode(self.window()):
                 return
-        from services.send_intent import configured_intent
-        intent = configured_intent(self.config) if intent is None else intent
+        from services.send_intent import SendIntent, configured_intent
+        intent = (configured_intent(self.config) or SendIntent.COPY_ONLY) if intent is None else intent
         # Preserve the resource identity and press-time binding across the worker.
-        if intent is not None:
-            self._send_to_clipboard(path, expected=expected, intent=intent)
-        elif expected is None:
-            self._send_to_clipboard(path)
-        else:
-            self._send_to_clipboard(path, expected=expected)
+        self._send_to_clipboard(path, expected=expected, intent=intent)
 
     def _sort_for_node(self, node_id):
         return self._content_sorts.get(node_id, 'recent_added' if node_id == ROOT else 'manual')

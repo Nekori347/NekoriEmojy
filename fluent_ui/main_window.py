@@ -350,8 +350,6 @@ class MainWindow(NekoriWindow):
     def show_gallery(self, refresh=True):
         """切回主面板；快捷键唤醒时应使用 refresh=False 的轻量路径。"""
         if getattr(self, "_library_switching", False):return
-        if not browse_focus.uses_explicit_intent(self):
-            self.send_target_service.capture_foreground()
         # 通过标题栏关闭后，按钮可能保留 pressed/hover 状态；
         # 每次重新唤醒主面板时统一恢复为正常状态。
         self.clear_transient_button_states()
@@ -499,8 +497,6 @@ class MainWindow(NekoriWindow):
         else:
             # 在面板显示前，记录当前的前台窗口句柄。托盘点击时前台是任务栏 /
             # 外壳，不是用户想发往的目标，因此由调用方关闭捕获。
-            if capture_target and not browse_focus.uses_explicit_intent(self):
-                self.send_target_service.capture_foreground()
             self.quick_panel.show_at_cursor()
 
     def show_quick_panel(self, from_tray=False):

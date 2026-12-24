@@ -700,12 +700,12 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             return
         if expected is not None and expected[1] is not self.storage.index:
             return
-        from services.send_intent import configured_intent
+        from services.send_intent import SendIntent, configured_intent
         if self.config.get('send_mode_needs_choice', False):
             from fluent_ui.components.send_mode_prompt import ensure_send_mode
             if not ensure_send_mode(self):
                 return
-        intent = configured_intent(self.config) if intent is None else intent
+        intent = (configured_intent(self.config) or SendIntent.COPY_ONLY) if intent is None else intent
         # Ignore acquisition-induced focus loss until the send result is known.
         self._activation_guard = True
         self._activation_guard_timer.stop()
@@ -807,16 +807,11 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             self.hide_panel(auto=True)
 
     def show_at_cursor(self, *, search_text=None):
-        if browse_focus.uses_explicit_intent(self):
-            self._presentation_generation += 1
-            self._pending_use_count = 0
-            self._use_batch_failed = False
-            if search_text is not None and browse_focus.is_nonactivating(self):
-                browse_focus.start_text_edit(self)
-        elif search_text is not None and self.config.get(browse_focus.KEY, False):
-            self.send_target_service.capture_before_edit()
-        else:
-            self.send_target_service.capture_foreground()
+        self._presentation_generation += 1
+        self._pending_use_count = 0
+        self._use_batch_failed = False
+        if search_text is not None and browse_focus.is_nonactivating(self):
+            browse_focus.start_text_edit(self)
         # 每次唤醒时读取最新的宽高配置
         w = self.config.get("quick_panel_width", 360)
         h = self.config.get("quick_panel_height", 480)
@@ -910,10 +905,5 @@ class QuickPanel(QWidget, CatalogPreviewSource):
 
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange:
-            if browse_focus.uses_explicit_intent(self):
-                browse_focus.resume_after_edit(self)
-            elif self.config.get(browse_focus.KEY, False):
-                browse_focus.resume_after_edit(self)
-            elif not self.isActiveWindow() and not self._activation_guard:
-                self.hide_panel(auto=True)
+            browse_focus.resume_after_edit(self)
         super().changeEvent(event)

@@ -7,7 +7,10 @@ from PySide6.QtWidgets import QApplication
 def outside_panel_at(x, y, panel_hwnd, internal_windows):
     """Unknown hits are not evidence. Resolve the native root and owner chain."""
     try:
-        import win32gui, win32con
+        import win32gui, win32con, pywintypes
+    except ImportError:
+        return False
+    try:
         hwnd = win32gui.WindowFromPoint((int(x), int(y)))
         if not hwnd:
             return False
@@ -24,7 +27,7 @@ def outside_panel_at(x, y, panel_hwnd, internal_windows):
         # Includes an unrelated top-level window in our own process (main
         # gallery). Internal child/menu/modal windows match the owner chain.
         return True
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, pywintypes.error):
         return False
 
 

@@ -136,8 +136,7 @@ def is_nonactivating(window):
     if config is None:
         return False
     intent = configured_intent(config)
-    return (intent is SendIntent.QUICK_SEND if intent is not None
-            else config.get(KEY, False))
+    return intent is SendIntent.QUICK_SEND
 
 
 def uses_explicit_intent(window):
@@ -169,10 +168,7 @@ def start_text_edit(window):
         return
     sender = getattr(window, 'send_target_service', None)
     if sender is not None:
-        if uses_explicit_intent(window):
-            sender.begin_edit(int(window.winId()))
-        else:
-            sender.capture_before_edit()
+        sender.begin_edit(int(window.winId()))
     set_browsing(window, False)
 
 
@@ -278,9 +274,6 @@ def native_input(window, message):
     if msg.message != 0x21:  # WM_MOUSEACTIVATE
         return None
     if not getattr(window, "_mouse_browsing", False):
-        sender = getattr(window, 'send_target_service', None)
-        if sender is not None and not uses_explicit_intent(window):
-            sender.capture_before_activation()
         return None
     # Let Qt choose the actual receiver before text clicks can request focus.
     # Early activation can reveal a tool button and redirect the original press.
