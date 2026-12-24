@@ -4781,7 +4781,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                 trace.finish('cancelled', 'mode_choice_cancelled')
                 return
         from services.send_intent import SendIntent, configured_intent
-        intent = (configured_intent(self.config) or SendIntent.COPY_ONLY) if intent is None else intent
+        intent = configured_intent(self.config, intent) or SendIntent.COPY_ONLY
         # Preserve the resource identity and press-time binding across the worker.
         with handoff(trace):
             self._send_to_clipboard(path, expected=expected, intent=intent)

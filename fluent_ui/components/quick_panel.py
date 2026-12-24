@@ -718,7 +718,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             if not ensure_send_mode(self):
                 trace.finish('cancelled', 'mode_choice_cancelled')
                 return
-        intent = (configured_intent(self.config) or SendIntent.COPY_ONLY) if intent is None else intent
+        intent = configured_intent(self.config, intent) or SendIntent.COPY_ONLY
         # Ignore acquisition-induced focus loss until the send result is known.
         self._activation_guard = True
         self._activation_guard_timer.stop()

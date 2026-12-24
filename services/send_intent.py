@@ -8,11 +8,15 @@ class SendIntent(str, Enum):
     QUICK_SEND = 'quick_send'
 
 
-def configured_intent(config):
+def configured_intent(config, requested=None):
     """
-    An absent/unknown key deliberately remains legacy until migration is approved.
-    No default/config import is changed by the transport layer.
+    Resolve the configured or explicitly requested mode at gesture admission.
+    A deferred first-use choice is copy-only, including explicit Send menu actions.
     """
+    if config.get('send_mode_needs_choice', False):
+        return SendIntent.COPY_ONLY
+    if requested is not None:
+        return requested
     value = config.get('delivery_mode', None)
     try:
         return SendIntent(value)

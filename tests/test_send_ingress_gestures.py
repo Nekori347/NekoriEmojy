@@ -501,3 +501,55 @@ def test_main_auto_hide_waits_for_pointer_and_visibility_generation(session):
     callbacks[3](SendResult.SENT)
     s.sender.delivery_pending=False
     assert len(hidden)==1 and gallery.isVisible()
+
+
+@pytest.mark.parametrize('surface', ['gallery', 'quick'])
+def test_deferred_mode_applies_to_actual_explicit_send_menu(session, monkeypatch, surface):
+    from fluent_ui.components.safe_round_menu import SafeRoundMenu
+    from services.send_intent import SendIntent
+    s = session
+    s.config.config.update(delivery_mode='copy_only', send_mode_needs_choice=True)
+    s.config._send_mode_deferred = True
+    if surface == 'gallery':
+        host = make_gallery(s)
+    else:
+        for path in s.paths[:4]:
+            s.storage.add_recent_image(path, 30)
+        host = QuickPanel(s.storage, object(), s.config, send_target_service=s.sender)
+        s.windows.append(host)
+        host._search_executor.shutdown(wait=True)
+        reads = host._search_executor = DeferredRead()
+        host.show()
+        host._perform_search()
+        reads.finish()
+    card = viewport_card(host, host.scroll_area, host._all_card_widgets)
+    actions = {}
+    original_add = SafeRoundMenu.addAction
+
+    def add_action(menu, action):
+        actions.setdefault(menu, []).append(action)
+        return original_add(menu, action)
+
+    monkeypatch.setattr(SafeRoundMenu, 'addAction', add_action)
+    # Exercise the actual QAction and connected admission, not a fabricated
+    # sender call. The popup position/OS focus is not part of this regression.
+    monkeypatch.setattr(SafeRoundMenu, '_show_menu',
+                        lambda menu, *_: actions[menu][1].trigger())
+
+    def explicit_send():
+        if surface == 'gallery':
+            menu = host._build_resource_menu(card)
+            actions[menu][1].trigger()
+            menu.deleteLater()
+        else:
+            host._show_resource_menu(card, card.rect().center())
+        QApplication.processEvents()
+
+    explicit_send()
+    assert s.sender.intents == [SendIntent.COPY_ONLY]
+    assert s.sender.target_observations == 0
+    # A later formal preference supersedes the process-only postponement.
+    s.config.config.update(delivery_mode='copy_only', send_mode_needs_choice=False)
+    explicit_send()
+    assert s.sender.intents == [SendIntent.COPY_ONLY, SendIntent.QUICK_SEND]
+    assert len(s.sender.calls)==2
