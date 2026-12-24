@@ -615,6 +615,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return () if executor is None else (executor,)
 
     def shutdown(self):
+        self._external_click.stop()
         self._pointer_projection.clear()
         executors = self.library_read_executors()
         self._search_executor = None

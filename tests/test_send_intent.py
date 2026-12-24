@@ -228,3 +228,20 @@ def test_external_click_watcher_lifetime_and_generation(app):
     assert listeners[0].stopped
     listeners[0].press(202,0,None,True)
     assert len(hits)==1
+
+def test_no_target_press_does_not_revoke_existing_edit_recovery(context):
+    sender, api, _, injector, _, pending, results, send = context
+    assert sender.begin_edit(201)
+    api.current, api.held = 201, True
+    send(SendIntent.QUICK_SEND, source_hwnd=201)
+    assert pending
+    target = sender.capture_quick_gesture(201)
+    assert target.hwnd is None
+    api.held = False
+    pending.pop(0)()
+    assert results == [SendResult.SENT]
+    assert api.restored == [101]
+    send(SendIntent.QUICK_SEND, pointer_target=target)
+    assert results == [SendResult.SENT, SendResult.COPIED_ONLY]
+    assert not pending
+    injector.paste.assert_called_once()

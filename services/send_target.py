@@ -397,8 +397,10 @@ class SendTargetService(QObject):
 
     def capture_quick_target(self):
         """A new direct gesture retires old recovery authority at press time."""
-        self.retire_edit()
-        return self._strict_current_target()
+        target = self._strict_current_target()
+        if target.hwnd:
+            self.retire_edit()
+        return target
 
     def capture_quick_gesture(self, source_hwnd):
         lease = self._edit_lease
@@ -1056,6 +1058,10 @@ class SendTargetService(QObject):
                 QTimer.singleShot(0, self, notify_sound)
         except (OSError, RuntimeError, ValueError) as error:
             self._finish(request, SendResult.COPIED_ONLY, 'input_failed', str(error))
+
+    @property
+    def delivery_pending(self):
+        return bool(self._active or self._queue)
 
     @property
     def busy(self):

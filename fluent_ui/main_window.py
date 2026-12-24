@@ -520,6 +520,11 @@ class MainWindow(NekoriWindow):
         self.show_gallery(refresh=False)
 
     def _hide_after_paste(self):
+        # A completed paste cannot consume another accepted/pressed gesture.
+        # Background usage persistence is deliberately not part of this gate.
+        if (getattr(self.gallery_interface._pointer_projection, 'active', None) is not None
+                or getattr(self.send_target_service, 'delivery_pending', False)):
+            return
         self.clear_transient_button_states()
         self.gallery_interface.preview_controller.cancel()
         self.hide_window_group()

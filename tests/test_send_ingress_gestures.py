@@ -423,3 +423,81 @@ def test_temporary_quick_panel_waits_for_batch_and_retains_failures(session):
     callbacks[2](SendResult.COPIED_ONLY)
     assert panel.isVisible()
     # A real outside press is tested independently with an injected watcher.
+
+@pytest.mark.parametrize('surface',['gallery','quick'])
+def test_editor_focusout_does_not_consume_held_gesture(session, surface):
+    from fluent_ui.components import browse_focus
+    s=session
+    if surface=='gallery':
+        host=make_gallery(s)
+        browse_focus.watch_editor_exit(host, host.search_box)
+    else:
+        for path in s.paths[:4]:s.storage.add_recent_image(path,30)
+        host=QuickPanel(s.storage,object(),s.config,send_target_service=s.sender)
+        s.windows.append(host)
+        host._search_executor.shutdown(wait=True)
+        reads=host._search_executor=DeferredRead()
+        host.show();host._perform_search();reads.finish()
+    events=[]
+    s.sender.finish_edit=lambda *_: events.append('finish-edit')
+    original=s.sender.send
+    def admit(*args,**kwargs):
+        events.append('admit')
+        original(*args,**kwargs)
+    s.sender.send=admit
+    host._mouse_browsing=False
+    host.activateWindow()
+    host.search_box.setFocus(Qt.OtherFocusReason)
+    QTest.qWait(15)
+    assert QApplication.focusWidget() is host.search_box or host.search_box.isAncestorOf(QApplication.focusWidget())
+    card=viewport_card(host, host.scroll_area, host._all_card_widgets)
+    point=host.mapFromGlobal(card.mapToGlobal(card.rect().center()))
+    QTest.mousePress(host.windowHandle(),Qt.LeftButton,pos=point)
+    assert host._pointer_projection.active is card
+    # Offscreen focus dispatch may differ from Windows; reproduce the same
+    # actual Qt StrongFocus transition while the pointer gesture is active.
+    card.setFocus(Qt.MouseFocusReason)
+    assert not host.search_box.hasFocus()
+    QTest.qWait(30)
+    assert events==[] and card._pressed_resource is not None
+    QTest.mouseRelease(host.windowHandle(),Qt.LeftButton,pos=point)
+    assert events and events[0]=='admit'
+    assert len(s.sender.calls)==1
+
+
+def test_main_auto_hide_waits_for_pointer_and_visibility_generation(session):
+    from fluent_ui.main_window import MainWindow
+    s=session
+    gallery=make_gallery(s)
+    s.config.config['hide_main_after_paste']=True
+    callbacks=[]
+    def send(path,unused,storage,complete,limit,**guard):
+        callbacks.append(complete)
+    s.sender.send=send
+    hidden=[]
+    host=SimpleNamespace(gallery_interface=gallery,send_target_service=s.sender,
+                         clear_transient_button_states=lambda:None,
+                         hide_window_group=lambda:(hidden.append(True),gallery.hide()))
+    gallery.hide_after_paste_requested.connect(lambda: MainWindow._hide_after_paste(host))
+    card=viewport_card(gallery,gallery.scroll_area,gallery._all_card_widgets)
+    qt_click(gallery,card)
+    point=gallery.mapFromGlobal(card.mapToGlobal(card.rect().center()))
+    QTest.mousePress(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    assert gallery._pointer_projection.active is card
+    callbacks[0](SendResult.SENT)
+    assert not hidden and gallery.isVisible() and card._pressed_resource is not None
+    QTest.mouseRelease(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    callbacks[1](SendResult.SENT)
+    assert hidden and not gallery.isVisible()
+    gallery.show()
+    card=viewport_card(gallery,gallery.scroll_area,gallery._all_card_widgets)
+    qt_click(gallery,card)
+    gallery.hide();gallery.show()
+    callbacks[2](SendResult.SENT)
+    assert len(hidden)==1 and gallery.isVisible()
+    card=viewport_card(gallery,gallery.scroll_area,gallery._all_card_widgets)
+    qt_click(gallery,card)
+    s.sender.delivery_pending=True
+    callbacks[3](SendResult.SENT)
+    s.sender.delivery_pending=False
+    assert len(hidden)==1 and gallery.isVisible()

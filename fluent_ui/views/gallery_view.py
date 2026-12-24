@@ -959,6 +959,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.last_send_result = None
         from fluent_ui.components.pointer_projection import PointerProjectionGate
         self._pointer_projection = PointerProjectionGate(self)
+        self._send_visibility_epoch = 0
         self.setObjectName("GalleryInterface")
 
         self._view_state_key = os.path.normcase(os.path.abspath(self.storage.library_root))
@@ -2816,6 +2817,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._schedule_responsive_layout()
 
     def hideEvent(self, event):
+        self._send_visibility_epoch += 1
         if hasattr(self, 'renderer') and self._pending_position is None:
             self._pending_position = self._position()
         super().hideEvent(event)
@@ -2960,12 +2962,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._last_clicked_key=key
 
     def _send_to_clipboard(self, image_path, *, expected=None, intent=None):
+        epoch = self._send_visibility_epoch
         def completed(result):
             outcome = getattr(self.send_target_service, 'last_outcome', None)
             if result == SendResult.COPY_FAILED and getattr(outcome, 'reason', None) == 'resource_missing':
                 self._handle_missing_click(image_path)
             else:
-                self._on_send_finished(result)
+                self._on_send_finished(result, allow_hide=epoch == self._send_visibility_epoch)
         guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
         if expected is not None and len(expected) > 2 and expected[2] is not None:
             guard['pointer_target'] = expected[2]
@@ -2977,13 +2980,13 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.send_target_service.send(image_path, self.clipboard, self.storage,
                                       completed, self.config.get('recent_limit', 30), **guard)
 
-    def _on_send_finished(self, result):
+    def _on_send_finished(self, result, *, allow_hide=True):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)
         self.last_send_result = result
         self.send_finished.emit(result)
         from fluent_ui.components.send_feedback import show_send_feedback
         show_send_feedback(self.feedback_host,result,self.last_send_outcome)
-        if result == SendResult.SENT and self.config.get('hide_main_after_paste', False):
+        if allow_hide and result == SendResult.SENT and self.config.get('hide_main_after_paste', False):
             self.hide_after_paste_requested.emit()
 
     def _handle_missing_click(self, image_path):

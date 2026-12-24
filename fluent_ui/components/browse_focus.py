@@ -202,6 +202,24 @@ def watch_editor_exit(window, editor):
                     or getattr(window, '_modal_edit_depth', 0) or editing(QApplication.focusWidget())
                     or QApplication.activePopupWidget() is not None):
                 return
+            from services.drag_activity import drag_activity
+            if drag_activity().operation is not None:
+                # An explicit native drag ends the edit session; never steal
+                # focus from its nested native loop.
+                window.send_target_service.retire_edit(int(window.winId()))
+                set_browsing(window, True)
+                return
+            surface = getattr(window, 'gallery_interface', window)
+            gate = getattr(surface, '_pointer_projection', None)
+            card = getattr(gate, 'active', None)
+            if card is not None:
+                # StrongFocus cards can make the editor lose focus at press.
+                # A release must run its synchronous admission first so the
+                # captured edit lease is not consumed by this idle callback.
+                card.pointer_held_changed.connect(
+                    lambda held: QTimer.singleShot(0, window, finish) if not held else None,
+                    Qt.ConnectionType.SingleShotConnection)
+                return
             end_text_edit(window)
         QTimer.singleShot(0, window, finish)
     app = QApplication.instance()
