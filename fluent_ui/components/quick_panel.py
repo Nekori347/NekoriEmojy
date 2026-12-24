@@ -10,6 +10,7 @@ from fluent_ui.components.controls import SearchLineEdit
 from qfluentwidgets import ScrollArea, isDarkTheme, BodyLabel
 
 from fluent_ui.components.emoji_card import EmojiCard, thumbnail_source_stamp
+from fluent_ui.components.pointer_projection import PointerProjectionGate
 from fluent_ui.components.hover_preview import HoverPreviewPopup
 from fluent_ui.components.hover_preview_controller import CatalogPreviewSource, HoverPreviewController
 from services.send_target import SendTargetService, SendResult
@@ -55,6 +56,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self.resize(w, h)
             
         self._all_card_widgets = []
+        self._pointer_projection = PointerProjectionGate(self)
         self._current_columns = 0
         self._painted_scope = None
         self._cached_query = None
@@ -159,6 +161,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         build_quick(self)
 
     def _on_scroll(self, value):
+        self._pointer_projection.cancel()
         backfill = getattr(self.storage, 'animation_backfill', None)
         if backfill is not None:
             backfill.yield_to_foreground()
@@ -205,6 +208,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         for card in self._all_card_widgets:
             if card.image_path in by_path:
                 status = by_path[card.image_path]
+                card.cancel_pointer_press()
                 card.set_thumbnail_source_stamp(None)
                 affected = True
                 card.setProperty('state', status)
@@ -298,6 +302,9 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         if self._search_executor is None:
             return
         if self._search_future is not None:
+            if self._pointer_projection.active is not None and self._sync_result_scope():
+                self._search_again = True
+                return
             if self._search_key == query_key:
                 self._search_again |= force
                 return
@@ -318,6 +325,11 @@ class QuickPanel(QWidget, CatalogPreviewSource):
 
     def _finish_search(self, query_key, future):
         if self._search_executor is None or future is not self._search_future:
+            return
+        # Only same painted scope can hold a refresh. New queries/libraries
+        # still invalidate old gestures and never borrow this protection.
+        if (self._sync_result_scope() and
+                self._pointer_projection.defer('search', lambda: self._finish_search(query_key, future))):
             return
         self._search_future = None
         again, self._search_again = self._search_again, False
@@ -396,13 +408,15 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                                  animated=animated, library_id=os.path.normcase(str(index.root)),
                                  availability=self.storage.availability, status=record['status'], load_image=False)
                 card.entry_id, card.entry_index = record['id'], index
+                self._pointer_projection.watch(card)
                 card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths)
                 card.installEventFilter(self)
                 def send_card(path, _modifiers=None, *, w=card, pointer=False):
                     if w in self._all_card_widgets and self._sync_result_scope():
                         self._on_card_clicked(
                             path, expected=(w.entry_id, w.entry_index),
-                            pointer_target=w.pointer_send_target() if pointer else None)
+                            pointer_target=w.pointer_send_target() if pointer else None,
+                            expected_binding=w.pointer_send_binding() if pointer else None)
                 def send_pointer(path, mods, *, dispatch=send_card):
                     dispatch(path, mods, pointer=True)
                 card.clicked.connect(send_pointer)
@@ -453,6 +467,9 @@ class QuickPanel(QWidget, CatalogPreviewSource):
 
     def _animation_changed(self, changed):
         if None in changed.values():
+            for card in self._all_card_widgets:
+                if card.entry_id in changed and changed[card.entry_id] is None:
+                    card.cancel_pointer_press()
             # Rebinding can change a card path and the membership of visible
             # results. Refresh the bounded result set once, before enrichment.
             self._cached_query = None
@@ -473,6 +490,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         columns = max(1, available_width // (card_size + self.LAYOUT_SPACING))
         
         if self._current_columns != columns or force:
+            self._pointer_projection.cancel()
             self._current_columns = columns
             self._rearrange_gallery(columns)
 
@@ -496,6 +514,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         self._apply_lazy_loading()
 
     def _apply_thumbnail_size(self, size):
+        self._pointer_projection.cancel()
         # 第一阶段：仅更新尺寸，不判断可见性
         for widget in self._all_card_widgets:
             widget.update_size(size, load_image=False)
@@ -567,6 +586,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         affected = [card for card in self._all_card_widgets
                     if os.path.normcase(card.image_path) in changed]
         for card in affected:
+            card.cancel_pointer_press()
             card.set_thumbnail_source_stamp(None)
         if affected or self.search_box.text().strip():
             self._schedule_projection(recheck_source=bool(affected))
@@ -582,6 +602,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return () if executor is None else (executor,)
 
     def shutdown(self):
+        self._pointer_projection.clear()
         executors = self.library_read_executors()
         self._search_executor = None
         for executor in executors:
@@ -636,7 +657,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return capture_drag_completion(self.storage, self.send_target_service, (card.entry_id,),
                                        self.config.get('recent_limit', 30), card.entry_index, paths=paths)
 
-    def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None):
+    def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None, expected_binding=None):
         if getattr(self.storage, '_library_switching', False):
             return
         if expected is not None and expected[1] is not self.storage.index:
@@ -647,6 +668,8 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
         if pointer_target is not None:
             guard['pointer_target'] = pointer_target
+        if expected_binding is not None:
+            guard['expected_binding'] = expected_binding
         self.send_target_service.send(path, self.clipboard, self.storage,
                                       self._on_send_finished, self.config.get('recent_limit', 30), **guard)
 
@@ -757,6 +780,7 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         return super().nativeEvent(kind, message)
 
     def hide_panel(self, auto=False):
+        self._pointer_projection.cancel()
         self.preview_controller.cancel()
         if auto:
             import time

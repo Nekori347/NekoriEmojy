@@ -955,6 +955,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.config = config_service
         self.send_target_service = send_target_service or SendTargetService(self)
         self.last_send_result = None
+        from fluent_ui.components.pointer_projection import PointerProjectionGate
+        self._pointer_projection = PointerProjectionGate(self)
         self.setObjectName("GalleryInterface")
 
         self._view_state_key = os.path.normcase(os.path.abspath(self.storage.library_root))
@@ -1478,6 +1480,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         thumbnails or relayout the grid. `force=True` is for the paths that
         really do need a rebuild after an external change.
         """
+        self._pointer_projection.cancel()
         self.renderer.loader.animation_backfill.yield_to_foreground()
         if self._resource_lens:
             self._set_resource_lens(None)
@@ -1536,6 +1539,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             if not self._ocr_refresh_timer.isActive():self._ocr_refresh_timer.start()
 
     def _refresh_ocr_results(self):
+        if self._pointer_projection.defer('ocr', self._refresh_ocr_results):
+            return
         paths=list(self._ocr_paths);self._ocr_paths.clear()
         if paths and self.search_keyword.strip():
             self.refresh_content_incremental(reason='ocr',paths=paths,parents=set())
@@ -1716,6 +1721,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def refresh_content_incremental(self, *, reason='', paths=(), parents=None, nodes=None,
                                     counts=None, partial_counts=False):
+        # Structural changes, rebinds, deletion and explicit edits must not
+        # keep a card press alive even if the renderer happens to stay put.
+        if reason != 'ocr':
+            self._pointer_projection.cancel()
         if reason not in {'remove_membership', 'delete_node'}:
             self._request_frequent_read()
         if self._requires_projection():
@@ -1755,6 +1764,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                      getattr(self, '_statistics_executor', None)) if executor is not None)
 
     def stop_location_reads(self):
+        self._pointer_projection.clear()
         writes = getattr(self.storage, 'interactive_writes', None)
         if writes is not None:
             writes.close()
@@ -1852,6 +1862,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self._rendered_location = index, revision, self.current_node
 
     def _cancel_view_gestures(self):
+        self._pointer_projection.cancel()
         self.preview_controller.cancel()
         markers = getattr(self, "new_markers", None)
         if markers is not None:
@@ -1935,6 +1946,21 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         `first_key` names the entry that changed: everything from its row on is
         relaid out, everything above it is reused.
         """
+        signature = self._view_signature()
+        if signature != self._view_signature_at_build:
+            self._pointer_projection.cancel()
+        elif reason in {'recent', 'frequent', 'ocr'}:
+            index = self.storage.index
+            def refresh_after_press():
+                if (self._location_executor is not None and index is self.storage.index
+                        and signature == self._view_signature()):
+                    # Rebuild from current data, not an async snapshot captured
+                    # before a newer revision or explicit action.
+                    self.refresh_content(reason=reason, invalidate=invalidate)
+            if self._pointer_projection.defer('projection', refresh_after_press):
+                return
+        else:
+            self._pointer_projection.cancel()
         if prepared is None and self._requires_projection():
             self._request_projection(dict(reason=reason, anchor=anchor, first_key=first_key,
                                           invalidate=invalidate, location_anchor=location_anchor,
@@ -2657,6 +2683,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
                              availability=self.storage.availability,status=entry.get('status'))
             card.entry_id = entry['id']
             card.entry_index = self.storage.index
+            self._pointer_projection.watch(card)
             card.drag_payload_provider = lambda path, w=card: self._drag_from_entry(w.content_entry, path)
             card.drag_sources_provider = self._resource_sources
             card.drag_identity_provider = self._resource_drag_snapshot
@@ -2664,9 +2691,11 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             card.recycle_requested.connect(self._recycle_drag_completed)
             card.customContextMenuRequested.connect(lambda pos, w=card: self.show_context_menu(w, pos))
             card.clicked.connect(lambda key, mods, w=card: self._entry_clicked(
-                w.content_entry, mods, index=w.entry_index, pointer_target=w.pointer_send_target()))
+                w.content_entry, mods, index=w.entry_index, pointer_target=w.pointer_send_target(),
+                expected_binding=w.pointer_send_binding()))
             card.double_clicked.connect(lambda key, mods, w=card: self._resource_double_clicked(
-                w.content_entry, mods, w.entry_index, pointer_target=w.pointer_send_target()))
+                w.content_entry, mods, w.entry_index, pointer_target=w.pointer_send_target(),
+                expected_binding=w.pointer_send_binding()))
             card.activated.connect(lambda key, w=card: self._activate_resource_entry(w.content_entry, index=w.entry_index))
             card.drag_started.connect(self._show_drag_cancel)
             card._drag_cleanup=self._hide_drag_cancel
@@ -2723,6 +2752,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
 
     def _on_scroll(self, value):
         if not self.renderer.updating:
+            self._pointer_projection.cancel()
             self.renderer.loader.animation_backfill.yield_to_foreground()
             self.renderer.sync(scroll_only=True)
             self._update_back_top()
@@ -2882,21 +2912,23 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             return
         self._select_key(image_path,modifiers)
 
-    def _activate_resource_entry(self, entry, *, index=None, pointer_target=None):
+    def _activate_resource_entry(self, entry, *, index=None, pointer_target=None, expected_binding=None):
         if len(self.selected_keys) <= 1:
             expected = (entry['id'], self.storage.index if index is None else index)
-            if pointer_target is not None:
-                expected += (pointer_target,)
+            if pointer_target is not None or expected_binding is not None:
+                expected += (pointer_target, expected_binding)
             self.use_resource(entry['path'], expected=expected)
 
-    def _resource_double_clicked(self, entry, modifiers, index, *, pointer_target=None):
+    def _resource_double_clicked(self, entry, modifiers, index, *, pointer_target=None, expected_binding=None):
         if self.mode == 'manage':
             return
         if self.config.get('gallery_click_action', 'select') == 'send' or modifiers:
-            self._entry_clicked(entry, modifiers, index=index, pointer_target=pointer_target)
+            self._entry_clicked(entry, modifiers, index=index, pointer_target=pointer_target,
+                                expected_binding=expected_binding)
         else:
             # Select mode: first release selected the card, second release sends once.
-            self._activate_resource_entry(entry, index=index, pointer_target=pointer_target)
+            self._activate_resource_entry(entry, index=index, pointer_target=pointer_target,
+                                          expected_binding=expected_binding)
 
     def _select_key(self,key,modifiers):
         self._explicit_selection=bool(modifiers & (Qt.ControlModifier|Qt.ShiftModifier)) or self.mode=='manage'
@@ -2921,8 +2953,10 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             else:
                 self._on_send_finished(result)
         guard = {} if expected is None else dict(expected_resource_id=expected[0], expected_library=expected[1])
-        if expected is not None and len(expected) > 2:
+        if expected is not None and len(expected) > 2 and expected[2] is not None:
             guard['pointer_target'] = expected[2]
+        if expected is not None and len(expected) > 3 and expected[3] is not None:
+            guard['expected_binding'] = expected[3]
         self.send_target_service.send(image_path, self.clipboard, self.storage,
                                       completed, self.config.get('recent_limit', 30), **guard)
 
@@ -4659,7 +4693,7 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
         self.refresh_content(anchor=anchor, first_key=node_id)
         self._save_view_state()
 
-    def _entry_clicked(self, entry, modifiers, *, index=None, pointer_target=None):
+    def _entry_clicked(self, entry, modifiers, *, index=None, pointer_target=None, expected_binding=None):
         if index is not None and index is not self.storage.index:
             return
         key = self._entry_key(entry)
@@ -4668,8 +4702,8 @@ class GalleryInterface(QWidget, CatalogPreviewSource):
             self._select_key(key, modifiers)
         else:
             expected = (entry['id'], self.storage.index)
-            if pointer_target is not None:
-                expected += (pointer_target,)
+            if pointer_target is not None or expected_binding is not None:
+                expected += (pointer_target, expected_binding)
             self.on_image_clicked(key, modifiers, expected=expected)
 
     def _select_single(self, key):

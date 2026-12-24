@@ -34,11 +34,13 @@ def wait(check):
 class ReceiptSender:
     def __init__(self):
         self.calls=[]
+        self.bindings=[]
         self.last_outcome=None
     def capture_foreground(self):
         return False
 
     def send(self,path, unused, storage, complete, limit, **guard):
+        self.bindings.append(guard.pop('expected_binding',None))
         self.calls.append((path, guard))
         complete(SendResult.SENT)
 
@@ -240,3 +242,124 @@ def test_location_read_failure_does_not_lock_or_relabel_visible_cards(session, m
     assert len(reads.pending)==1
     reads.finish()
     assert gallery.current_node==other and gallery.scroll_area.isEnabled() and not gallery._entries
+
+
+def test_quick_recent_reorder_waits_for_valid_release_and_coalesces(session):
+    s=session
+    for path in s.paths:
+        s.storage.add_recent_image(path,60)
+    s.config.config['recent_limit']=60
+    panel=QuickPanel(s.storage,object(),s.config,send_target_service=s.sender)
+    s.windows.append(panel)
+    panel._search_executor.shutdown(wait=True)
+    reads=panel._search_executor=DeferredRead()
+    panel.show()
+    panel._perform_search()
+    reads.finish()
+    visible=[card for card in panel._all_card_widgets if isinstance(card,EmojiCard) and
+             card.isVisible() and panel.childAt(panel.mapFromGlobal(card.mapToGlobal(card.rect().center()))) is card]
+    A,B,C=visible[:3]
+    old=tuple(panel._all_card_widgets)
+    qt_click(panel,B)
+    point=panel.mapFromGlobal(A.mapToGlobal(A.rect().center()))
+    QTest.mousePress(panel.windowHandle(),Qt.LeftButton,pos=point)
+    assert A._pressed_resource is not None
+    s.storage.add_recent_image(B.image_path,60)
+    reads.finish()
+    assert tuple(panel._all_card_widgets)==old
+    assert A._pressed_resource is not None
+    s.storage.add_recent_image(C.image_path,60)
+    assert not reads.pending  # latest revision is merged while a result is held
+    QTest.mouseRelease(panel.windowHandle(),Qt.LeftButton,pos=point)
+    assert [call[0] for call in s.sender.calls]==[B.image_path,A.image_path]
+    wait(lambda:bool(reads.pending))
+    reads.finish()
+    wait(lambda:panel._search_future is None)
+    while reads.pending: reads.finish()
+    assert panel._all_card_widgets[0] is C
+    assert panel._all_card_widgets.index(A)>0
+    qt_click(panel,A)
+    assert [call[0] for call in s.sender.calls]==[B.image_path,A.image_path,A.image_path]
+
+
+@pytest.mark.parametrize('lens',['recent','frequent'])
+def test_main_usage_reorder_waits_for_release_then_applies(session,lens):
+    s=session
+    from time import time_ns
+    s.config.config.update(recent_limit=60,thumbnail_size=60)
+    for path in s.paths:
+        s.storage.record_resource_usage((s.storage.index.resource(path)['id'],),60,used_at=time_ns())
+    gallery=make_gallery(s)
+    if lens=='recent':
+        gallery.toggle_recent_view(True)
+    else:
+        gallery.toggle_frequent_view(True)
+    wait(lambda:gallery._recent_future is None and gallery._frequent_future is None and
+         gallery._location_future is None and gallery._entries and gallery._loaded_count==gallery._target_load_count)
+    gallery._location_executor.shutdown(wait=True)
+    reads=gallery._location_executor=DeferredRead()
+    visible=[card for card in gallery._all_card_widgets if isinstance(card,EmojiCard) and
+             card.isVisible() and gallery.childAt(gallery.mapFromGlobal(card.mapToGlobal(card.rect().center()))) is card]
+    A,B=visible[:2]
+    old_order=[entry['id'] for entry in gallery._entries]
+    old_rect=A._renderer.geometry()
+    qt_click(gallery,B)
+    point=gallery.mapFromGlobal(A.mapToGlobal(A.rect().center()))
+    QTest.mousePress(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    assert A._pressed_resource is not None
+    s.storage.record_resource_usage((B.entry_id,),60,used_at=time_ns())
+    assert reads.pending
+    while reads.pending: reads.finish()
+    assert [entry['id'] for entry in gallery._entries]==old_order
+    assert A._pressed_resource is not None and A._renderer.geometry()==old_rect
+    QTest.mouseRelease(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    assert [call[0] for call in s.sender.calls]==[B.image_path,A.image_path]
+    wait(lambda:gallery._entries[0]['id']==B.entry_id)
+    wait(lambda:gallery._loaded_count==gallery._target_load_count)
+    assert A._renderer.geometry()!=old_rect
+    qt_click(gallery,A)
+    assert [call[0] for call in s.sender.calls]==[B.image_path,A.image_path,A.image_path]
+
+
+@pytest.mark.parametrize('surface',['gallery','quick'])
+def test_same_identity_resource_version_change_never_commits_old_press(session,surface):
+    s=session
+    if surface=='gallery':
+        window=make_gallery(s)
+    else:
+        for path in s.paths:s.storage.add_recent_image(path,30)
+        window=QuickPanel(s.storage,object(),s.config,send_target_service=s.sender)
+        s.windows.append(window)
+        window.show()
+        window._perform_search()
+        wait(lambda:window._search_future is None and bool(window._all_card_widgets))
+    card=viewport_card(window,window.scroll_area,window._all_card_widgets)
+    identity=card.interaction_identity()
+    point=window.mapFromGlobal(card.mapToGlobal(card.rect().center()))
+    QTest.mousePress(window.windowHandle(),Qt.LeftButton,pos=point)
+    assert card._pressed_resource is not None
+    # Same catalog ID/path and same display position, but a real resource
+    # mutation generation (the storage replacement contract) changed.
+    with s.storage.index.changing_resource_binding(card.entry_id):
+        pass
+    assert card.interaction_identity()==identity
+    QTest.mouseRelease(window.windowHandle(),Qt.LeftButton,pos=point)
+    assert not s.sender.calls
+    qt_click(window,card)
+    assert [call[0] for call in s.sender.calls]==[card.image_path]
+    binding, version=s.sender.bindings[-1]
+    assert binding is s.storage.index.watch_resource_binding(card.entry_id)
+    assert binding.unchanged(version)
+
+
+def test_plain_scroll_cancels_press_even_without_recycling(session):
+    s=session
+    gallery=make_gallery(s)
+    card=viewport_card(gallery,gallery.scroll_area,gallery._all_card_widgets)
+    point=gallery.mapFromGlobal(card.mapToGlobal(card.rect().center()))
+    QTest.mousePress(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    assert card._pressed_resource is not None
+    gallery.scroll_area.verticalScrollBar().setValue(1)
+    assert card._pressed_resource is None
+    QTest.mouseRelease(gallery.windowHandle(),Qt.LeftButton,pos=point)
+    assert not s.sender.calls
