@@ -2,6 +2,7 @@ import os
 import json
 from services.acrylic_policy import default_acrylic
 from services.send_format import FORMAT_KEY, send_format_changes
+from services.send_mode_preferences import LEGACY_KEYS, migrated_send_preferences
 
 class ConfigService:
     def __init__(self, app_dir=None, *, defer_create=False):
@@ -46,7 +47,9 @@ class ConfigService:
             "win10_acrylic_confirmed": False,
             "accent_color": "#FFF500",
             "language": "zh",
-            "nonactivating_browse": False,
+            "delivery_mode": "copy_only",
+            "send_mode_needs_choice": False,
+            "quick_panel_presentation": "temporary",
             "always_on_top": True,   # 默认置顶
             "hide_main_after_paste": False, # 点击发送后自动隐藏主面板
             "preview_delay": 500,    # 悬停预览延迟 (ms)
@@ -57,7 +60,6 @@ class ConfigService:
             "convert_static_to_gif": True, # 发送时将静态图转为1帧GIF以适配聊天软件表情尺寸
             "show_setting_button": True, # 在主面板显示设置按钮
             "show_multi_select_button": True, # 在主面板显示管理模式按钮
-            "gallery_click_action": "select", # 主图库单击资源：select 选择 / send 快速发送
             # 托盘手势 → 动作；三个手势共用同一套动作，右键固定打开菜单
             "tray_left_click": "toggle_main",
             "tray_left_double_click": "toggle_main",
@@ -105,6 +107,9 @@ class ConfigService:
                 config = self.default_config.copy()
                 config.update(loaded)
                 config.update(send_format_changes(loaded))
+                config.update(migrated_send_preferences(loaded, existing_config=True))
+                for legacy in LEGACY_KEYS:
+                    config.pop(legacy, None)
                 if 'tag_panel_horizontal_extent' not in loaded and 'tag_panel_height' in loaded:
                     config['tag_panel_horizontal_extent'] = loaded['tag_panel_height']
                 from services.acrylic_policy import is_windows10

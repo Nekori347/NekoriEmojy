@@ -3,7 +3,7 @@ from threading import BoundedSemaphore
 
 from PySide6.QtWidgets import QLabel, QApplication, QMenu
 from PySide6.QtGui import QCursor, QDrag, QPixmap, QImageReader, QPixmapCache
-from PySide6.QtCore import Qt, Signal, QPoint, QSize, QObject, QRunnable, QThreadPool
+from PySide6.QtCore import Qt, Signal, QPoint, QSize, QObject, QRunnable, QThreadPool, QEvent
 from fluent_ui.components.controls import TransparentToolButton
 from fluent_ui.icons import Icon as FluentIcon
 
@@ -226,6 +226,7 @@ class EmojiCard(QLabel):
     """
     clicked = Signal(str, Qt.KeyboardModifiers)  # 点击信号，传递图片路径和键盘修饰键状态
     activated = Signal(str)  # A deliberate keyboard action.
+    pointer_held_changed = Signal(bool)
     double_clicked = Signal(str, Qt.KeyboardModifiers)
     delete_requested = Signal(object, str) # 请求删除的信号: (Widget实例, 路径)
     selection_changed = Signal(str, bool)  # 选中状态改变信号: (路径, 是否选中)
@@ -242,6 +243,9 @@ class EmojiCard(QLabel):
         self.setFocusPolicy(Qt.StrongFocus)
         self._drag_start_pos = None
         self._pressed_resource = None
+        self._pointer_trace = None
+        self._releasing_trace = None
+        self._trace_source = None
         self._pressed_modifiers = Qt.NoModifier
         self._double_press = False
         self._is_dragging = False
@@ -493,6 +497,7 @@ class EmojiCard(QLabel):
 
     def closeEvent(self, event):
         """卡片销毁前取消异步任务并释放仍由 QLabel 持有的缩略图。"""
+        self.cancel_pointer_press()
         self._cancel_thumbnail_task()
         self._load_request_id += 1
         self.clear()
@@ -503,26 +508,55 @@ class EmojiCard(QLabel):
         return (getattr(self, 'entry_index', None), getattr(self, 'entry_id', None),
                 self.image_path, entry.get('_parent'))
 
-    def cancel_pointer_press(self):
+    def cancel_pointer_press(self, reason='gesture_cancelled'):
         """Retire an uncommitted click without interrupting a native drag."""
+        trace, self._pointer_trace = self._pointer_trace, None
+        if trace is not None:
+            trace.finish('cancelled', reason)
+        held = self._pressed_resource is not None
         self._pressed_resource = None
+        self._pressed_binding = None
         self._pressed_pointer_target = None
         self._drag_start_pos = None
         self._pressed_modifiers = Qt.NoModifier
         self._double_press = False
+        if held:
+            self.pointer_held_changed.emit(False)
+
+    def _press_current(self):
+        if self._pressed_resource is None or self._pressed_resource != self.interaction_identity():
+            return False
+        binding = getattr(self, '_pressed_binding', None)
+        return binding is None or binding[0].unchanged(binding[1])
 
     def _begin_pointer_press(self, event, *, double=False):
         if self._is_dragging:
             return
+        if self._trace_source is not None:
+            from services.send_trace import SendTrace
+            if self._pointer_trace is not None:
+                self._pointer_trace.finish('cancelled', 'superseded')
+            self._pointer_trace = SendTrace(self._trace_source)
+            self._pointer_trace.mark('press')
         self._drag_start_pos = event.position().toPoint()
         self._pressed_resource = self.interaction_identity()
+        index, resource_id = self._pressed_resource[:2]
+        watch = getattr(type(index), 'watch_resource_binding', None)
+        binding = watch(index, resource_id) if callable(watch) and resource_id else None
+        self._pressed_binding = (binding, binding.state) if binding is not None else None
         self._pressed_modifiers = event.modifiers()
         self._double_press = double
         top = self.window()
         service = getattr(top, 'send_target_service', None)
-        capture = getattr(service, 'capture_pointer_target', None)
-        self._pressed_pointer_target = (capture() if getattr(top, '_mouse_browsing', False)
-                                        and callable(capture) else None)
+        from services.send_intent import SendIntent, configured_intent
+        config = getattr(top, 'config', None)
+        intent = configured_intent(config) if config is not None else None
+        if intent is SendIntent.QUICK_SEND:
+            capture = getattr(service, 'capture_quick_gesture', None)
+            self._pressed_pointer_target = capture(int(top.winId())) if callable(capture) else None
+        else:
+            self._pressed_pointer_target = None
+        self.pointer_held_changed.emit(True)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -538,13 +572,13 @@ class EmojiCard(QLabel):
         if not (event.buttons() & Qt.LeftButton) or self._drag_start_pos is None:
             return super().mouseMoveEvent(event)
 
-        if self._pressed_resource != self.interaction_identity():
-            self.cancel_pointer_press()
+        if not self._press_current():
+            self.cancel_pointer_press('resource_changed')
             return super().mouseMoveEvent(event)
         if (event.position().toPoint() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
             return super().mouseMoveEvent(event)
 
-        self.cancel_pointer_press()
+        self.cancel_pointer_press('drag_started')
         self._is_dragging = True
         payload = [self.image_path]
         if self.drag_payload_provider is not None:
@@ -614,30 +648,51 @@ class EmojiCard(QLabel):
     def pointer_send_target(self):
         return getattr(self, '_releasing_pointer_target', None)
 
+    def pointer_send_binding(self):
+        return getattr(self, '_releasing_binding', None)
+
+    def take_pointer_send_trace(self):
+        trace, self._releasing_trace = self._releasing_trace, None
+        return trace
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             target = self._pressed_resource
-            valid = (not self._is_dragging and target is not None
-                     and target == self.interaction_identity()
+            valid = (not self._is_dragging and self._press_current()
                      and self.rect().contains(event.position().toPoint()))
             # Releasing Ctrl/Shift before the mouse must not turn a selection
             # gesture into a send. Reset before invoking callbacks that can relayout.
             modifiers = self._pressed_modifiers | event.modifiers()
             double = self._double_press
             pointer_target = getattr(self, '_pressed_pointer_target', None) if valid else None
+            binding = getattr(self, '_pressed_binding', None) if valid else None
+            trace, self._pointer_trace = self._pointer_trace, None
+            if trace is not None:
+                trace.mark('release')
             self.cancel_pointer_press()
             if valid:
                 previous = self.pointer_send_target()
+                previous_binding = self.pointer_send_binding()
                 self._releasing_pointer_target = pointer_target
+                self._releasing_binding = binding
+                previous_trace, self._releasing_trace = self._releasing_trace, trace
                 try:
                     if double:
                         self.double_clicked.emit(target[2], modifiers)
                     elif self.is_selectable and not modifiers:
+                        if trace is not None:
+                            trace.discard()  # Selection alone is not a send.
                         self.set_selected(not self.is_selected)
                     else:
                         self.clicked.emit(target[2], modifiers)
                 finally:
+                    if self._releasing_trace is not None:
+                        self._releasing_trace.finish('cancelled', 'not_admitted')
+                    self._releasing_trace = previous_trace
                     self._releasing_pointer_target = previous
+                    self._releasing_binding = previous_binding
+            elif trace is not None:
+                trace.finish('cancelled', 'invalid_gesture')
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):
@@ -675,6 +730,11 @@ class EmojiCard(QLabel):
     def leaveEvent(self, event):
         self.set_hovered(False)
         super().leaveEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.UngrabMouse and getattr(self, '_pressed_resource', None) is not None:
+            self.cancel_pointer_press()
+        return super().event(event)
 
     def hideEvent(self,event):
         self.cancel_pointer_press()

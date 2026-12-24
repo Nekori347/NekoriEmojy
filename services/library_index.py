@@ -107,6 +107,10 @@ class LibraryIndex:
                     status TEXT NOT NULL DEFAULT 'normal' CHECK(status IN ('normal','missing')),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                -- Non-unique: the old binary uniqueness contract is retained.
+                -- This exactly matches the shared absolute-path lookup below.
+                CREATE INDEX IF NOT EXISTS resource_relative_path_nocase
+                    ON resources(relative_path COLLATE NOCASE);
                 CREATE TABLE IF NOT EXISTS nodes (
                     id TEXT PRIMARY KEY, parent_id TEXT REFERENCES nodes(id),
                     name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '',
@@ -338,8 +342,38 @@ class LibraryIndex:
                 relative = self.relative_path(value)
             except ValueError:
                 return None
-            row = db.execute("SELECT * FROM resources WHERE relative_path=? COLLATE NOCASE", (relative,)).fetchone()
+            row = db.execute("SELECT * FROM resources WHERE relative_path=? COLLATE NOCASE "
+                             "ORDER BY rowid LIMIT 1", (relative,)).fetchone()
         return row
+
+    def bound_resource_record(self, resource_id, path):
+        """Minimal record for an already identified resource at an action path.
+
+        Keep real-path containment and case semantics. A malformed catalogue
+        with two case-colliding physical paths is not an unambiguous binding.
+        The primary key selects the known row; the matching NOCASE index makes
+        the collision guard a bounded probe instead of a catalogue scan.
+        No cached row survives between action boundaries.
+        """
+        if not Path(path).is_absolute():
+            # Preserve the legacy filename/ID alias contract for non-absolute
+            # callers; normal gallery and quick-panel delivery uses full paths.
+            record = self.resource(path)
+            if record is None or record['id'] != str(resource_id):
+                return None
+            return {key: record[key] for key in ('id', 'relative_path', 'status')}
+        try:
+            relative = self.relative_path(path)
+        except ValueError:
+            return None
+        with self.connect(search=False) as db:
+            row = db.execute(
+                'SELECT r.id,r.relative_path,r.status FROM resources r '
+                'WHERE r.id=? AND r.relative_path=? COLLATE NOCASE '
+                'AND NOT EXISTS (SELECT 1 FROM resources other '
+                'WHERE other.relative_path=r.relative_path COLLATE NOCASE AND other.id<>r.id)',
+                (str(resource_id), relative)).fetchone()
+            return dict(row) if row else None
 
     def resource_by_id(self, resource_id):
         with self.connect() as db:

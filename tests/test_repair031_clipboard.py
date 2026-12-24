@@ -96,6 +96,10 @@ def test_snapshot_retention_pins_live_offer_and_does_not_accumulate_old_versions
     prepared.pop()
     clock[0] += EXPORT_GRACE_SECONDS + 1
     t.clipboard.prepare_image(paths[2], False)
+    # Preparing a successor no longer executes cache retirement on its worker.
+    assert folders[1].exists()
+    t.clipboard._maintain_payload_cache()
+    t.until(lambda: t.clipboard._maintenance_task is None)
     assert Path(prepared[0][0]).read_bytes() == Path(paths[0]).read_bytes()
     assert not folders[1].exists()
 

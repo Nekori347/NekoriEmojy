@@ -2057,5 +2057,22 @@
   "所选表情或图库已变更，请重新核对。": "The selected emote or library changed. Review your selection again.",
   "已核对的表情路径发生变化，请重新核对。": "The reviewed emote’s location changed. Review your selection again.",
   "文件已恢复，本次未删除。请重新确认。": "The file was restored and was not deleted. Review it again before deleting.",
-  "已核对的表情文件发生变化，本次未删除。": "The reviewed emote file changed and was not deleted."
+  "已核对的表情文件发生变化，本次未删除。": "The reviewed emote file changed and was not deleted.",
+  "仅复制": "Copy only",
+  "单击表情直接粘贴到当前输入位置，浏览时保持原有输入焦点。": "Click an emoji to paste it at the current input position, keeping the original input focus while browsing.",
+  "请重试": "Please try again",
+  "发送模式": "Send mode",
+  "仅复制：单击选中，双击或按 Enter 复制；快捷面板单击即可复制。\n快速发送：单击表情粘贴至当前输入位置，浏览时保持原有输入焦点；无可用输入目标时仅复制。\n两种方式均支持拖动表情至聊天窗口。": "Copy only: click to select, double-click or press Enter to copy; click in the quick panel to copy.\nQuick send: click to paste into the current input while maintaining focus during browsing; copies only if no usable target is available.\nDrag an emoji into a chat window in either mode.",
+  "快捷面板驻留": "Quick panel behavior",
+  "临时使用": "Temporary",
+  "保持展开": "Keep open",
+  "临时使用：成功完成操作或点击面板外部时收起。\n保持展开：连续使用，直到主动关闭。": "Temporary: close after successful use or an outside click.\nKeep open: use repeatedly until you close the panel.",
+  "0.3.2 · 表情发送方式已更新": "0.3.2 · Emoji sending has been updated",
+  "新版将快速发送与非聚焦浏览整合，使用表情时可以直接保留聊天输入框的焦点。你此前使用的「单击选中、双击发送」操作已调整，请选择今后使用表情的方式。": "The new version combines quick sending with non-activating browsing, keeping the chat input focused while you use emojis. Your former click-to-select and double-click-to-send behavior has changed. Choose how you would like to use emojis from now on.",
+  "单击选中，双击或按 Enter 复制表情。快捷面板中单击即可复制，由你决定何时粘贴。": "Click to select, double-click or press Enter to copy. In the quick panel, a single click copies; you decide when to paste.",
+  "单击表情即可直接粘贴至当前输入位置，浏览时保持原有输入焦点。没有可用输入目标时仅复制表情。": "Click an emoji to paste directly into the current input. Browsing keeps the original input focused. If there is no usable input target, the emoji is copied only.",
+  "两种方式均支持拖拽，可随时在设置中切换。": "Both modes support drag and drop. Switch between them in Settings at any time.",
+  "选择后请重新执行操作。若选择稍后，本次运行暂时使用仅复制方式，下次启动后首次使用时会再次询问。": "After choosing, perform the action again. If you choose Later, copy only is used for this session. You will be asked again on first use after restarting.",
+  "使用仅复制": "Use copy only",
+  "使用快速发送": "Use quick send"
 }

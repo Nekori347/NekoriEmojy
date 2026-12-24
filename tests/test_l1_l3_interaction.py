@@ -131,7 +131,7 @@ def test_settings_ia_pending_dependency_sync_and_dirty_actions(surface, settings
         c._select_page(i)
         for j in range(len(tabs)):c._show_tab(j)
     assert len(c._page_widgets) == 15
-    assert 'gallery_click_action' in c._all_rows and 'quick_panel_thumbnail_size' in c._all_rows
+    assert 'delivery_mode' in c._all_rows and 'quick_panel_thumbnail_size' in c._all_rows
     assert isinstance(c._all_rows['quick_panel_thumbnail_size'][0].spin, CompactNumberBox)
     c._select_page(1);c._show_tab(1)
     row = c._rows['sidebar_mode'][0]
@@ -144,13 +144,13 @@ def test_settings_ia_pending_dependency_sync_and_dirty_actions(surface, settings
     c.sync_external_preference('sidebar_mode', 'tree')
     assert row.value() == 'tree' and 'sidebar_mode' not in c.pending
     c._select_page(2);c._show_tab(1)
-    row = c._rows['gallery_click_action'][0]
-    row.set_value('send');row.changed.emit()
-    assert surface.config.config['gallery_click_action'] == 'select'
+    row = c._rows['delivery_mode'][0]
+    row.set_value('quick_send');row.changed.emit()
+    assert surface.config.config['delivery_mode'] == 'copy_only'
     c.discard()
-    assert row.value() == 'select'
-    row.set_value('send');row.changed.emit();c.save()
-    assert surface.config.config['gallery_click_action'] == 'send' and not c.pending
+    assert row.value() == 'copy_only'
+    row.set_value('quick_send');row.changed.emit();c.save()
+    assert surface.config.config['delivery_mode'] == 'quick_send' and not c.pending
     # An immediate app icon action is independent of preference discard.
     from services.app_icon import ApplicationIconService
     icons = ApplicationIconService(surface.config)

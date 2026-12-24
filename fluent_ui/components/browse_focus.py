@@ -130,16 +130,131 @@ def set_browsing(window, enabled):
     return enabled
 
 
+def is_nonactivating(window):
+    from services.send_intent import configured_intent, SendIntent
+    config = getattr(window, 'config', None)
+    if config is None:
+        return False
+    intent = configured_intent(config)
+    return intent is SendIntent.QUICK_SEND
+
+
+def uses_explicit_intent(window):
+    from services.send_intent import configured_intent
+    config = getattr(window, 'config', None)
+    return config is not None and configured_intent(config) is not None
+
+
 def prepare(window, *, keyboard=False):
-    return set_browsing(window, not keyboard and window.config.get(KEY, False))
+    return set_browsing(window, not keyboard and is_nonactivating(window))
 
 
 def resume_after_edit(window):
     # Losing keyboard focus finishes the explicit editing exception, not the panel.
+    if getattr(window, '_modal_edit_depth', 0):
+        return
     config = getattr(window, 'config', None)
-    if (config is not None and config.get(KEY, False) and window.isVisible()
+    if (config is not None and is_nonactivating(window) and window.isVisible()
             and not window.isActiveWindow() and not getattr(window, '_mouse_browsing', False)):
+        if uses_explicit_intent(window):
+            sender = getattr(window, 'send_target_service', None)
+            if sender is not None:
+                sender.retire_edit(int(window.winId()))
         set_browsing(window, True)
+
+
+def start_text_edit(window):
+    if not is_nonactivating(window) and not getattr(window, '_mouse_browsing', False):
+        return
+    sender = getattr(window, 'send_target_service', None)
+    if sender is not None:
+        sender.begin_edit(int(window.winId()))
+    set_browsing(window, False)
+
+
+def end_text_edit(window):
+    if not uses_explicit_intent(window) or not is_nonactivating(window):
+        return
+    if getattr(window, '_mouse_browsing', False):
+        return
+    set_browsing(window, True)
+    sender = getattr(window, 'send_target_service', None)
+    if sender is not None:
+        sender.finish_edit(int(window.winId()))
+
+
+def watch_editor_exit(window, editor):
+    """Return to browsing once the explicit text editor has finished."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
+
+    def editing(widget):
+        return widget is not None and (widget is editor or editor.isAncestorOf(widget))
+
+    def changed(old, new):
+        if (not uses_explicit_intent(window) or not editing(old)
+                or editing(new) or not is_nonactivating(window)):
+            return
+        if isinstance(new, (QLineEdit, QTextEdit, QPlainTextEdit)) and new.window() is window:
+            return
+        def finish():
+            if (not window.isVisible() or not window.isActiveWindow()
+                    or getattr(window, '_modal_edit_depth', 0) or editing(QApplication.focusWidget())
+                    or QApplication.activePopupWidget() is not None):
+                return
+            from services.drag_activity import drag_activity
+            if drag_activity().operation is not None:
+                # An explicit native drag ends the edit session; never steal
+                # focus from its nested native loop.
+                window.send_target_service.retire_edit(int(window.winId()))
+                set_browsing(window, True)
+                return
+            surface = getattr(window, 'gallery_interface', window)
+            gate = getattr(surface, '_pointer_projection', None)
+            card = getattr(gate, 'active', None)
+            if card is not None:
+                # StrongFocus cards can make the editor lose focus at press.
+                # A release must run its synchronous admission first so the
+                # captured edit lease is not consumed by this idle callback.
+                card.pointer_held_changed.connect(
+                    lambda held: QTimer.singleShot(0, window, finish) if not held else None,
+                    Qt.ConnectionType.SingleShotConnection)
+                return
+            end_text_edit(window)
+        QTimer.singleShot(0, window, finish)
+    app = QApplication.instance()
+    app.focusChanged.connect(changed)
+    def detach(*_):
+        try:
+            app.focusChanged.disconnect(changed)
+        except (RuntimeError, TypeError):
+            pass
+    window.destroyed.connect(detach)
+
+
+def modal_edit(window):
+    """A deliberate rename/tag edit may activate; restore browsing on exit."""
+    from contextlib import contextmanager
+    @contextmanager
+    def scope():
+        explicit = uses_explicit_intent(window) and is_nonactivating(window)
+        if explicit:
+            if getattr(window, '_mouse_browsing', False):
+                start_text_edit(window)
+            window._modal_edit_depth = getattr(window, '_modal_edit_depth', 0) + 1
+        try:
+            yield
+        finally:
+            if explicit:
+                window._modal_edit_depth -= 1
+                if not window._modal_edit_depth:
+                    end_text_edit(window)
+    return scope()
+
+
+def prepare_pointer_menu(menu, window):
+    if uses_explicit_intent(window) and getattr(window, '_mouse_browsing', False):
+        set_browsing(menu, True)
 
 
 def claim_text_input(editor, event):
@@ -149,10 +264,7 @@ def claim_text_input(editor, event):
     window = editor.window()
     if not getattr(window, "_mouse_browsing", False):
         return
-    sender = getattr(window, 'send_target_service', None)
-    if sender is not None:
-        sender.capture_before_edit()
-    set_browsing(window, False)
+    start_text_edit(window)
     if not window._mouse_browsing and not window.isActiveWindow():
         window.activateWindow()
 
@@ -180,9 +292,6 @@ def native_input(window, message):
     if msg.message != 0x21:  # WM_MOUSEACTIVATE
         return None
     if not getattr(window, "_mouse_browsing", False):
-        sender = getattr(window, 'send_target_service', None)
-        if sender is not None:
-            sender.capture_before_activation()
         return None
     # Let Qt choose the actual receiver before text clicks can request focus.
     # Early activation can reveal a tool button and redirect the original press.

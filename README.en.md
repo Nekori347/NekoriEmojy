@@ -7,22 +7,22 @@ A local sticker manager for Windows.
 Collect, organize, find, and send stickers. Alongside categories, tags, and search, the aim is to make everyday tasks more direct: drag the stickers you see to organize them, and reach common actions without going through several menus.
 Open Frequent at the top of the gallery to find often-used stickers, or switch to Recent to see what you used last.
 
-## Download v0.3.1
+## Download v0.3.2
 | Windows download | Which one to choose |
 | --- | --- |
-| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-Setup-0.3.1.exe)** | For most users: download and run the installer. |
-| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-0.3.1-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
+| **[Windows installer (recommended)](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.2/NekoriEmojy-Setup-0.3.2.exe)** | For most users: download and run the installer. |
+| [Windows portable package](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.2/NekoriEmojy-0.3.2-Windows-Portable.zip) | Download the ZIP and extract it to use the app. User data is not necessarily stored in the program folder. |
 
 - OCR is optional and can be installed from app settings when needed.
 - Source code and the SHA-256 checksum file are available in the full Release assets.
 
-[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1)
+[View the full Release and all assets](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy main panel: categories, subcategories, category nodes interleaved with stickers, and the tag panel" width="100%">
 </p>
 
-[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
+[**Download the latest version**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2) · [**Report an issue**](https://github.com/Nekori347/NekoriEmojy/issues) · [**Feature overview**](#features)
 
 ---
 
@@ -111,7 +111,7 @@ You do not need to open the full management interface every time.
 - **Paste to import**: copy an image, then add it to the library using the interface button.
 - **Quick panel**: invoke a compact panel through a shortcut to search for stickers or choose recently used ones.
 
-In the main gallery, you can configure a single click to select a sticker or send it directly, according to your preference.
+Choose **Copy only** or **Quick send** in Settings → Interaction → Sending. In Copy only, a click in the main gallery selects a sticker, double-click or Enter copies it, and a single click in the quick panel copies it. In Quick send, every click sends to the current input without taking its focus while browsing; without a usable target, the sticker is copied to the clipboard. Choose Temporary or Keep open independently for the quick panel.
 
 Sending still depends on how the target application accepts images and on the current window state in Windows. For incompatible targets, use ordinary copy and paste or another conventional method.
 
@@ -271,7 +271,7 @@ This compatibility feature is primarily intended to reduce repeated importing an
 <a id="download"></a>
 ## Download and use
 
-Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1).
+Get the latest version from [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2).
 
 Two options are currently prepared for Windows x64:
 

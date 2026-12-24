@@ -7,22 +7,22 @@
 用于收藏、整理、查找和发送表情。除了分类、标签和搜索，也尝试让日常操作更直接一些：看到的表情可以拖动整理，常用的操作尽量不用绕几个菜单才能完成。
 图库顶部的「常用」汇总经常使用的表情，需要回看刚用过的表情时可以切到「最近使用」。
 
-## 下载 v0.3.1
+## 下载 v0.3.2
 | Windows 下载 | 适用方式 |
 | --- | --- |
-| **[Windows 安装版（推荐）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-Setup-0.3.1.exe)** | 适合普通用户，下载安装程序后正常使用。 |
-| [Windows 免安装版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.1/NekoriEmojy-0.3.1-Windows-Portable.zip) | 下载 ZIP，解压后使用；用户数据不一定保存在软件目录。 |
+| **[Windows 安装版（推荐）](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.2/NekoriEmojy-Setup-0.3.2.exe)** | 适合普通用户，下载安装程序后正常使用。 |
+| [Windows 免安装版](https://github.com/Nekori347/NekoriEmojy/releases/download/v0.3.2/NekoriEmojy-0.3.2-Windows-Portable.zip) | 下载 ZIP，解压后使用；用户数据不一定保存在软件目录。 |
 
 - OCR 为可选组件，可从软件设置中按需安装。
 - 源代码及 SHA-256 校验文件见完整 Release 附件。
 
-[查看完整 Release 与全部附件](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1)
+[查看完整 Release 与全部附件](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2)
 
 <p align="center">
   <img src="docs/media/hero.png" alt="NekoriEmojy 主面板：分类、子分类、混合排列的分类节点与表情，以及标签面板" width="100%">
 </p>
 
-[**下载最新版本**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) · [**问题反馈**](https://github.com/Nekori347/NekoriEmojy/issues) · [**功能速览**](#features)
+[**下载最新版本**](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2) · [**问题反馈**](https://github.com/Nekori347/NekoriEmojy/issues) · [**功能速览**](#features)
 
 ---
 
@@ -111,7 +111,7 @@
 - **一键粘贴导入**：复制图片后，通过界面按钮将它添加到表情库。
 - **快速面板**：通过快捷方式呼出紧凑面板，搜索表情或选择最近使用的内容。
 
-主图库可设置单击表情时执行选择或直接发送，按自己的使用习惯调整。
+在「设置 → 交互 → 发送」中选择「仅复制」或「快速发送」。仅复制时，主图库单击选中、双击或 Enter 复制，快捷面板单击复制；快速发送时，每次点击向当前输入位置发送，并在浏览图库时保留输入焦点。没有可用输入目标时复制到剪贴板。快捷面板可独立选择临时使用或保持展开。
 
 发送方式仍受目标软件的接收方式及 Windows 窗口状态影响；不兼容的目标可以使用复制、粘贴等常规方式。
 
@@ -271,7 +271,7 @@ NekoriEmojy 提供几种不同用途的数据导出方式：
 <a id="download"></a>
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.1) 获取最新版本。
+前往 [GitHub Releases](https://github.com/Nekori347/NekoriEmojy/releases/tag/v0.3.2) 获取最新版本。
 
 目前准备了两种 Windows x64 使用方式：
 

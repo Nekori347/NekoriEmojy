@@ -59,7 +59,8 @@ def test_exact_structure_and_single_ownership(settings):
     assert ownership['hide_main_after_paste']=='发送'
     assert ownership['send_sound_path']==ownership['import_sound_enabled']=='音效'
     page(s,2,1)
-    assert set(c._rows)=={'gallery_click_action','static_send_format','hide_main_after_paste','nonactivating_browse'}
+    assert set(c._rows)=={'delivery_mode','static_send_format','hide_main_after_paste'}
+    assert ownership['quick_panel_presentation']=='快速面板'
     assert [x.title_label.text() for x in c._sections]==['发送行为']
     page(s,1,1)
     assert [r.key for r in c._sections[0].body.findChildren(type(c._rows['thumbnail_size'][0]))]==['thumbnail_size','gallery_node_icon_size']
@@ -242,7 +243,7 @@ def test_static_send_format_three_states_save_and_legacy_import(settings, monkey
     assert stored['convert_static_to_gif'] is False
 
 @pytest.mark.parametrize('key', [
-    'tray_left_click', 'gallery_click_action', 'animation_badge_position',
+    'tray_left_click', 'gallery_click_action', 'delivery_mode', 'quick_panel_presentation', 'animation_badge_position',
     'preview_position', 'tag_panel_placement', 'sidebar_mode', 'tag_sort',
     'sidebar_sort', 'resource_sort', 'gallery_search_scope',
 ])
@@ -290,3 +291,18 @@ def test_settings_import_and_save_normalizes_tray_aliases_and_valid_choices(sett
     assert not s.center.pending
     saved = json.loads((s.tmp/'app'/'config.json').read_bytes())
     assert all(saved[key] == value for key, value in expected.items())
+
+
+def test_migrated_current_copy_choice_is_explicit_and_staged(settings):
+    s=settings; c=s.center
+    s.config.update({'delivery_mode':'copy_only','send_mode_needs_choice':True})
+    page(s,2,1)
+    row=c._rows['delivery_mode'][0]
+    QTest.mouseClick(row.segment.items['copy_only'],Qt.LeftButton)
+    assert c.pending=={'send_mode_needs_choice':False}
+    assert s.config.get('send_mode_needs_choice') is True
+    c.discard()
+    assert s.config.get('send_mode_needs_choice') is True
+    QTest.mouseClick(row.segment.items['copy_only'],Qt.LeftButton)
+    assert c.save()
+    assert ConfigService(s.tmp/'app').get('send_mode_needs_choice') is False

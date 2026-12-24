@@ -28,12 +28,14 @@ from fluent_ui.components.setting_rows import (
 from fluent_ui.theme import THEMES
 from services.autostart import AutostartService
 from services.send_format import FORMAT_KEY, MODES, configured_send_format, send_format_changes
+from services.send_mode_preferences import DELIVERY_MODE, NEEDS_CHOICE, PRESENTATION, migrated_send_preferences
 from services.i18n import SUPPORTED_LANGUAGES, i18n_engine, t, bind_text, translated
 
 MODE_CHOICES = {
     'appearance_mode': [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
     'sidebar_mode': [('tree', '分类树'), ('categorized_icons', '分类图标')],
-    'gallery_click_action': [('select', '单击选中'), ('send', '单击发送')],
+    DELIVERY_MODE: [('copy_only', '仅复制'), ('quick_send', '快速发送')],
+    PRESENTATION: [('temporary', '临时使用'), ('persistent', '保持展开')],
     'preview_position': [("fixed", "固定"), ("floating", "浮动")],
 }
 TRAY_IMPORT_KEYS = {
@@ -50,6 +52,20 @@ def _normalize_import_choices(values, payload):
     from fluent_ui.presentation.dock_picker import CORNER_POSITIONS, EDGE_POSITIONS
     from services.resource_sort import ResourceSort
 
+    if "gallery_click_action" in payload and payload["gallery_click_action"] not in ("select", "send"):
+        raise ValueError("gallery_click_action")
+    if "nonactivating_browse" in payload and type(payload["nonactivating_browse"]) is not bool:
+        raise ValueError("nonactivating_browse")
+    if DELIVERY_MODE in payload and payload[DELIVERY_MODE] not in ("copy_only", "quick_send"):
+        raise ValueError(DELIVERY_MODE)
+    if PRESENTATION in payload and payload[PRESENTATION] not in ("temporary", "persistent"):
+        raise ValueError(PRESENTATION)
+    if NEEDS_CHOICE in payload and type(payload[NEEDS_CHOICE]) is not bool:
+        raise ValueError(NEEDS_CHOICE)
+
+    # A standalone internal pending flag is not an instruction to pick a mode.
+    values.pop(NEEDS_CHOICE, None)
+    values.update(migrated_send_preferences(payload))
     options = {key: {value for value, _ in choices} for key, choices in MODE_CHOICES.items()}
     options.update(animation_badge_position={key for key, _ in CORNER_POSITIONS},
                    tag_panel_placement={key for key, _ in EDGE_POSITIONS},
@@ -561,6 +577,10 @@ class SettingsCenter(QWidget):
 
     def _page_quick_panel(self):
         section = self._section("QUICK PANEL")
+        section.add_row(self._track(ModeRow('快捷面板驻留',
+            '临时使用：成功完成操作或点击面板外部时收起。\n保持展开：连续使用，直到主动关闭。',
+            PRESENTATION, self.config.get(PRESENTATION, 'temporary'),
+            MODE_CHOICES[PRESENTATION], self), PRESENTATION, 'temporary'))
         section.add_row(self._track(RangeRow('快速面板缩略图大小', '', 'quick_panel_thumbnail_size',
             self.config.get('quick_panel_thumbnail_size', 72), 40, 200, 6, self), 'quick_panel_thumbnail_size', 72))
         section.add_row(self._track(
@@ -678,10 +698,16 @@ class SettingsCenter(QWidget):
 
     def _page_send(self):
         section = self._section('发送行为')
-        section.add_row(self._track(ModeRow('主面板单击表情',
-            '选择单击表情后的操作；快速面板始终单击发送。',
-            'gallery_click_action', self.config.get('gallery_click_action', 'select'),
-            MODE_CHOICES['gallery_click_action'], self), 'gallery_click_action', 'select'))
+        mode = ModeRow('发送模式',
+            '仅复制：单击选中，双击或按 Enter 复制；快捷面板单击即可复制。\n快速发送：单击表情粘贴至当前输入位置，浏览时保持原有输入焦点；无可用输入目标时仅复制。\n两种方式均支持拖动表情至聊天窗口。',
+            DELIVERY_MODE, self.config.get(DELIVERY_MODE, 'copy_only'),
+            MODE_CHOICES[DELIVERY_MODE], self)
+        section.add_row(self._track(mode, DELIVERY_MODE, 'copy_only',
+                                    lambda: self._stage_mode_choice(mode.value())))
+        # Clicking the currently displayed safe copy-only value is also an
+        # explicit choice for a legacy user who has not chosen yet.
+        for item in mode.segment.items.values():
+            item.clicked.connect(lambda *_: self._stage_mode_choice(mode.value()))
         section.add_row(self._track(ModeRow('静态图发送格式',
             '仅影响静态图通过剪贴板发送；已有动图保留原格式。接收效果由聊天软件决定。',
             FORMAT_KEY, configured_send_format(self.config),
@@ -692,9 +718,12 @@ class SettingsCenter(QWidget):
             'hide_main_after_paste', self.config.get('hide_main_after_paste', False), self),
             'hide_main_after_paste', False))
 
-        section.add_row(self._track(SwitchRow('浏览时保留聊天焦点（实验）',
-            '浏览图库不抢焦点，点击搜索框再输入。快速面板只在手动关闭或再次按快捷键时收起。', 'nonactivating_browse',
-            self.config.get('nonactivating_browse', False), self), 'nonactivating_browse', False))
+    def _stage_mode_choice(self, value):
+        self._stage(DELIVERY_MODE, value)
+        self._stage(NEEDS_CHOICE, False)
+        # The displayed safe mode might not change, while the migration flag
+        # does. Keep its pending indicator aligned to the explicit choice.
+        self._set_dirty(bool(self.pending))
 
     def _page_sounds(self):
         section = self._section('音量')
@@ -1048,7 +1077,8 @@ class SettingsCenter(QWidget):
 
     def _set_dirty(self, dirty):
         self._dirty = bool(dirty)
-        for key,(row,_) in self._all_rows.items():row.set_pending(key in self.pending)
+        for key,(row,_) in self._all_rows.items():
+            row.set_pending(key in self.pending or (key == DELIVERY_MODE and NEEDS_CHOICE in self.pending))
         self.dirty_label.setText(t("未保存的修改") if dirty else "")
         self.dirty_label.setVisible(bool(dirty))
         valid = self._hotkeys_valid(self.pending)
@@ -1326,6 +1356,8 @@ class SettingsCenter(QWidget):
                 continue
             row.set_value(defaults[key])
             self._stage(key, defaults[key])
+            if key == DELIVERY_MODE:
+                self._stage(NEEDS_CHOICE, False)
         self._set_dirty(bool(self.pending))
         self.show_success(t("已恢复本页默认值"), t("点击保存后生效"), quiet=True)
 

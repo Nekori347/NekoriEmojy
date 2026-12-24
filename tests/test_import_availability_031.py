@@ -169,7 +169,17 @@ from test_management_mode import management
 def test_new_card_accepts_click_before_another_file_or_cover_finishes(management,tmp_path,monkeypatch):
     from test_phase2_interaction import wait_until
     from test_management_mode import click_resource
-    view,st,parent,_,_,delivered=management
+    from test_send_ingress_gestures import ReceiptSender
+    from services.send_intent import SendIntent
+    view,st,parent,_,_,_=management
+    # 0.3.2 single-click delivery is controlled by the migrated delivery mode,
+    # not the legacy fixture's post-construction gallery_click_action value.
+    view.config.config.update(delivery_mode='quick_send', send_mode_needs_choice=False)
+    receipt = ReceiptSender()
+    monkeypatch.setattr(view,'send_target_service',receipt)
+    # Observe the real GalleryInterface -> send-service admission boundary,
+    # rather than the old fixture interception before intent/identity routing.
+    monkeypatch.setattr(view,'_send_to_clipboard',type(view)._send_to_clipboard.__get__(view))
     files=sources(tmp_path,2)
     entered, release=Event(),Event()
     real=st.importer.file
@@ -191,7 +201,12 @@ def test_new_card_accepts_click_before_another_file_or_cover_finishes(management
         first=None
         assert wait_until(ready,10)
         click_resource(view,first)
-        assert delivered==[first] and view.imports.requests[job].state=='running'
+        rid = st.index.resource(first)['id']
+        assert receipt.calls == [(first,dict(expected_resource_id=rid,expected_library=st.index))]
+        assert receipt.intents == [SendIntent.QUICK_SEND]
+        binding, generation = receipt.bindings[0]
+        assert binding is st.index.watch_resource_binding(rid) and binding.unchanged(generation)
+        assert view.imports.requests[job].state=='running'
     finally:
         release.set()
         assert wait_until(lambda:view.imports.worker is None,10)

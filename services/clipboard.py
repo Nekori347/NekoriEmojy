@@ -1,5 +1,5 @@
 from PySide6.QtGui import QGuiApplication, QImage, QClipboard
-from PySide6.QtCore import QObject, QMimeData, QUrl, Signal, Slot, QRunnable, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QObject, QMimeData, QUrl, Signal, Slot, QRunnable, QThreadPool, QTimer, QThread, QCoreApplication, Qt
 import os
 import re
 from collections import OrderedDict
@@ -134,10 +134,21 @@ class ClipboardService(QObject):
         self.clipboard.dataChanged.connect(self._clipboard_changed)
         self._preparations={}
         self._prepare_pool=QThreadPool(self);self._prepare_pool.setMaxThreadCount(1)
+        # Cache retirement is independent of the one foreground send worker.
+        # A maintenance task has one finite slice and never takes the send FIFO.
+        self._maintenance_pool = QThreadPool(self)
+        self._maintenance_pool.setMaxThreadCount(1)
+        if hasattr(self._maintenance_pool, 'setThreadPriority'):
+            self._maintenance_pool.setThreadPriority(QThread.LowPriority)
+        self._maintenance_task = None
+        self._maintenance_stopping = False
         self._payload_maintenance = QTimer(self)
-        self._payload_maintenance.setInterval(60_000)
+        self._payload_maintenance.setSingleShot(True)
         self._payload_maintenance.timeout.connect(self._maintain_payload_cache)
-        self._payload_maintenance.start()
+        self._payload_maintenance.start(60_000)
+        application = QCoreApplication.instance()
+        if application is not None:
+            application.aboutToQuit.connect(self._stop_payload_maintenance)
         
         # 确定缓存目录
         from services.app_paths import app_data_dir
@@ -300,9 +311,7 @@ class ClipboardService(QObject):
             if self._payload_cache is None or self._payload_cache.exports.parent != root:
                 self._payload_cache = PayloadCache(root)
             cache = self._payload_cache
-        payload = cache.prepare(
-            image_path, mode, self._convert_static_to_1frame_gif,
-            allow_export_sweep=self._exports_may_be_cleaned())
+        payload = cache.prepare(image_path, mode, self._convert_static_to_1frame_gif)
         if payload is None:
             return _PreparedImage(str(image_path), QImage(), None, None, requested_format=mode)
         offer, pin, image, source_stamp, effective, fallback = payload
@@ -320,31 +329,68 @@ class ClipboardService(QObject):
         deadline = self._export_cleanup_after
         return deadline is not None and monotonic() >= deadline
 
+    def _maintenance_should_yield(self):
+        # Admission lives on the GUI. Reading whether its pending set is
+        # nonempty is sufficient to stop optional work between file entries.
+        return self._maintenance_stopping or bool(self._preparations)
+
     def _maintain_payload_cache(self):
+        if self._maintenance_stopping:
+            return
         self._expire_retired_pins()
         cache = self._payload_cache
-        if cache is None or self._preparations:
+        if cache is None:
+            self._payload_maintenance.start(60_000)
+            return
+        if self._maintenance_task is not None:
+            return
+        if self._maintenance_should_yield():
+            self._payload_maintenance.start(1000)
             return
         allow_exports = self._exports_may_be_cleaned()
-        self._queue_preparation(lambda: cache.sweep(allow_exports=allow_exports),
-                                lambda _data, _error: None)
+        task = _PrepareImage(uuid.uuid4().hex,
+            lambda: cache.sweep(allow_exports=allow_exports,
+                                should_yield=self._maintenance_should_yield))
+        task.signals.finished.connect(self._maintenance_finished, Qt.QueuedConnection)
+        self._maintenance_task = task
+        self._maintenance_pool.start(task)
+
+    @Slot(str, object, str)
+    def _maintenance_finished(self, _identity, more, error):
+        self._maintenance_task = None
+        if not self._maintenance_stopping:
+            # Continue the bounded cursor while idle rather than waiting one
+            # minute per eight entries; never build a maintenance backlog.
+            self._payload_maintenance.start(250 if more and not error else 60_000)
+
+    @Slot()
+    def _stop_payload_maintenance(self):
+        self._maintenance_stopping = True
+        self._payload_maintenance.stop()
 
     def prepare_image_async(self,path,completed, *, availability=None):
         config=self._get_config_service()
         mode = configured_send_format(config)
+        from services.send_trace import worker_phase
+        trace = getattr(availability, 'trace', None)
         def prepare():
-            if availability is not None and not availability.exists(path, revalidate=True):
-                return None
-            data = self.prepare_image(path, mode)
-            verify = getattr(type(availability), 'verify_prepared', None)
-            return data if not verify or verify(availability, path, data) else None
+            with worker_phase(trace, 'prepare_start', 'prepare_done'):
+                if availability is not None and not availability.exists(path, revalidate=True):
+                    return None
+                data = self.prepare_image(path, mode)
+                verify = getattr(type(availability), 'verify_prepared', None)
+                return data if not verify or verify(availability, path, data) else None
         self._queue_preparation(prepare, completed)
 
     def revalidate_prepared_async(self, path, data, completed, *, availability):
         # The clipboard handoff may have waited; verify this resource and its
         # source/output versions off-GUI without re-encoding an existing GIF.
-        self._queue_preparation(
-            lambda: data if availability.verify_prepared(path, data) else None, completed)
+        from services.send_trace import worker_phase
+        trace = getattr(availability, 'trace', None)
+        def revalidate():
+            with worker_phase(trace, 'revalidate_start', 'revalidate_done'):
+                return data if availability.verify_prepared(path, data) else None
+        self._queue_preparation(revalidate, completed)
 
     def _queue_preparation(self, prepare, completed):
         identity = uuid.uuid4().hex
