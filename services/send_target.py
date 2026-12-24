@@ -625,6 +625,13 @@ class SendTargetService(QObject):
             self._finish(request, SendResult.CANCELLED, 'resource_changed')
             return
         try:
+            # A real external copy cannot become this request's verified
+            # generation again. Reject an already-invalid queue head before
+            # spending image decode/encode or blocking the preparation worker.
+            # The same check is repeated on the worker result and at publish.
+            if not self._preparation_current(request):
+                self._finish(request, SendResult.CANCELLED, 'clipboard_changed')
+                return
             prepare=getattr(type(request.clipboard),'prepare_image_async',None)
             if callable(prepare):
                 request.clipboard.prepare_image_async(request.path,
@@ -662,11 +669,8 @@ class SendTargetService(QObject):
                          request.preparation_failure or 'resource_changed')
             return
         try:
-            if request.preparation_ticket is not None:
-                matches=getattr(type(request.clipboard),'delivery_matches',None)
-                same=request.clipboard.delivery_matches(request.preparation_ticket) if callable(matches) else request.clipboard.delivery_revision()==request.preparation_ticket
-                if not same:
-                    self._finish(request,SendResult.CANCELLED,'clipboard_changed');return
+            if not self._preparation_current(request):
+                self._finish(request,SendResult.CANCELLED,'clipboard_changed');return
             if data is None and not error:
                 self._finish(request,SendResult.COPY_FAILED,'resource_missing');return
             if not error:
@@ -840,6 +844,16 @@ class SendTargetService(QObject):
             if (same(previous, waiting) if same else previous == waiting):
                 queued.preparation_ticket = request.clipboard_ticket
         self._attempt(request)
+
+    @staticmethod
+    def _preparation_current(request):
+        ticket = request.preparation_ticket
+        if ticket is None:
+            return True
+        clipboard = request.clipboard
+        matches = getattr(type(clipboard), 'delivery_matches', None)
+        return (matches(clipboard, ticket) if callable(matches) else
+                clipboard.delivery_revision() == ticket)
 
     @staticmethod
     def _still_owned(request):
