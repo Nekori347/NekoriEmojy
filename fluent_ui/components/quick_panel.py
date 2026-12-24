@@ -415,15 +415,20 @@ class QuickPanel(QWidget, CatalogPreviewSource):
                                  animated=animated, library_id=os.path.normcase(str(index.root)),
                                  availability=self.storage.availability, status=record['status'], load_image=False)
                 card.entry_id, card.entry_index = record['id'], index
+                card._trace_source = 'quick_panel'
                 self._pointer_projection.watch(card)
                 card.drag_usage_provider = lambda paths, snapshot, w=card: self._capture_drag_usage(w, paths)
                 card.installEventFilter(self)
                 def send_card(path, _modifiers=None, *, w=card, pointer=False):
+                    trace = w.take_pointer_send_trace() if pointer else None
                     if w in self._all_card_widgets and self._sync_result_scope():
                         self._on_card_clicked(
                             path, expected=(w.entry_id, w.entry_index),
                             pointer_target=w.pointer_send_target() if pointer else None,
-                            expected_binding=w.pointer_send_binding() if pointer else None)
+                            expected_binding=w.pointer_send_binding() if pointer else None,
+                            trace=trace)
+                    elif trace is not None:
+                        trace.finish('cancelled', 'view_changed')
                 def send_pointer(path, mods, *, dispatch=send_card):
                     dispatch(path, mods, pointer=True)
                 card.clicked.connect(send_pointer)
@@ -695,15 +700,22 @@ class QuickPanel(QWidget, CatalogPreviewSource):
         menu.exec(card.mapToGlobal(pos))
 
     def _on_card_clicked(self, path, modifiers=None, *, expected=None, pointer_target=None,
-                         expected_binding=None, intent=None):
+                         expected_binding=None, intent=None, trace=None):
+        from services.send_trace import SendTrace, handoff
+        if trace is None:
+            trace = SendTrace('quick_panel')
+            trace.mark('activation')
         if getattr(self.storage, '_library_switching', False):
+            trace.finish('cancelled', 'library_changed')
             return
         if expected is not None and expected[1] is not self.storage.index:
+            trace.finish('cancelled', 'library_changed')
             return
         from services.send_intent import SendIntent, configured_intent
         if self.config.get('send_mode_needs_choice', False):
             from fluent_ui.components.send_mode_prompt import ensure_send_mode
             if not ensure_send_mode(self):
+                trace.finish('cancelled', 'mode_choice_cancelled')
                 return
         intent = (configured_intent(self.config) or SendIntent.COPY_ONLY) if intent is None else intent
         # Ignore acquisition-induced focus loss until the send result is known.
@@ -724,8 +736,9 @@ class QuickPanel(QWidget, CatalogPreviewSource):
             completed = lambda result: self._on_send_finished(result, intent=intent, generation=generation)
         else:
             completed = self._on_send_finished
-        self.send_target_service.send(path, self.clipboard, self.storage,
-                                      completed, self.config.get('recent_limit', 30), **guard)
+        with handoff(trace):
+            self.send_target_service.send(path, self.clipboard, self.storage,
+                                          completed, self.config.get('recent_limit', 30), **guard)
 
     def _on_send_finished(self, result, *, intent=None, generation=None):
         self.last_send_outcome=getattr(self.send_target_service,'last_outcome',None)

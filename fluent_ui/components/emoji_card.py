@@ -243,6 +243,9 @@ class EmojiCard(QLabel):
         self.setFocusPolicy(Qt.StrongFocus)
         self._drag_start_pos = None
         self._pressed_resource = None
+        self._pointer_trace = None
+        self._releasing_trace = None
+        self._trace_source = None
         self._pressed_modifiers = Qt.NoModifier
         self._double_press = False
         self._is_dragging = False
@@ -505,8 +508,11 @@ class EmojiCard(QLabel):
         return (getattr(self, 'entry_index', None), getattr(self, 'entry_id', None),
                 self.image_path, entry.get('_parent'))
 
-    def cancel_pointer_press(self):
+    def cancel_pointer_press(self, reason='gesture_cancelled'):
         """Retire an uncommitted click without interrupting a native drag."""
+        trace, self._pointer_trace = self._pointer_trace, None
+        if trace is not None:
+            trace.finish('cancelled', reason)
         held = self._pressed_resource is not None
         self._pressed_resource = None
         self._pressed_binding = None
@@ -526,6 +532,12 @@ class EmojiCard(QLabel):
     def _begin_pointer_press(self, event, *, double=False):
         if self._is_dragging:
             return
+        if self._trace_source is not None:
+            from services.send_trace import SendTrace
+            if self._pointer_trace is not None:
+                self._pointer_trace.finish('cancelled', 'superseded')
+            self._pointer_trace = SendTrace(self._trace_source)
+            self._pointer_trace.mark('press')
         self._drag_start_pos = event.position().toPoint()
         self._pressed_resource = self.interaction_identity()
         index, resource_id = self._pressed_resource[:2]
@@ -561,12 +573,12 @@ class EmojiCard(QLabel):
             return super().mouseMoveEvent(event)
 
         if not self._press_current():
-            self.cancel_pointer_press()
+            self.cancel_pointer_press('resource_changed')
             return super().mouseMoveEvent(event)
         if (event.position().toPoint() - self._drag_start_pos).manhattanLength() <= QApplication.startDragDistance():
             return super().mouseMoveEvent(event)
 
-        self.cancel_pointer_press()
+        self.cancel_pointer_press('drag_started')
         self._is_dragging = True
         payload = [self.image_path]
         if self.drag_payload_provider is not None:
@@ -639,6 +651,10 @@ class EmojiCard(QLabel):
     def pointer_send_binding(self):
         return getattr(self, '_releasing_binding', None)
 
+    def take_pointer_send_trace(self):
+        trace, self._releasing_trace = self._releasing_trace, None
+        return trace
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             target = self._pressed_resource
@@ -650,22 +666,33 @@ class EmojiCard(QLabel):
             double = self._double_press
             pointer_target = getattr(self, '_pressed_pointer_target', None) if valid else None
             binding = getattr(self, '_pressed_binding', None) if valid else None
+            trace, self._pointer_trace = self._pointer_trace, None
+            if trace is not None:
+                trace.mark('release')
             self.cancel_pointer_press()
             if valid:
                 previous = self.pointer_send_target()
                 previous_binding = self.pointer_send_binding()
                 self._releasing_pointer_target = pointer_target
                 self._releasing_binding = binding
+                previous_trace, self._releasing_trace = self._releasing_trace, trace
                 try:
                     if double:
                         self.double_clicked.emit(target[2], modifiers)
                     elif self.is_selectable and not modifiers:
+                        if trace is not None:
+                            trace.discard()  # Selection alone is not a send.
                         self.set_selected(not self.is_selected)
                     else:
                         self.clicked.emit(target[2], modifiers)
                 finally:
+                    if self._releasing_trace is not None:
+                        self._releasing_trace.finish('cancelled', 'not_admitted')
+                    self._releasing_trace = previous_trace
                     self._releasing_pointer_target = previous
                     self._releasing_binding = previous_binding
+            elif trace is not None:
+                trace.finish('cancelled', 'invalid_gesture')
         super().mouseReleaseEvent(event)
 
     def enterEvent(self, event):

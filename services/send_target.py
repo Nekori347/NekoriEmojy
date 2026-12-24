@@ -8,6 +8,7 @@ from math import ceil
 from collections import deque
 import uuid, time, logging, sqlite3
 from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from services.send_trace import SendTrace, claim
 from services.send_intent import SendIntent, EditTargetLease
 
 
@@ -217,6 +218,7 @@ class _SendRequest:
     published_at: float | None = None
     inherited_hold_until: float = 0
     drag_generation: int | None = None
+    trace: SendTrace | None = None
 
 
 def _library_current(request):
@@ -235,6 +237,7 @@ class _SendAvailability:
     """Capture the checked resource ID at the existing clipboard worker boundary."""
     def __init__(self, request):
         self.request = request
+        self.trace = request.trace
 
     def exists(self, path, *, revalidate=False):
         request = self.request
@@ -549,16 +552,20 @@ class SendTargetService(QObject):
              expected_resource_id=None, expected_library=None, pointer_target=None,
              intent=None, source_hwnd=None, expected_binding=None):
         # Freeze the intended external window before file conversion can yield.
+        trace = claim() or SendTrace('service')
         if self._closed:
+            trace.finish(SendResult.COPY_FAILED.value, 'service_closed')
             completed(SendResult.COPY_FAILED)
             return None
+        trace.mark('admitted')
         request = _SendRequest(uuid.uuid4().hex, path, clipboard, storage, completed,
                                recent_limit, None, None, time.perf_counter(),
                                expected_resource_id=expected_resource_id,
                                expected_library=expected_library,
                                availability=getattr(storage, 'availability', None),
                                used_at=time.time_ns(), enqueued_at=time.monotonic(),
-                               intent=SendIntent(intent) if intent is not None else None)
+                               intent=SendIntent(intent) if intent is not None else None,
+                               trace=trace)
         if request.expected_library is None and isinstance(getattr(storage, 'library_root', None), (str, os.PathLike)):
             request.expected_library = storage.index
         if not _library_current(request):
@@ -582,6 +589,8 @@ class SendTargetService(QObject):
             watch = binding(request.expected_library, request.expected_resource_id)
             request.resource_binding = watch, watch.state
         try:
+            if request.intent is not SendIntent.COPY_ONLY:
+                trace.mark('target_check')
             if request.intent is not None:
                 self._bind_explicit_target(request, pointer_target, source_hwnd)
             elif pointer_target is None:
@@ -603,6 +612,7 @@ class SendTargetService(QObject):
             request.backup_pressure = storage.index.backup_activity
             request.backup_pressure.operation(request.identity,'正在发送表情',True)
         self._queue.append(request)
+        request.trace.mark('queued')
         try:
             if callable(getattr(type(clipboard), 'delivery_revision', None)):
                 request.preparation_ticket = clipboard.delivery_revision()
@@ -615,8 +625,11 @@ class SendTargetService(QObject):
 
     def _start_next(self):
         if self._closed or self._active is not None or not self._queue:return
-        if self._drag_activity.busy:return
+        if self._drag_activity.busy:
+            self._queue[0].trace.mark('drag_wait')
+            return
         request=self._active=self._queue.popleft()
+        request.trace.mark('dequeued')
         request.drag_generation = self._drag_activity.generation
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
@@ -634,8 +647,9 @@ class SendTargetService(QObject):
                 return
             prepare=getattr(type(request.clipboard),'prepare_image_async',None)
             if callable(prepare):
+                request.trace.mark('prepare_submit')
                 request.clipboard.prepare_image_async(request.path,
-                    lambda data,error:self._prepared(request,data,error), availability=_SendAvailability(request))
+                    lambda data,error:self._prepared_callback(request,data,error), availability=_SendAvailability(request))
             else:
                 if not _SendAvailability(request).exists(request.path,revalidate=True):
                     reason = request.preparation_failure
@@ -645,8 +659,10 @@ class SendTargetService(QObject):
                 if self._drag_interrupted(request) or not self._drag_activity.begin_delivery(request):
                     self._finish(request, SendResult.CANCELLED, 'drag_interrupted')
                     return
+                request.trace.mark('publish', 'legacy_sync')
                 try:
                     accepted = request.clipboard.copy_image_to_clipboard(request.path)
+                    request.trace.mark('publish_done', None if accepted else 'clipboard_failed')
                 finally:
                     self._drag_activity.end_delivery(request)
                 if not accepted:
@@ -654,6 +670,10 @@ class SendTargetService(QObject):
                 self._copied(request)
         except (OSError,RuntimeError,ValueError,TypeError) as error:
             self._finish(request,SendResult.COPY_FAILED,'clipboard_failed',str(error))
+
+    def _prepared_callback(self, request, data, error):
+        request.trace.mark('callback', 'prepare_failed' if error else None)
+        self._prepared(request, data, error)
 
     def _prepared(self,request,data,error):
         from shiboken6 import isValid
@@ -686,6 +706,7 @@ class SendTargetService(QObject):
                 decision, ticket = handoff(request.clipboard, data, request.enqueued_at,
                                            lambda: self._revalidate_prepared(request, data))
                 if decision == 'waiting':
+                    request.trace.mark('hold_wait', 'hold_previous')
                     return
                 if decision == 'unconfirmed':
                     self._finish(request, SendResult.CANCELLED, 'previous_paste_unconfirmed')
@@ -704,7 +725,11 @@ class SendTargetService(QObject):
             if hasattr(data, 'prepublication_target_change'):
                 data.prepublication_target_change = lambda: self._prepublication_target_change(request)
             try:
+                if not error:
+                    request.trace.mark('publish')
                 published = not error and request.clipboard.publish_prepared(data)
+                if not error:
+                    request.trace.mark('publish_done', None if published else 'clipboard_failed')
             finally:
                 self._drag_activity.end_delivery(request)
                 if hasattr(data, 'prepublication_target_change'):
@@ -730,8 +755,10 @@ class SendTargetService(QObject):
         if not callable(recheck):
             self._finish(request, SendResult.CANCELLED, 'resource_changed')
             return
+        request.trace.mark('hold_end')
+        request.trace.mark('revalidate_submit')
         recheck(request.clipboard, request.path, data,
-                lambda ready, error: self._prepared(request, ready, error),
+                lambda ready, error: self._prepared_callback(request, ready, error),
                 availability=_SendAvailability(request))
 
     def _prepublication_target_change(self, request):
@@ -800,7 +827,8 @@ class SendTargetService(QObject):
                 delay = ceil((held.until - now) * 1000)
                 if delay > 0:
                     request.held_for_previous = True
-                    QTimer.singleShot(delay, self, lambda: self._prepared(request, data, ''))
+                    request.trace.mark('hold_wait', 'hold_previous')
+                    QTimer.singleShot(delay, self, lambda: self._resume_hold(request, data))
                     return True
 
         if request.held_for_previous:
@@ -813,7 +841,13 @@ class SendTargetService(QObject):
                 return True
         return False
 
+    def _resume_hold(self, request, data):
+        request.trace.mark('hold_end')
+        self._prepared(request, data, '')
+
     def _copied(self, request, verified_ticket=None):
+        if verified_ticket is not None:
+            request.trace.mark('reuse', 'hold_reused')
         request.copied = True
         clipboard = request.clipboard
         receipt = getattr(type(clipboard), 'publication_ticket', None)
@@ -821,6 +855,8 @@ class SendTargetService(QObject):
         request.clipboard_ticket = verified_ticket if verified_ticket is not None else receipt(clipboard) if receipt else None
         if request.clipboard_ticket is None and callable(getter):
             request.clipboard_ticket = clipboard.delivery_revision()
+        request.trace.mark('publication_ticket', 'ticket_verified' if request.clipboard_ticket is not None
+                           else 'ticket_unavailable')
         if self._publish_hold_seconds and verified_ticket is None:
             request.published_at = time.monotonic()
             # A new publication replaces the prior generation. If it is
@@ -900,6 +936,8 @@ class SendTargetService(QObject):
                 return fallback('copy_only')
             if not request.hwnd:
                 return fallback('no_target')
+            if request.focus_deadline is None:
+                request.trace.mark('focus_check')
             if not self._edit_is_current(request):
                 return fallback('edit_lease_expired')
             if request.focus_deadline is not None and self._clock() >= request.focus_deadline:
@@ -917,6 +955,7 @@ class SendTargetService(QObject):
                 request.restore_from = None
             elif not current and request.activation_attempted and request.restore_from and can_wait():
                 # Windows can report no foreground briefly during SetForegroundWindow.
+                request.trace.mark('focus_wait', request.focus_wait_reason)
                 self.schedule(lambda: self._attempt(request))
                 return
             elif not request.restore_from or current != request.restore_from or not self._own(current):
@@ -949,6 +988,7 @@ class SendTargetService(QObject):
                 reason = ('modifiers_held' if held else
                           'focus_unavailable' if current == request.hwnd else 'activation_timeout')
                 if can_wait(reason):
+                    request.trace.mark('focus_wait', reason)
                     self.schedule(lambda: self._attempt(request))
                     return
                 return fallback(reason)
@@ -959,6 +999,7 @@ class SendTargetService(QObject):
                 return fallback('foreground_changed')
             final_focus = self._input_focus(request.hwnd)
             if not final_focus and can_wait('focus_unavailable'):
+                request.trace.mark('focus_wait', 'focus_unavailable')
                 self.schedule(lambda: self._attempt(request))
                 return
             if final_focus != request.focus:
@@ -971,6 +1012,7 @@ class SendTargetService(QObject):
                 return fallback('resource_changed')
             if not self._still_owned(request):
                 return fallback('clipboard_changed')
+            request.trace.mark('focus_ready')
             handoff = getattr(type(request.clipboard), 'begin_delivery_handoff', None)
             cancel_handoff = getattr(type(request.clipboard), 'cancel_delivery_handoff', None)
             prior_handoff = (handoff(request.clipboard, request.clipboard_ticket)
@@ -979,9 +1021,11 @@ class SendTargetService(QObject):
                 if cancel_handoff:
                     cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
                 return fallback('drag_interrupted')
+            request.trace.mark('paste_submit')
             try:
                 submitted = self.injector.paste()
             except Exception:
+                request.trace.mark('paste_done', 'input_failed')
                 if cancel_handoff:
                     cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
                 raise
@@ -989,6 +1033,7 @@ class SendTargetService(QObject):
                 self._drag_activity.end_delivery(request)
             if not submitted:
                 might_have_pasted = isinstance(submitted, PasteAttempt) and submitted.may_have_triggered
+                request.trace.mark('paste_done', 'input_maybe_submitted' if might_have_pasted else 'input_failed')
                 if might_have_pasted:
                     self._hold_after_input(request)
                 elif cancel_handoff:
@@ -997,6 +1042,7 @@ class SendTargetService(QObject):
                              'input_maybe_submitted' if might_have_pasted else 'input_failed',
                              str(getattr(self.injector, 'last_error', '')))
                 return
+            request.trace.mark('paste_done', 'input_submitted')
             self._hold_after_input(request)
             self._finish(request, SendResult.SENT, 'input_submitted')
             config = getattr(request.storage, 'config', None)
@@ -1090,10 +1136,9 @@ class SendTargetService(QObject):
         outcome=SendOutcome(request.identity,result,reason,request.hwnd,request.pid,
             (time.perf_counter()-request.started)*1000,details)
         self.last_outcome=outcome
-        from services import crash_evidence as evidence
         route = 'restore' if request.activation_attempted else 'direct' if request.hwnd else 'copy'
-        evidence.record_operation('send_result', route, reason, state=result.value,
-                                  duration_ms=round(outcome.elapsed_ms))
+        request.trace.finish(result.value, reason, route=route,
+                             service_elapsed_ms=round(outcome.elapsed_ms))
         try:request.completed(result)
         except Exception:
             logging.getLogger('nekori.send').exception('Send completion receiver failed')
@@ -1117,6 +1162,9 @@ class SendTargetService(QObject):
             # requests interrupted before they took effect.
             if request.copied:
                 self._record_usage(request, SendResult.COPIED_ONLY, 'shutdown_after_copy')
+                request.trace.finish('copied_only', 'shutdown_after_copy')
+            else:
+                request.trace.finish('cancelled', 'shutdown')
             request.done=True
             request.resource_binding = None
             pressure=getattr(request,'backup_pressure',None)

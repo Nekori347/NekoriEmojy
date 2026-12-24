@@ -371,19 +371,26 @@ class ClipboardService(QObject):
     def prepare_image_async(self,path,completed, *, availability=None):
         config=self._get_config_service()
         mode = configured_send_format(config)
+        from services.send_trace import worker_phase
+        trace = getattr(availability, 'trace', None)
         def prepare():
-            if availability is not None and not availability.exists(path, revalidate=True):
-                return None
-            data = self.prepare_image(path, mode)
-            verify = getattr(type(availability), 'verify_prepared', None)
-            return data if not verify or verify(availability, path, data) else None
+            with worker_phase(trace, 'prepare_start', 'prepare_done'):
+                if availability is not None and not availability.exists(path, revalidate=True):
+                    return None
+                data = self.prepare_image(path, mode)
+                verify = getattr(type(availability), 'verify_prepared', None)
+                return data if not verify or verify(availability, path, data) else None
         self._queue_preparation(prepare, completed)
 
     def revalidate_prepared_async(self, path, data, completed, *, availability):
         # The clipboard handoff may have waited; verify this resource and its
         # source/output versions off-GUI without re-encoding an existing GIF.
-        self._queue_preparation(
-            lambda: data if availability.verify_prepared(path, data) else None, completed)
+        from services.send_trace import worker_phase
+        trace = getattr(availability, 'trace', None)
+        def revalidate():
+            with worker_phase(trace, 'revalidate_start', 'revalidate_done'):
+                return data if availability.verify_prepared(path, data) else None
+        self._queue_preparation(revalidate, completed)
 
     def _queue_preparation(self, prepare, completed):
         identity = uuid.uuid4().hex

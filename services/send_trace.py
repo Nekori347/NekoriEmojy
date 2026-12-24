@@ -5,6 +5,8 @@ ordering, publication ownership, focus or usage history. Callers must finish
 it even for a gesture that never becomes an admitted service request.
 """
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
 import time
 import uuid
@@ -12,10 +14,10 @@ import uuid
 
 SOURCES = frozenset({'gallery', 'quick_panel', 'service'})
 STAGES = frozenset({
-    'press', 'release', 'admitted', 'queued', 'dequeued',
+    'press', 'release', 'activation', 'admitted', 'target_check', 'queued', 'dequeued',
     'prepare_submit', 'prepare_start', 'prepare_done', 'callback',
-    'hold_wait', 'hold_end', 'revalidate_start', 'revalidate_done',
-    'publish', 'publish_done', 'reuse',
+    'hold_wait', 'hold_end', 'revalidate_submit', 'revalidate_start', 'revalidate_done',
+    'publish', 'publish_done', 'reuse', 'publication_ticket',
     'focus_check', 'focus_wait', 'focus_ready', 'paste_submit', 'paste_done',
     'drag_wait', 'drag_end',
 })
@@ -33,6 +35,8 @@ REASONS = frozenset({
     'not_admitted', 'prepare_failed', 'publish_failed', 'cancelled',
     'guard_expired', 'publication_expired', 'cache_hit', 'cache_miss',
     'hold_previous', 'hold_reused', 'rehydration_required',
+    'ticket_verified', 'ticket_unavailable', 'edit_lease_expired', 'view_changed',
+    'mode_choice_cancelled', 'legacy_sync', 'projection_changed', 'scroll',
 })
 MAX_MARKS = 32
 _HEAD_MARKS = 8
@@ -97,6 +101,11 @@ class SendTrace:
                 self._tail.append(marker)
             self._count = min(_MAX_US, self._count + 1)
 
+    def discard(self):
+        # A normal selection/management gesture is not a send failure.
+        with self._lock:
+            self._done = True
+
     def finish(self, result, reason, *, route=None, service_elapsed_ms=None):
         with self._lock:
             if self._done:
@@ -125,3 +134,44 @@ class SendTrace:
             # Diagnostics must not make a successful send fail. No fallback
             # logging of the exception: its message could include private data.
             pass
+
+_pending = ContextVar('send_trace_pending', default=None)
+
+
+@contextmanager
+def handoff(trace):
+    """Transfer only across the final synchronous adapter call.
+
+    The service consumes the trace before any native or UI operation can
+    re-enter the event loop. A nested send cannot accidentally claim its
+    predecessor's trace. This preserves the existing delivery port signature.
+    """
+    token = _pending.set(trace)
+    try:
+        yield
+    finally:
+        unclaimed = _pending.get() is trace
+        _pending.reset(token)
+        if unclaimed:
+            trace.finish('cancelled', 'not_admitted')
+
+
+def claim():
+    trace = _pending.get()
+    _pending.set(None)
+    return trace
+
+
+@contextmanager
+def worker_phase(trace, start, end):
+    if not isinstance(trace, SendTrace):
+        yield
+        return
+    trace.mark(start)
+    try:
+        yield
+    except Exception:
+        trace.mark(end, 'prepare_failed')
+        raise
+    else:
+        trace.mark(end)
