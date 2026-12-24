@@ -9,13 +9,13 @@ from services.send_mode_preferences import DELIVERY_MODE, NEEDS_CHOICE, explicit
 
 class SendModePrompt(NekoriDialog):
     def __init__(self, parent):
-        super().__init__(parent, "0.3.2 · 发送机制升级", code="SEND/MODE")
+        super().__init__(parent, "0.3.2 · 表情发送方式已更新", code="SEND/MODE")
         self.mode = None
         self.setMinimumWidth(560)
-        self.add_hint("原来的双击／回车发送与单击模式已整合为两种表情使用方式。请选择你接下来希望使用的方式。")
+        self.add_hint("新版将快速发送与非聚焦浏览整合，使用表情时可以直接保留聊天输入框的焦点。你此前使用的「单击选中、双击发送」操作已调整，请选择今后使用表情的方式。")
         for title, description in (
-            ("仅复制", "主图库：单击选中，双击或按 Enter 复制。快捷面板：单击复制。只写入剪贴板，不自动粘贴。"),
-            ("快速发送", "主图库与快捷面板：单击表情自动粘贴到当前输入位置；也可选中后按 Enter 发送。浏览时保留原有输入焦点，无可用输入目标时仅复制。"),
+            ("仅复制", "单击选中，双击或按 Enter 复制表情。快捷面板中单击即可复制，由你决定何时粘贴。"),
+            ("快速发送", "单击表情即可直接粘贴至当前输入位置，浏览时保持原有输入焦点。没有可用输入目标时仅复制表情。"),
         ):
             heading = translated(QLabel, title, self)
             font = visual.font()
@@ -23,8 +23,8 @@ class SendModePrompt(NekoriDialog):
             heading.setFont(font)
             self.add_widget(heading)
             self.add_hint(description)
-        self.add_hint("拖拽仍可独立使用；模式与静态图发送格式可随时在设置中更改。")
-        self.add_hint("选择后请重新执行操作，本次不会自动粘贴。若暂不选择，下次相关操作时会再次询问。")
+        self.add_hint("两种方式均支持拖拽，可随时在设置中切换。")
+        self.add_hint("选择后请重新执行操作。若选择稍后，本次运行暂时使用仅复制方式，下次启动后首次使用时会再次询问。")
         self.later_button = self.add_button("稍后", on_click=self.reject)
         self.later_button.ghost = True
         self.copy_button = self.add_button("使用仅复制", role="primary", on_click=lambda: self.choose("copy_only"))
@@ -50,9 +50,15 @@ def ensure_send_mode(window):
 
     A first-use choice explicitly persists the mode, but the intercepted
     gesture is not replayed. A subsequent gesture uses the new contract.
+    Declining the choice temporarily permits copy-only for this process,
+    while retaining the pending choice for the next launch.
     """
     config = window.config
     if not config.get(NEEDS_CHOICE, False):
+        return True
+    # The pending choice remains on disk; defer only suppresses the prompt
+    # for this process. The current configured mode is still copy_only.
+    if getattr(config, "_send_mode_deferred", False):
         return True
     host = window.window()
     owner = getattr(window, "send_mode_owner", None) or host
@@ -82,6 +88,8 @@ def ensure_send_mode(window):
             callback = getattr(owner, "on_settings_changed", None)
             if callable(callback):
                 callback(DELIVERY_MODE)
+        else:
+            config._send_mode_deferred = True
     finally:
         config._send_mode_prompt_open = False
     return False

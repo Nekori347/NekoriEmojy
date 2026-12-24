@@ -699,7 +699,7 @@ class SettingsCenter(QWidget):
     def _page_send(self):
         section = self._section('发送行为')
         mode = ModeRow('发送模式',
-            '仅复制：单击选中，双击或按 Enter 复制。\n快速发送：单击发送，浏览时保留原有输入焦点。\n两种模式均可独立拖动表情至聊天窗口。',
+            '仅复制：单击选中，双击或按 Enter 复制；快捷面板单击即可复制。\n快速发送：单击表情粘贴至当前输入位置，浏览时保持原有输入焦点；无可用输入目标时仅复制。\n两种方式均支持拖动表情至聊天窗口。',
             DELIVERY_MODE, self.config.get(DELIVERY_MODE, 'copy_only'),
             MODE_CHOICES[DELIVERY_MODE], self)
         section.add_row(self._track(mode, DELIVERY_MODE, 'copy_only',

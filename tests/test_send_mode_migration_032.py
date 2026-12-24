@@ -54,10 +54,39 @@ def test_first_related_choice_consumes_only_current_gesture(tmp_path,monkeypatch
     assert w.config.get("send_mode_needs_choice") is (choice is None)
     if choice is None:
         w.on_settings_changed.assert_not_called()
+        # Deferred copy-only is shared by both surfaces in this process.
+        second=QWidget();second.config=w.config
+        monkeypatch.setattr(SendModePrompt,"exec",Mock(side_effect=AssertionError("unexpected second dialog")))
+        assert ensure_send_mode(second)
+        assert w.config.get("delivery_mode")=="copy_only"
+        assert w.config.get("send_mode_needs_choice") is True
+        assert "_send_mode_deferred" not in w.config.config
+        second.deleteLater()
+        # A new process's ConfigService reads the pending choice unchanged.
+        w.config=ConfigService(tmp_path/"app")
+        assert not getattr(w.config,"_send_mode_deferred",False)
+        monkeypatch.setattr(SendModePrompt,"exec",fake_exec)
+        assert not ensure_send_mode(w)
     else:
         assert w.config.get("delivery_mode")==choice
         w.on_settings_changed.assert_called_once_with("delivery_mode")
         monkeypatch.setattr(SendModePrompt,"exec",Mock(side_effect=AssertionError("unexpected dialog")))
         assert ensure_send_mode(w)
         assert ConfigService(tmp_path/"app").get("delivery_mode")==choice
+    w.deleteLater()
+
+def test_later_does_not_write_or_interfere_with_formal_choice(tmp_path,monkeypatch):
+    app=QApplication.instance() or QApplication([])
+    w=QWidget();w.config=ConfigService(tmp_path/"app")
+    w.config.update({"send_mode_needs_choice":True})
+    path=tmp_path/"app"/"config.json"
+    before=path.read_bytes()
+    monkeypatch.setattr(SendModePrompt,"exec",lambda self:0)
+    assert not ensure_send_mode(w)
+    assert path.read_bytes()==before
+    w.config.update(explicit_mode_choice("quick_send"))
+    monkeypatch.setattr(SendModePrompt,"exec",Mock(side_effect=AssertionError("unexpected dialog")))
+    assert ensure_send_mode(w)
+    assert w.config.get("delivery_mode")=="quick_send"
+    assert ConfigService(tmp_path/"app").get("send_mode_needs_choice") is False
     w.deleteLater()
