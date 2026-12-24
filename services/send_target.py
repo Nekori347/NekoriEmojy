@@ -176,6 +176,8 @@ class _HeldPublication:
     library: object
     identity: tuple | None
     until: float
+    published_at: float
+    reusable: bool
 
 
 @dataclass
@@ -207,6 +209,9 @@ class _SendRequest:
     held_for_previous: bool = False
     held_payload_checked: bool = False
     payload_identity: tuple | None = None
+    published_at: float | None = None
+    inherited_hold_until: float = 0
+    drag_generation: int | None = None
 
 
 def _library_current(request):
@@ -409,7 +414,8 @@ class SendTargetService(QObject):
         request.focus = self._target_focus
 
     def send(self, path, clipboard, storage, completed, recent_limit=30, *,
-             expected_resource_id=None, expected_library=None, pointer_target=None):
+             expected_resource_id=None, expected_library=None, pointer_target=None,
+             expected_binding=None):
         # Freeze the intended external window before file conversion can yield.
         if self._closed:
             completed(SendResult.COPY_FAILED)
@@ -426,7 +432,20 @@ class SendTargetService(QObject):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return request.identity
         binding = getattr(type(request.expected_library), 'watch_resource_binding', None)
-        if request.expected_resource_id is not None and callable(binding):
+        if expected_binding is not None:
+            # A pointer gesture already captured its generation. Reuse that
+            # proof, rather than silently admitting the replacement version
+            # between the release handler and this service entry.
+            if (request.expected_resource_id is None or not callable(binding)
+                    or expected_binding[0] is not binding(request.expected_library,
+                                                          request.expected_resource_id)):
+                self._finish(request, SendResult.CANCELLED, 'resource_changed')
+                return request.identity
+            request.resource_binding = expected_binding
+            if not _binding_current(request):
+                self._finish(request, SendResult.CANCELLED, 'resource_changed')
+                return request.identity
+        elif request.expected_resource_id is not None and callable(binding):
             watch = binding(request.expected_library, request.expected_resource_id)
             request.resource_binding = watch, watch.state
         try:
@@ -460,8 +479,9 @@ class SendTargetService(QObject):
 
     def _start_next(self):
         if self._closed or self._active is not None or not self._queue:return
-        if self._drag_activity.operation is not None:return
+        if self._drag_activity.busy:return
         request=self._active=self._queue.popleft()
+        request.drag_generation = self._drag_activity.generation
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return
@@ -479,7 +499,14 @@ class SendTargetService(QObject):
                     self._finish(request, SendResult.CANCELLED if reason else SendResult.COPY_FAILED,
                                  reason or 'resource_missing')
                     return
-                if not request.clipboard.copy_image_to_clipboard(request.path):
+                if self._drag_interrupted(request) or not self._drag_activity.begin_delivery(request):
+                    self._finish(request, SendResult.CANCELLED, 'drag_interrupted')
+                    return
+                try:
+                    accepted = request.clipboard.copy_image_to_clipboard(request.path)
+                finally:
+                    self._drag_activity.end_delivery(request)
+                if not accepted:
                     self._finish(request,SendResult.COPY_FAILED,'clipboard_failed');return
                 self._copied(request)
         except (OSError,RuntimeError,ValueError,TypeError) as error:
@@ -488,6 +515,9 @@ class SendTargetService(QObject):
     def _prepared(self,request,data,error):
         from shiboken6 import isValid
         if not isValid(self) or self._closed or request.done:return
+        if self._drag_interrupted(request):
+            self._finish(request, SendResult.CANCELLED, 'drag_interrupted')
+            return
         if not _library_current(request):
             self._finish(request, SendResult.CANCELLED, 'library_changed')
             return
@@ -528,11 +558,15 @@ class SendTargetService(QObject):
             # clipboard must remain a COPY_FAILED, not a false cancellation.
             if hasattr(data, 'expected_clipboard_ticket'):
                 data.expected_clipboard_ticket = request.preparation_ticket
+            if self._drag_interrupted(request) or not self._drag_activity.begin_delivery(request):
+                self._finish(request, SendResult.CANCELLED, 'drag_interrupted')
+                return
             if hasattr(data, 'prepublication_target_change'):
                 data.prepublication_target_change = lambda: self._prepublication_target_change(request)
             try:
                 published = not error and request.clipboard.publish_prepared(data)
             finally:
+                self._drag_activity.end_delivery(request)
                 if hasattr(data, 'prepublication_target_change'):
                     data.prepublication_target_change = None
             if not published:
@@ -579,10 +613,18 @@ class SendTargetService(QObject):
             return 'foreground_changed'
         return ''
 
+    def _drag_interrupted(self, request):
+        # A drag that began and ended during preparation still supersedes
+        # the active gesture. Queued gestures remain FIFO after drag idle,
+        # but an already-published gesture must never auto-paste late.
+        return (self._drag_activity.operation is not None
+                or request.drag_generation != self._drag_activity.generation)
+
     def _respect_publish_hold(self, request, data):
-        # This experiment does not inspect or rely on any MIME read. The
-        # prior successful Ctrl+V holds its own verified generation; the
-        # FIFO gives every subsequent distinct publication its own window.
+        # The immutable payload/offer cache is not a clipboard generation.
+        # Reuse eligibility is measured from publication, while the distinct
+        # payload protection extends from the last possible Ctrl+V.
+        # Neither clock is a client acknowledgement.
         actual = getattr(data, 'publication_identity', None)
         request.payload_identity = ((request.resource_id, actual)
                                     if request.expected_library is not None
@@ -592,15 +634,30 @@ class SendTargetService(QObject):
         matches = getattr(type(request.clipboard), 'delivery_matches', None)
         if (held is not None and held.clipboard is request.clipboard and callable(matches)
                 and matches(request.clipboard, held.ticket)):
-            if (request.payload_identity is not None and request.payload_identity == held.identity
-                    and request.expected_library is held.library):
-                self._copied(request, held.ticket)
-                return True
-            delay = ceil((held.until - time.monotonic()) * 1000)
-            if delay > 0:
-                request.held_for_previous = True
-                QTimer.singleShot(delay, self, lambda: self._prepared(request, data, ''))
-                return True
+            now = time.monotonic()
+            same_payload = (request.payload_identity is not None
+                            and request.payload_identity == held.identity
+                            and request.expected_library is held.library)
+            if same_payload:
+                # An explicit local copy (or a gesture with no target) writes
+                # a fresh offer. Do not make retries of a still-owned but
+                # ineffective old generation reuse indefinitely.
+                if (request.hwnd and held.reusable
+                        and now < held.published_at + self._publish_hold_seconds):
+                    request.published_at = held.published_at
+                    self._copied(request, held.ticket)
+                    return True
+                # Same verified bytes can be re-offered without waiting for
+                # a distinct-payload handoff. Carry the old protection to
+                # the replacement generation even if this attempt does not
+                # submit input (e.g. copy-only, changed target).
+                request.inherited_hold_until = held.until
+            else:
+                delay = ceil((held.until - now) * 1000)
+                if delay > 0:
+                    request.held_for_previous = True
+                    QTimer.singleShot(delay, self, lambda: self._prepared(request, data, ''))
+                    return True
 
         if request.held_for_previous:
             if not request.held_payload_checked:
@@ -620,6 +677,18 @@ class SendTargetService(QObject):
         request.clipboard_ticket = verified_ticket if verified_ticket is not None else receipt(clipboard) if receipt else None
         if request.clipboard_ticket is None and callable(getter):
             request.clipboard_ticket = clipboard.delivery_revision()
+        if self._publish_hold_seconds and verified_ticket is None:
+            request.published_at = time.monotonic()
+            # A new publication replaces the prior generation. If it is
+            # the same immutable payload, a pending paste of the previous
+            # generation still needs the rest of its distinct-image guard.
+            self._held_publication = None
+            if (request.inherited_hold_until > request.published_at
+                    and request.clipboard_ticket is not None and self._still_owned(request)):
+                self._held_publication = _HeldPublication(
+                    clipboard, request.clipboard_ticket, request.expected_library,
+                    request.payload_identity, request.inherited_hold_until,
+                    request.published_at, False)
         # Move only successors of the previous verified generation. A delayed
         # native render may change its sequence, but a real user's copy cannot
         # inherit the token.
@@ -643,12 +712,17 @@ class SendTargetService(QObject):
 
     def _hold_after_input(self, request):
         if self._publish_hold_seconds and request.clipboard_ticket is not None and self._still_owned(request):
+            now = time.monotonic()
             self._held_publication = _HeldPublication(
                 request.clipboard, request.clipboard_ticket, request.expected_library,
-                request.payload_identity, time.monotonic() + self._publish_hold_seconds)
+                request.payload_identity, now + self._publish_hold_seconds,
+                request.published_at if request.published_at is not None else now, True)
 
     def _attempt(self, request, remaining=150):
         if request.done or self._closed:
+            return
+        if self._drag_interrupted(request):
+            self._finish(request, SendResult.COPIED_ONLY, 'drag_interrupted')
             return
 
         def fallback(reason):
@@ -724,12 +798,18 @@ class SendTargetService(QObject):
             cancel_handoff = getattr(type(request.clipboard), 'cancel_delivery_handoff', None)
             prior_handoff = (handoff(request.clipboard, request.clipboard_ticket)
                              if handoff and not self._publish_hold_seconds else None)
+            if self._drag_interrupted(request) or not self._drag_activity.begin_delivery(request):
+                if cancel_handoff:
+                    cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
+                return fallback('drag_interrupted')
             try:
                 submitted = self.injector.paste()
             except Exception:
                 if cancel_handoff:
                     cancel_handoff(request.clipboard, request.clipboard_ticket, prior_handoff)
                 raise
+            finally:
+                self._drag_activity.end_delivery(request)
             if not submitted:
                 might_have_pasted = isinstance(submitted, PasteAttempt) and submitted.may_have_triggered
                 if might_have_pasted:
