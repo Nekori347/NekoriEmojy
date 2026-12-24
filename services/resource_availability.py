@@ -69,7 +69,13 @@ class ResourceAvailability(QObject):
 
     def available_resource_id(self, value, *, revalidate=False):
         """Return the identity of the resource checked at this action boundary."""
-        record = self.index.resource(value)
+        return self._check_record(self.index.resource(value), revalidate)
+
+    def available_bound_resource_id(self, value, resource_id, *, revalidate=False):
+        """Validate the frozen identity without resolving the path to another row."""
+        return self._check_record(self.index.bound_resource_record(resource_id, value), revalidate)
+
+    def _check_record(self, record, revalidate):
         if record is None:
             return None
         if not revalidate:

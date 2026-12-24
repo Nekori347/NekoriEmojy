@@ -251,17 +251,23 @@ class _SendAvailability:
                 request.preparation_failure = 'resource_changed'
                 return False
             return availability.exists(path, revalidate=revalidate)
-        resource_id = identify(availability, path, revalidate=revalidate)
         expected = request.expected_resource_id
+        identify_bound = getattr(type(availability), 'available_bound_resource_id', None)
+        if expected is not None and callable(identify_bound):
+            resource_id = identify_bound(availability, path, expected, revalidate=revalidate)
+        else:
+            resource_id = identify(availability, path, revalidate=revalidate)
         if expected is not None and resource_id != expected:
             index = getattr(request.storage, 'index', None)
+            lookup_bound = getattr(type(index), 'bound_resource_record', None)
             lookup = getattr(type(index), 'resource', None)
             if resource_id is not None:
                 request.preparation_failure = 'resource_changed'
-            elif callable(lookup):
+            elif callable(lookup_bound) or callable(lookup):
                 # The same catalog record can remain after the physical leaf
                 # disappears. Preserve the existing missing-file/rebind flow.
-                current = lookup(index, path)
+                current = (lookup_bound(index, expected, path) if callable(lookup_bound)
+                           else lookup(index, path))
                 if current is None or current['id'] != expected:
                     request.preparation_failure = 'resource_changed'
             return False
@@ -281,13 +287,15 @@ class _SendAvailability:
             return False
         if request.expected_resource_id is not None:
             index = request.expected_library
+            lookup_bound = getattr(type(index), 'bound_resource_record', None)
             lookup = getattr(type(index), 'resource', None)
             # Initial availability did the physical-file check. Re-read the
             # catalog identity and let the prepared file stamps validate the
             # actual bytes instead of running availability/missing bookkeeping
             # twice (and again after the hold).
-            if callable(lookup):
-                current = lookup(index, path)
+            if callable(lookup_bound) or callable(lookup):
+                current = (lookup_bound(index, request.expected_resource_id, path) if callable(lookup_bound)
+                           else lookup(index, path))
                 if current is None or current['id'] != request.expected_resource_id:
                     request.preparation_failure = 'resource_changed'
                     return False
