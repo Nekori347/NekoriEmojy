@@ -479,6 +479,40 @@ def record_operation(event, kind, phase, *, state='none', duration_ms=0):
             event, kind, phase, state, duration_ms, os.getpid(), _session['id'] if _session else 'none')
 
 
+def _record_send_timeline(value):
+    """Receive a terminal, sanitized SendTrace summary through the same log.
+
+    Keep the environment context compact even when many operations complete:
+    the full timestamp list is written once, using the existing rotation and
+    retention limits. This private sink is fed only by SendTrace.
+    """
+    with _context_lock:
+        _recent.append(dict(
+            time=round(time.monotonic(), 3), event='send_trace',
+            operation=value['operation'], source=value['source'],
+            result=value['result'], reason=value['reason'],
+            duration=value['duration'], count=len(value['marks']),
+            dropped=value['dropped'],
+        ))
+    service_route = value.get('service_route')
+    if service_route is not None:
+        elapsed_ms = int(value['service_duration'][:-2])
+        breadcrumb('send_result', kind=service_route, phase=value['reason'],
+                   state=value['result'].upper(), duration_ms=elapsed_ms)
+    if _installed:
+        logger = logging.getLogger('nekori.crash_evidence')
+        payload = json.dumps(value, separators=(',', ':'))
+        session = _session['id'] if _session else 'none'
+        if service_route is not None:
+            # Preserve the old prefix, field order, names and numeric elapsed
+            # field for existing diagnostics consumers. Append the new
+            # timeline to the same record rather than logging twice.
+            logger.info('send_result kind=%s phase=%s state=%s elapsed_ms=%d pid=%s session=%s send_trace=%s',
+                        service_route, value['reason'], value['result'].upper(),
+                        elapsed_ms, os.getpid(), session, payload)
+        else:
+            logger.info('send_trace=%s pid=%s session=%s', payload, os.getpid(), session)
+
 def context_snapshot():
     with _context_lock:return dict(environment=dict(_environment),recent=list(_recent))
 
